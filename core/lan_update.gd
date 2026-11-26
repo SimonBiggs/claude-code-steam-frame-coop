@@ -43,7 +43,9 @@ const MAX_TEXT := 1 << 20  # manifest / signer list size
 const CHUNK := 32768
 const FUTURE_SLACK := 300  # seconds: a bundle stamped further in the future than this is refused (clock games)
 const STALL_MS := 12000
+const SERVING_MS := 60000  # a machine sent update data this recently (and not yet up to date) is "being served"
 const APPLY_DELAY := 1.0  # seconds after verifying, so the "Updating" toast shows and a game start can win
+const LobbySend := preload("res://core/lobby_send.gd")  # every update message goes through _send() (never .rpc_id)
 
 var rate: float = float(OS.get_environment("DUO_UPDATE_RATE")) if OS.has_environment("DUO_UPDATE_RATE") else 1048576.0
 var mine := {}  # my verified manifest: {text, sig, m (parsed), ver}
@@ -55,6 +57,7 @@ var queue: Array = []  # [peer, path, offset] chunk requests to serve
 var budget := 0.0
 var cooldown := {}  # version string -> msec until we try it again (after a refusal)
 var served_ok := {}  # path -> mtime when its hash last matched my manifest
+var serving := {}  # peer -> msec of the last chunk/manifest sent to it (to say "cancelled" when it leaves mid-transfer)
 var toast_layer: CanvasLayer
 var toast: Label
 var toast_until := 0
@@ -66,10 +69,22 @@ func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_load_trust()
 	_load_mine()
-	multiplayer.peer_connected.connect(_on_peer_connected)
-	multiplayer.connected_to_server.connect(_on_connected)
+	_connect_signals()
 	log_line("ready: version %s, trusted signers %s, %s" % [ver_text(my_ver()), ", ".join(trust.keys()),
 		"takes updates" if can_receive() else "serves only (a dev checkout)"])
+
+
+## A running copy reloaded in place (gdev / safe apply) keeps its state but never re-runs _ready: hook up signals
+## added since it started (2026-11-26: peer_disconnected / server_disconnected for cancelling transfers).
+func _on_hot_reload() -> void:
+	_connect_signals()
+
+
+func _connect_signals() -> void:
+	for pair in [[multiplayer.peer_connected, _on_peer_connected], [multiplayer.connected_to_server, _on_connected],
+			[multiplayer.peer_disconnected, _on_peer_disconnected], [multiplayer.server_disconnected, _on_server_disconnected]]:
+		if not (pair[0] as Signal).is_connected(pair[1]):
+			(pair[0] as Signal).connect(pair[1])
 
 
 # --- Versions and trust ---------------------------------------------------------
@@ -315,7 +330,48 @@ func _on_connected() -> void:
 
 func _send_ver(peer: int) -> void:
 	var v := my_ver()
-	_u_ver.rpc_id(peer, int(v[0]), str(v[1]), str(v[2]))
+	_send(peer, &"_u_ver", [int(v[0]), str(v[1]), str(v[2])])
+
+
+# --- Machines leaving ------------------------------------------------------------
+
+## Every update message goes out here: only to a machine whose connection is still up (core/lobby_send.gd). A machine
+## that is leaving (for a game, or quitting) stays in get_peers() for a moment while ENet disconnects it; sending to it
+## printed ENet errors, and a fetch from it would only end after STALL_MS. Instead, whatever involves that machine is
+## cancelled at once (_peer_gone) and every other machine carries on. Returns false if nothing was sent.
+func _send(peer: int, method: StringName, args: Array = []) -> bool:
+	if LobbySend.one(self, peer, method, args):
+		return true
+	_peer_gone(peer, "is leaving")
+	return false
+
+
+func _on_peer_disconnected(peer: int) -> void:
+	_peer_gone(peer, "left")
+
+
+func _on_server_disconnected() -> void:
+	_peer_gone(1, "left")
+
+
+## Machine `peer` left or is leaving: cancel the fetch from it (its staged files stay: the next fetch of that
+## version resumes) and drop the chunks queued for it. Fetches from and serving to other machines are untouched.
+## Logs one visible "CANCELLED" line per transfer (tools/lan-update-test "j" and tests/lobby_send_test.gd check it).
+func _peer_gone(peer: int, how: String) -> void:
+	if not job.is_empty() and int(job.peer) == peer:
+		log_line("CANCELLED fetching update %s: the machine sending it (peer %d) %s; staged files kept, it resumes next time" \
+			% [ver_text(job.ver), peer, how])
+		_abort("source " + how)
+	var dropped := 0
+	for i in range(queue.size() - 1, -1, -1):
+		if int(queue[i][0]) == peer:
+			queue.remove_at(i)
+			dropped += 1
+	var recent := serving.has(peer) and Time.get_ticks_msec() - int(serving[peer]) < SERVING_MS
+	serving.erase(peer)
+	if dropped > 0 or recent:
+		log_line("CANCELLED serving the update to peer %d: it %s (%d queued chunks dropped; other machines carry on)" \
+			% [peer, how, dropped])
 
 
 func announce() -> void:
@@ -334,6 +390,8 @@ func _u_ver(ts, signer, content) -> void:
 	if not (ts is int and signer is String and content is String):
 		return
 	var v := [ts, signer, content]
+	if v == my_ver():
+		serving.erase(peer)  # it is up to date: nothing of ours is in flight to it any more
 	if multiplayer.is_server() and peer in multiplayer.get_peers() and _lobby() != null:
 		_send_ver(peer)  # the host always answers with its own version
 	if not job.is_empty() and job.peer == peer and v != job.ver:
@@ -373,7 +431,7 @@ func consider(peer: int, v: Array) -> void:
 	job = {"peer": peer, "ip": peer_ip(peer), "ver": v, "stage": "manifest", "t": Time.get_ticks_msec()}
 	log_line("fetching update %s from %s (have %s)" % [vt, job.ip, ver_text(my_ver())])
 	_show_toast("Updating...", 600000)
-	_u_get_manifest.rpc_id(peer)
+	_send(peer, &"_u_get_manifest")
 
 
 # --- Serving -------------------------------------------------------------------
@@ -383,7 +441,8 @@ func _u_get_manifest() -> void:
 	var peer := multiplayer.get_remote_sender_id()
 	if not _may_serve(peer) or mine.is_empty():
 		return
-	_u_manifest.rpc_id(peer, mine.text, mine.sig, _read(SIGNERS_PATH), _read(SIGNERS_SIG_PATH))
+	if _send(peer, &"_u_manifest", [mine.text, mine.sig, _read(SIGNERS_PATH), _read(SIGNERS_SIG_PATH)]):
+		serving[peer] = Time.get_ticks_msec()
 
 
 ## Serve only machines in the same lobby on the home network (a joiner serves only its host).
@@ -412,6 +471,9 @@ func _serve(delta: float) -> void:
 		var off: int = r[2]
 		if not _may_serve(peer):
 			continue
+		if not LobbySend.live(multiplayer, peer):
+			_peer_gone(peer, "is leaving")  # (drops the rest of its queue too)
+			continue
 		var path := "res://" + rel
 		var mt := FileAccess.get_modified_time(path)
 		if served_ok.get(rel, -1) != mt:
@@ -428,7 +490,8 @@ func _serve(delta: float) -> void:
 		f.seek(off)
 		var data := f.get_buffer(mini(CHUNK, size - off))
 		budget -= data.size()
-		_u_chunk.rpc_id(peer, rel, off, size, data)
+		if _send(peer, &"_u_chunk", [rel, off, size, data]):
+			serving[peer] = Time.get_ticks_msec()
 
 
 # --- Fetching ------------------------------------------------------------------
@@ -504,7 +567,7 @@ func _next_file() -> void:
 	if job.f == null:
 		_fail("can't write %s" % p)
 		return
-	_u_get.rpc_id(job.peer, rel, 0)
+	_send(int(job.peer), &"_u_get", [rel, 0])
 
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -525,7 +588,7 @@ func _u_chunk(path, offset, total, data) -> void:
 	job.off = offset + data.size()
 	job.t = Time.get_ticks_msec()
 	if job.off < total and data.size() > 0:
-		_u_get.rpc_id(peer, rel, job.off)
+		_send(peer, &"_u_get", [rel, job.off])
 		return
 	(job.f as FileAccess).close()
 	job.f = null
