@@ -44,6 +44,7 @@ signal machine_joined(peer: int, kind: String)
 signal machine_left(peer: int)
 
 const Machine := preload("res://core/machine.gd")
+const LobbySend := preload("res://core/lobby_send.gd")  # host -> machine sends skip machines that are leaving
 const VrRig := preload("res://core/vr_rig.gd")  # the wrist MENU spot + pointing test, shared with the rig
 const Telemetry := preload("res://core/telemetry.gd")  # "_run": copies of the host's RUN lines
 const DEFAULT_PORT := 7777
@@ -131,8 +132,8 @@ func my_peer_id() -> int:
 
 ## Host: a one-off event for one machine only (e.g. a re-sync for a machine that just joined).
 func event_to(peer: int, kind: String, args: Array) -> void:
-	if mode == "host" and peer in multiplayer.get_peers():
-		_event.rpc_id(peer, kind, args)
+	if mode == "host":
+		LobbySend.one(self, peer, &"_event", [kind, args])
 
 
 ## Host: a one-off event for every machine except one (e.g. relaying a sound a machine already played).
@@ -141,7 +142,7 @@ func event_except(peer: int, kind: String, args: Array) -> void:
 		return
 	for p in multiplayer.get_peers():
 		if p != peer:
-			_event.rpc_id(p, kind, args)
+			LobbySend.one(self, p, &"_event", [kind, args])
 
 
 ## Host: a joined machine's kind ("tv", "deck", ...; "" if unknown).
@@ -300,7 +301,7 @@ func _process(delta: float) -> void:
 		if snap_t <= 0.0:
 			snap_t = SNAP_INTERVAL
 			if main != null and main.has_method("make_snapshot"):
-				_snapshot.rpc(main.make_snapshot())
+				LobbySend.all(self, &"_snapshot", [main.make_snapshot()])
 	_flush_state(delta)
 
 
@@ -312,7 +313,7 @@ func _on_peer_connected(id: int) -> void:
 	if machines.size() >= machine_limit():
 		# Full (or an old one-TV game): tell it, so it plays on its own instead of waiting, then drop it.
 		print("Net: machine %d turned away (%d/%d)" % [id, machines.size(), machine_limit()])
-		_sys_down.rpc_id(id, "_full", [machine_limit()])
+		LobbySend.one(self, id, &"_sys_down", ["_full", [machine_limit()]])
 		# Drop it once that message is out (not on a timer: meanwhile broadcasts to it would error).
 		if multiplayer.multiplayer_peer is ENetMultiplayerPeer:
 			var pp := (multiplayer.multiplayer_peer as ENetMultiplayerPeer).get_peer(id)
@@ -323,7 +324,7 @@ func _on_peer_connected(id: int) -> void:
 	connected = true
 	print("Net: machine %d joined (%d now)" % [id, machines.size()])
 	_state_dirty.clear()
-	_state_full.rpc_id(id, _state)  # a late joiner gets the whole store
+	LobbySend.one(self, id, &"_state_full", [_state])  # a late joiner gets the whole store
 	_replay_sticky(id)  # ... and the current story card etc. (before on_client_joined: anything newer arrives after)
 	if main != null and main.has_method("on_client_joined"):
 		main.on_client_joined()
@@ -391,7 +392,7 @@ func event(kind: String, args: Array) -> void:
 	if mode != "client" and _sticky.has(kind):
 		_sticky[kind] = args.duplicate(true)  # even before anyone joined: the first machine catches up too
 	if mode == "host" and connected:
-		_event.rpc(kind, args)
+		LobbySend.all(self, &"_event", [kind, args])
 
 
 ## Any machine (call it in _ready on every machine): make an event kind STICKY. The host remembers its latest
@@ -412,7 +413,7 @@ func _replay_sticky(peer: int) -> void:
 	var sent: Array[String] = []
 	for k in _sticky:
 		if _sticky[k] != null:
-			_event.rpc_id(peer, k, _sticky[k])
+			LobbySend.one(self, peer, &"_event", [k, _sticky[k]])
 			sent.append(str(k))
 	if not sent.is_empty():
 		print("Net: machine %d caught up on %s" % [peer, ", ".join(sent)])
@@ -569,7 +570,7 @@ func _flush_state(delta: float) -> void:
 	for k in _state_dirty:
 		changes[k] = _state.get(k)  # null = erased
 	_state_dirty.clear()
-	_state_delta.rpc(changes)
+	LobbySend.all(self, &"_state_delta", [changes])
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -612,8 +613,8 @@ func add_sys_handler(kind: String, handler: Callable) -> void:
 
 ## Host: send an engine message to one machine only.
 func sys_send_to(peer: int, kind: String, args: Array) -> void:
-	if mode == "host" and peer in multiplayer.get_peers():
-		_sys_down.rpc_id(peer, kind, args)
+	if mode == "host":
+		LobbySend.one(self, peer, &"_sys_down", [kind, args])
 
 
 ## Send an engine message to the other machine(s) (host -> every client, or client -> host), reliably.
@@ -621,7 +622,7 @@ func sys_send(kind: String, args: Array) -> void:
 	if not connected:
 		return
 	if mode == "host":
-		_sys_down.rpc(kind, args)
+		LobbySend.all(self, &"_sys_down", [kind, args])
 	elif mode == "client":
 		_sys_up.rpc_id(1, kind, args)
 
@@ -699,7 +700,8 @@ func go_to_arcade() -> void:
 	if mode == "client" and connected:
 		_request_arcade.rpc_id(1)
 	elif mode == "host" and connected:
-		_to_arcade.rpc()
+		LobbySend.all(self, &"_to_arcade")  # (call_local: .rpc() ran it here too)
+		_to_arcade()
 	else:
 		_to_arcade()
 
@@ -707,7 +709,8 @@ func go_to_arcade() -> void:
 @rpc("any_peer", "call_remote", "reliable")
 func _request_arcade() -> void:
 	if mode == "host":
-		_to_arcade.rpc()
+		LobbySend.all(self, &"_to_arcade")
+		_to_arcade()
 
 
 @rpc("authority", "call_local", "reliable")

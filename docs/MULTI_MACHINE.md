@@ -162,9 +162,11 @@ safe point**, so a deploy never changes a game someone is playing:
   differs permanently (it missed a deploy) doesn't block a start: LAN updates bring it up to date.
 - The menu rebuilds in place: same tab (kept by its id, even an empty one), same highlighted game, same lobby
   connection, no blank frame.
-- The lobby sends RPCs through core/lobby_send.gd (`LobbySend.all` / `LobbySend.one`), never `.rpc()`: only machines
-  still connected get them (a machine leaving for a game stays in the peer list for a moment, and ENet errors "max
-  channels: 0" on a send to it). tests/lobby_send_test.gd checks the arcade and core/safe_apply.gd.
+- Every machine-to-machine RPC goes through core/lobby_send.gd (`LobbySend.all` / `LobbySend.one`), never `.rpc()` or
+  `.rpc_id(id, ...)` (to the host, id 1, is fine): only machines still connected get them (a machine leaving for a game
+  stays in the peer list for a moment, and ENet errors "max channels: 0" on a send to it). The arcade, safe apply, LAN
+  updates and core/net.gd (every game's host traffic) all do; tests/lobby_send_test.gd scans every script outside
+  addons/ and tests/.
 - Your game can mark its own safe moment (between levels): `get_tree().current_scene.set_meta("safe_to_apply",
   true)`. It only counts when the game isn't networked.
 - Switch on at once: `DUO_APPLY_NOW=1 duo-deploy "msg"`, or `touch <game>/.dev/apply_now` on one machine.
@@ -234,6 +236,12 @@ local network"). It works with the Steam Machine switched off: any machine holdi
   script passes the post-apply compile check) and `tools/lan-update-test` (host + joiners as separate processes with
   their own game copies and test keys on a private port: update, tampering, forged/unknown/revoked signers, wrong
   machine, public address, three Decks with no Steam Machine, rollback, boot guard, mid-game deferral, future stamps).
+
+- **A machine leaving mid-transfer** (for a game, quitting, switched off): the transfer to or from it is cancelled at
+  once with a `LanUpdate: CANCELLED ...` line (its peer_disconnected / server_disconnected, or a send that finds it
+  leaving); the other machines' transfers carry on. A cancelled fetch keeps its staged files and resumes next time. A
+  machine that vanishes without disconnecting is caught by the 12 s stall check. `tools/lan-update-test j` (landings
+  touching LAN updates run `a j`; the full suite runs nightly as lan_update_multi).
 
 ## Everything hot-reloads (addons/boot, core/services.gd, core/dev/gdev_main.gd)
 

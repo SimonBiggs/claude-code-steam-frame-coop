@@ -21,7 +21,7 @@ sed -i 's|^config/name="Duo Arena"$|config/name="Duo Arena Nightly"|' "$SRC/proj
 COMMIT=$(git -C "$LIVE" rev-parse --short HEAD)
 cd "$SRC" || exit 1
 timeout 900 godot-test --headless --path . --import >/dev/null 2>&1
-if [ $# -gt 0 ]; then TESTS=(); for a in "$@"; do [[ $a == standalone_* ]] || TESTS+=("$a"); done; else TESTS=(); for f in tests/*_test.gd; do TESTS+=("$(basename "$f" .gd)"); done; fi
+if [ $# -gt 0 ]; then TESTS=(); for a in "$@"; do [[ $a == standalone_* || $a == lan_update_multi ]] || TESTS+=("$a"); done; else TESTS=(); for f in tests/*_test.gd; do TESTS+=("$(basename "$f" .gd)"); done; fi
 # lan_update_test compiles a deliberately broken script (its "Parse Error" is expected); it decides by exit code
 # (GODOT_TEST_ERRORS_OK=1 for it, or godot-test would turn its exit 0 into 1).
 run_one() {
@@ -37,6 +37,13 @@ export -f run_one; export OUT
 rm -f "$OUT/.results"
 T0=$(date +%s)
 [ ${#TESTS[@]} -gt 0 ] && printf '%s\n' "${TESTS[@]}" | xargs -P 2 -I{} bash -c 'run_one {}'
+# The LAN update multi-machine suite (tools/lan-update-test: signed updates between 2-3 headless machines, refusals,
+# rollback, a machine leaving mid-transfer) had no automatic run at all (2026-11-26); "lan_update_multi" in the json.
+if [ $# -eq 0 ] || printf '%s\n' "$@" | grep -qx lan_update_multi; then
+  t0=$(date +%s)
+  DUO_PORT=$((20000 + RANDOM % 10000)) timeout 1500 tools/lan-update-test >"$OUT/logs/lan_update_multi.log" 2>&1
+  echo "lan_update_multi $? $(( $(date +%s) - t0 ))" >>"$OUT/.results"
+fi
 # The standalone games (~/GodotProjects/<game>/tests/run.sh, e.g. Sheepdog Scramble, Sprout Hop) get their FULL run here
 # too (no GEN_QUICK): landings run them quick, and nothing else ran the full sweeps (2026-11-26: Sheepdog's full field
 # sweep outgrew its runner's 600 s timeout unnoticed). Each runs on its own snapshot of the game's repo;
@@ -66,6 +73,9 @@ for line in open(os.path.join(out, ".results")):
     ok = code == "0" and any("PASS" in l for l in verdict) and not any(re.search(r"\bFAIL\b|SCRIPT ERROR", l) for l in verdict)
     if t == "lan_update_test":
         ok = code == "0" and any("PASS" in l for l in verdict)
+    if t == "lan_update_multi":  # tools/lan-update-test decides by its exit code (it ends with BOT RESULT)
+        ok = code == "0"
+        verdict = [l for l in lines if re.search(r"BOT RESULT|FAILED:", l)]
     if t.startswith("standalone_"):  # a game's tests/run.sh decides by its exit code
         ok = code == "0"
         verdict = [l for l in lines if re.search(r"passed|FAIL", l)]

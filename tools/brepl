@@ -81,12 +81,21 @@ if (args[0] === "--serve") {
   };
   const jobs = new Map();
   let jobSeq = 0;
-  const start = (name, fn) => {
-    const job = { id: ++jobSeq, name, started: Date.now(), status: "running", lines: [], images: [], value: undefined, background: false, polled: false };
+  // Every job has a time limit (2026-11-26: an agent's `while (true) { await Bun.sleep(5000); ... }` job, #639
+  // safeapply_wait1, ran 3.5 h until a restart). JS can't kill a promise, so the REAPER (below, every 15 s) marks a job
+  // past its limit "timed out", posts it to the channel and aborts its signal; from then on that job's next
+  // Bun.sleep(...) / jobSleep(...) / dev.sh(...) throws, which ends any polling loop. Default JOB_LIMIT_S (3 h,
+  // env BREPL_JOB_TIMEOUT); bg(name, fn, {timeout: seconds}) sets one job's limit (at most 24 h: nothing runs forever).
+  // Inside a job: jobSignal() is its AbortSignal (pass it to fetch / spawn), jobCheck() throws once it's aborted.
+  const JOB_LIMIT_S = Number(process.env.BREPL_JOB_TIMEOUT ?? 3 * 3600), JOB_MAX_S = 24 * 3600;
+  const start = (name, fn, limitS = JOB_LIMIT_S) => {
+    const job = { id: ++jobSeq, name, started: Date.now(), status: "running", lines: [], images: [], value: undefined, background: false, polled: false,
+      abort: new AbortController(), limitS: Math.min(Math.max(Number(limitS) || JOB_LIMIT_S, 1), JOB_MAX_S) };
     job.promise = als.run(job, () => Promise.resolve().then(fn)).then(
-      (v) => { job.status = "done"; job.value = v; for (const x of [v].flat()) if (typeof x === "string" && IMG.test(x) && !job.images.includes(x)) job.images.push(x); },
-      (e) => { job.status = "failed"; job.value = `Error: ${e?.stack ?? e}`; },
+      (v) => { if (job.status !== "running") return; job.status = "done"; job.value = v; for (const x of [v].flat()) if (typeof x === "string" && IMG.test(x) && !job.images.includes(x)) job.images.push(x); },
+      (e) => { if (job.status !== "running") return; job.status = "failed"; job.value = `Error: ${e?.stack ?? e}`; },
     ).finally(() => {
+      if (job.reaped) return;  // (already reported by the reaper)
       job.ended = Date.now();
       if (!job.background) return;
       job.polled = true;
@@ -95,6 +104,26 @@ if (args[0] === "--serve") {
     return job;
   };
   const toBackground = (job) => { job.background = true; jobs.set(job.id, job); };
+  const aborted = (job) => new Error(`job #${job.id} ${job.name} timed out after ${job.limitS}s (brepl reaper)`);
+  globalThis.jobSignal = () => als.getStore()?.abort?.signal;
+  globalThis.jobCheck = () => { const j = als.getStore(); if (j?.abort?.signal.aborted) throw aborted(j); };
+  const sleep0 = Bun.sleep.bind(Bun);
+  globalThis.jobSleep = Bun.sleep = (ms) => {
+    const j = als.getStore();
+    if (j?.abort?.signal.aborted) return Promise.reject(aborted(j));
+    return sleep0(ms);
+  };
+  setInterval(() => {
+    for (const job of jobs.values()) {
+      if (job.status !== "running" || Date.now() - job.started < job.limitS * 1000) continue;
+      job.status = "timed out";
+      job.reaped = true;
+      job.ended = Date.now();
+      job.polled = true;
+      job.abort.abort(aborted(job));
+      send("⚠ brepl reaper", `job #${job.id} ${job.name} ran over its ${job.limitS}s limit: marked timed out; its next Bun.sleep / dev.sh throws (bg(name, fn, {timeout: s}) for a longer limit)`);
+    }
+  }, 15000).unref?.();
   // The channel (Simon, 2026-10-24): one stream anything can write to at any time: send(source, text,
   // images) from code, pipe(source, stream) for a process's output, `cmd | brepl --pipe SOURCE` from the
   // shell, and every background job when it finishes. poll() / brepl_poll returns all entries not yet
@@ -132,11 +161,11 @@ if (args[0] === "--serve") {
   };
   const show_ = (v) => (v === undefined ? [] : [typeof v === "string" ? v : inspect(v, { depth: 4, colors: false })]);
   const render = (job) => [...job.lines, ...show_(job.value)].join("\n") + "\n" + (job.images.length ? `\u0001SHOW ${JSON.stringify([...new Set(job.images)])}\n` : "");
-  globalThis.bg = (name, fn) => {
-    if (typeof name === "function") [name, fn] = ["job", name];
-    const job = start(name, () => fn({ log: console.log, show }));
+  globalThis.bg = (name, fn, opts = {}) => {
+    if (typeof name === "function") [opts, fn, name] = [fn ?? {}, name, "job"];
+    const job = start(name, () => fn({ log: console.log, show, signal: als.getStore()?.abort?.signal }), opts.timeout);
     toBackground(job);
-    return `started job #${job.id} ${name} (result goes to the channel: brepl_poll)`;
+    return `started job #${job.id} ${name} (result goes to the channel: brepl_poll; time limit ${job.limitS}s)`;
   };
   // Never waits (Simon): returns at once with whatever arrived; a Monitor on channel.jsonl says when to look.
   globalThis.poll = ({ max = 200 } = {}) => {
@@ -162,7 +191,7 @@ if (args[0] === "--serve") {
     for (const e of hits) show(e.images);
     return hits.map((e) => `[${e.t}] ${e.source}\n${e.text}`).join("\n\n") || "no match";
   };
-  globalThis.jobs = () => [...jobs.values()].map((j) => ({ id: j.id, name: j.name, status: j.status, secs: Math.round(((j.ended ?? Date.now()) - j.started) / 1000), polled: j.polled }));
+  globalThis.jobs = () => [...jobs.values()].map((j) => ({ id: j.id, name: j.name, status: j.status, secs: Math.round(((j.ended ?? Date.now()) - j.started) / 1000), limit: j.limitS, polled: j.polled }));
   // Nothing may block (Simon, 2026-10-24: "make sure that none of them block"). JS can't interrupt synchronous
   // code, so: running jobs are mirrored to jobs.json and channel.jsonl is on disk, letting brepl_poll answer from
   // the files when the server is frozen; the CLI gives up waiting after FG_SECONDS + 2; and alerts.ts's freeze

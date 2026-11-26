@@ -32,8 +32,10 @@ const TOOL_COPIES: Record<string, string> = {  // installed file -> repo copy (k
   [join(HOME, ".config/systemd/user/brepl.service")]: "tools/systemd/brepl.service", [join(BIN, "frame-at")]: "tools/frame-at", [join(BIN, "session-env")]: "tools/session-env", [join(HOME, "GodotProjects/duo-arena-deck-build/session-env")]: "tools/session-env", [join(BIN, "duo-deploy-frame")]: "tools/duo-deploy-frame",
 };
 
-/** Run a shell command: {code, out} (stdout+stderr, trimmed). Never throws. */
+/** Run a shell command: {code, out} (stdout+stderr, trimmed). Never throws, except inside a brepl job the reaper has
+ *  timed out (brepl core: jobCheck), so a `while (true) { await dev.sh(...) }` loop ends there. */
 export async function sh(cmd: string, cwd = HOME) {
+  (globalThis as any).jobCheck?.();
   const { safeCwd } = await import(`${HOME}/.local/share/gdev/godot.ts`);
   const r = await $`bash -c ${cmd}`.cwd(safeCwd(cwd)).nothrow().quiet();  // a deleted cwd (removed worktree) falls back to HOME
   return { code: r.exitCode, out: (r.stdout.toString() + r.stderr.toString()).trim() };
@@ -302,6 +304,10 @@ export async function debt() {
   // The shared-globals guard (see installGlobalsGuard) must be live: without it agents' generic globals clash again.
   try { (globalThis as any).__breplLint?.("(async () => (WT = 1\n))"); issues.push({ kind: "brepl-guard", what: "brepl's shared-globals guard is not refusing generic globals (WT = ...)", fix: "reload dev.ts (loadModule('dev')) and check installGlobalsGuard()" }); } catch {}
   if (!(globalThis as any).__evalGuard) issues.push({ kind: "brepl-guard", what: "brepl's shared-globals guard is not installed", fix: "loadModule('dev')" });
+  // Background jobs have a time limit (brepl core reaper, 2026-11-26: an endless polling job ran 3.5 h). An older core
+  // without it still runs (core edits need a restart), and any job past 24 h means the reaper isn't working.
+  if (typeof (globalThis as any).jobCheck !== "function") issues.push({ kind: "brepl-reaper", what: "the running brepl core has no job reaper (jobs can run forever)", fix: "brepl --restart when no jobs are running (tools/brepl is installed already)" });
+  for (const j of ((globalThis as any).jobs?.() ?? []).filter((j: any) => j.status === "running" && j.secs > 24 * 3600)) issues.push({ kind: "brepl-reaper", what: `job #${j.id} ${j.name} has run ${Math.round(j.secs / 3600)} h`, fix: "brepl --restart when nothing else runs; check the reaper in tools/brepl" });
   for (const f of globalsGuardFailures()) issues.push({ kind: "brepl-guard", what: `shared-globals guard test case fails: ${f}`, fix: "fix genericGlobals / declaredNames in dev.ts (tools/brepl-dev.ts) until GLOBALS_GUARD_CASES all pass" });
   // Bun.$ must run bash, not Bun's own shell (which refuses two redirects / case, and silently mis-runs for loops, $?): installShellFix.
   for (const f of await shellFixFailures()) issues.push({ kind: "brepl-shell", what: `Bun.$ shell case fails: ${f}`, fix: "fix installShellFix / bashScript in dev.ts (tools/brepl-dev.ts) until SHELL_CASES all pass" });
@@ -770,6 +776,8 @@ const rport = () => 20000 + Math.floor(Math.random() * 10000);
 /** Shared-code checks dev.land runs when the branch changes a matching path (run in staging). */
 export const PATH_CHECKS: { name: string; paths: RegExp; cmd: string; pass: string }[] = [
   { name: "telemetry-push", paths: /core\/telemetry|tools\/duo-telemetry-recv|tools\/telemetry-push-test|core\/services\.gd/, cmd: "tools/telemetry-push-test .", pass: "PASS telemetry-push-test" },
+  // LAN updates between machines: a plain update (a) and a machine leaving mid-transfer (j); the whole suite runs nightly.
+  { name: "lan-update", paths: /core\/lan_update|core\/lobby_send\.gd|tools\/lan-update-test|tests\/lan_update_bot/, cmd: "tools/lan-update-test a j", pass: "BOT RESULT: PASS" },
 ];
 
 export const LAND_GUARDS: Record<string, { name: string; scene: string; env: Record<string, string>; quitAfter: number; timeout: number }[]> = {
