@@ -423,8 +423,57 @@ def t_future(base):
     refusal("i", "bundle stamped an hour ahead: refused", g, "stamped in the future")
 
 
+def t_leave(base):
+    """(j) a machine leaves in the middle of a transfer (2026-11-26, core/lan_update.gd _peer_gone): the transfer to or
+    from it is cancelled at once with a visible CANCELLED line, the other machines carry on, nothing waits on it, and
+    no message goes to it (no ENet "Unable to send packet" errors)."""
+    print("(j) a machine leaves mid-transfer")
+    h = make_newer(base, f"{W}/j-host", "steam-machine", NOW - 2000, "j")
+    with open(h + "/games/duo_arena/lan_update_big.md", "w") as f:  # big enough to still be moving when someone leaves
+        f.write("".join(f"{i:08x} {random.getrandbits(160):040x}\n" for i in range(40000)))
+    sign(h, "steam-machine", NOW - 2000)
+    slow = {"DUO_UPDATE_RATE": "150000", "DUO_UPDATE_RECEIVE": "0"}
+    # j1: joiner A leaves while fetching; joiner B, fetching at the same time, still updates.
+    a, b = copy(base, f"{W}/j-A"), copy(base, f"{W}/j-B")
+    before_a = tree_hash(a)
+    ph = start("j-host", h, True, env=slow)
+    time.sleep(3)
+    pa = start("j-A", a, False, scene="res://tests/lan_update_bot.tscn", env={"LAN_BOT_LEAVE": "fetching"})
+    pb = start("j-B", b, False)
+    left = wait_for(pa, r"BOT: leaving the lobby in the middle of the transfer.*", 60)
+    ok("j1", left, "joiner A left while its update was still downloading", left or log(pa)[-600:])
+    t0 = time.time()
+    line = wait_for(ph, r"LanUpdate: CANCELLED serving the update to peer \d+: it (left|is leaving).*", 15)
+    ok("j1", line and time.time() - t0 < 8, f"host cancelled the transfer to A at once ({time.time() - t0:.1f} s)", line or log(ph)[-800:])
+    res = wait_for(pa, r"BOT RESULT: \w+", 20)
+    ok("j1", res and "PASS" in res, "A stopped fetching after leaving", res or log(pa)[-400:])
+    ok("j1", tree_hash(a) == before_a and "UPDATED" not in log(pa), "nothing half-written to A's game")
+    lb = wait_for(pb, r"LanUpdate: UPDATED to .*", 90)
+    ok("j1", lb, "joiner B carried on and updated", lb or log(pb)[-800:])
+    ok("j1", same_code(h, b) == "", "B has the host's code")
+    stop(pa, pb, ph)  # (j2 needs the lobby port)
+    # j2: the host leaves while serving; the joiner cancels at once (not after the 12 s stall) and keeps running.
+    c = copy(base, f"{W}/j-C")
+    before_c = tree_hash(c)
+    ph2 = start("j-host2", h, True, scene="res://tests/lan_update_bot.tscn", env=dict(slow, LAN_BOT_LEAVE="serving"))
+    time.sleep(3)
+    pc = start("j-C", c, False)
+    left = wait_for(ph2, r"BOT: leaving the lobby in the middle of the transfer.*", 60)
+    ok("j2", left, "the host left while serving the update", left or log(ph2)[-600:])
+    t0 = time.time()
+    line = wait_for(pc, r"LanUpdate: (CANCELLED fetching update \S+: the machine sending it \(peer 1\) (left|is leaving)|left the lobby during the update).*", 15)
+    ok("j2", line and time.time() - t0 < 8, f"joiner cancelled its fetch at once ({time.time() - t0:.1f} s)", line or log(pc)[-800:])
+    time.sleep(3)
+    ok("j2", pc.poll() is None, "joiner still running (nothing hung or crashed)")
+    ok("j2", tree_hash(c) == before_c, "nothing half-written to the joiner's game")
+    stop(ph, ph2, pc)
+    for p in (ph, ph2, pa, pb, pc):
+        errs = script_errors(p) + [l for l in log(p).splitlines() if "Unable to send packet" in l]
+        ok("j", not errs, f"{p.name}: no SCRIPT ERRORs, no sends to a machine that left", "\n".join(errs[:3]))
+
+
 TESTS = {"a": t_update, "b": t_tamper, "c": t_source, "d": t_three_decks, "e": t_rollback, "f": t_midgame,
-         "g": t_revoke, "h": t_dev, "i": t_future}
+         "g": t_revoke, "h": t_dev, "i": t_future, "j": t_leave}
 
 if __name__ == "__main__":
     want = sys.argv[1:] or list(TESTS)
