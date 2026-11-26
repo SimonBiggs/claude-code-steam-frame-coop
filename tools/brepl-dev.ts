@@ -330,6 +330,14 @@ export async function debt() {
   for (const f of globalsGuardFailures()) issues.push({ kind: "brepl-guard", what: `shared-globals guard test case fails: ${f}`, fix: "fix genericGlobals / declaredNames in dev.ts (tools/brepl-dev.ts) until GLOBALS_GUARD_CASES all pass" });
   // Bun.$ must run bash, not Bun's own shell (which refuses two redirects / case, and silently mis-runs for loops, $?): installShellFix.
   for (const f of await shellFixFailures()) issues.push({ kind: "brepl-shell", what: `Bun.$ shell case fails: ${f}`, fix: "fix installShellFix / bashScript in dev.ts (tools/brepl-dev.ts) until SHELL_CASES all pass" });
+  // Channel followers must never replay old entries (2026-11-26: `tail -n0 -F channel.jsonl` re-printed the whole
+  // file each time brepl's startup trimmed it, flooding the main session with 11-02..11-10 alerts). The cases follow a
+  // fake channel through appends, a shrinking rewrite, a rename and a renumber: channel-watch.ts followChannel and
+  // family-link follow_channel. Plus: no installed tool may follow the channel with tail again.
+  try { const { channelCaseFailures } = await import(`${HOME}/.local/share/brepl/channel-watch.ts?t=${Date.now()}`); for (const f of await channelCaseFailures()) issues.push({ kind: "channel-replay", what: f, fix: "fix followChannel in ~/.local/share/brepl/channel-watch.ts (tools/brepl-channel-watch.ts) until channelCaseFailures() is empty" }); }
+  catch (e: any) { issues.push({ kind: "channel-replay", what: `channel-watch cases could not run: ${String(e?.message ?? e).split("\n")[0]}`, fix: "see channelCaseFailures in channel-watch.ts" }); }
+  { const r = await sh(`timeout 30 ${BIN}/family-link channel-test 2>&1`); if (r.code !== 0) issues.push({ kind: "channel-replay", what: `family-link channel-test: ${r.out.trim().split("\n").pop()}`, fix: "fix follow_channel in ~/.local/bin/family-link (same rules as channel-watch.ts followChannel)" }); }
+  for (const f of await channelTailFollowers()) issues.push({ kind: "channel-replay", what: `${f} follows the brepl channel with tail -F (replays the whole file when brepl rewrites it)`, fix: "use followChannel (channel-watch.ts) / follow_channel (family-link): a seq cursor, never the file position" });
   // g.eval must run every statement (control.gd _eval): `a(); b()` used to run only a() (godot.evalCaseFailures).
   try { const { evalCaseFailures } = (globalThis as any).godot?.evalCaseFailures ? (globalThis as any).godot : await import(`${HOME}/.local/share/gdev/godot.ts?t=${Date.now()}`); for (const f of await evalCaseFailures())issues.push({ kind: "g.eval", what: `g.eval case fails: ${f}`, fix: "fix _eval / _split_statements in ~/.local/share/gdev/control.gd (tools/control.gd) until EVAL_CASES in godot.ts all pass" }); }
   catch (e: any) { issues.push({ kind: "g.eval", what: `g.eval cases could not run: ${String(e?.message ?? e).split("\n")[0]}`, fix: "see evalCaseFailures in godot.ts" }); }
@@ -1626,6 +1634,25 @@ export const SHELL_CASES: [string[], any[] | (() => any[]), string][] = [
   [["echo hidden 1>&2; f() { echo fn; }; f"], [], "fn"],
   [["cat < ", ""], () => [new Response("from-bun-shell")], "from-bun-shell"],  // a Bun-only value still works (Bun's shell)
 ];
+/** Installed tools that follow the brepl channel with `tail -f/-F` (code lines, not comments): each one replays the
+ *  whole channel when brepl rewrites the file (dev.debt kind channel-replay, 2026-11-26). One-shot `tail -n N` reads are fine. */
+export const CHANNEL_TAIL_RE = /tail\b.{0,40}?["'\s]-[a-zA-Z0-9]*[fF]\b.{0,80}?(channel\.jsonl|CHANNEL\b)/;
+export async function channelTailFollowers(): Promise<string[]> {
+  const dirs = [BIN, join(HOME, ".local/share/brepl")];
+  const out: string[] = [];
+  for (const d of dirs) {
+    for (const name of await readdir(d).catch(() => [] as string[])) {
+      if (/\.bak|~$|\.pyc$/.test(name)) continue;
+      const p = join(d, name);
+      let text = "";
+      try { if ((await stat(p)).size > 2_000_000) continue; text = await readFile(p, "utf8"); } catch { continue; }
+      if (text.includes("\u0000")) continue;  // binaries
+      if (text.split("\n").some((l) => !/^\s*(#|\/\/|\*)/.test(l) && CHANNEL_TAIL_RE.test(l))) out.push(p);
+    }
+  }
+  return out;
+}
+
 export async function shellFixFailures(): Promise<string[]> {
   const bad: string[] = [];
   if ((globalThis as any).__shellFix !== 2) bad.push("Bun.$ -> bash is not installed (loadModule('dev'))");

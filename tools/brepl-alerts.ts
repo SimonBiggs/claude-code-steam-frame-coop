@@ -9,6 +9,7 @@
 import { $ } from "bun";
 import { stat, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { staleReason } from "./channel-watch.ts";
 
 const HOME = process.env.HOME!;
 const send = (source: string, text: string, images: string[] = []) => (globalThis as any).send(`⚠ ${source}`, text, images);
@@ -64,7 +65,9 @@ function runTail(a: Alert) {
       while ((i = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
-        if (line && a.match!.test(line)) { a.last = line; post(a, line.slice(0, 300)); }
+        // A rotated/rewritten log makes `tail -F` print it all again: never re-post a line dated over STALE_MS ago
+        // (channel-watch.ts staleReason, the same rule the channel followers use; 2026-11-26 replay of 11-02 lines).
+        if (line && a.match!.test(line) && !staleReason({ text: line })) { a.last = line; post(a, line.slice(0, 300)); }
       }
     }
     if (a.on) a.timer = setTimeout(() => runTail(a), 5000);  // the command died: restart it

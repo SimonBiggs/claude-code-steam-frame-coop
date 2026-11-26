@@ -437,10 +437,13 @@ def active_job():
     for line in reversed(lines):
         try:
             e = json.loads(line)
-            h, m, sec = (int(x) for x in str(e.get("t", "")).split(":"))
+            if isinstance(e.get("ts"), (int, float)):  # brepl stamps entries in ms since 2026-11-26: exact age
+                age = max(0.0, now() - e["ts"] / 1000)
+            else:
+                h, m, sec = (int(x) for x in str(e.get("t", "")).split(":"))
+                age = (tod - (h * 3600 + m * 60 + sec)) % 86400
         except Exception:
             continue
-        age = (tod - (h * 3600 + m * 60 + sec)) % 86400
         if age >= KEEP_IDLE:
             break  # older entries only get older
         if str(e.get("source", "")).startswith("job"):
