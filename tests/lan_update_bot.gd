@@ -3,11 +3,16 @@ extends Node
 ## root, opens the real arcade, and when the updater has downloaded + verified an update it starts a "game" at once.
 ## The update must NOT be applied during the game, only after returning to the arcade menu.
 ## Own runner: tools/lan-update-test.py (brepl dev.bots.all skips it; alone or under multibot it FAILs on purpose).
+## LAN_BOT_LEAVE=fetching / serving (tools/lan-update-test "j"): instead, this machine LEAVES the lobby in the middle of
+## a transfer (closes its connection, the way a machine leaving for a game does) once it is fetching file data /
+## serving one; the other machines' logs are checked by the runner.
 
 const ARCADE := "res://arcade.tscn"
 var t := 0.0
 var phase := "wait"
 var before := ""
+var leave := OS.get_environment("LAN_BOT_LEAVE")
+var left_at := -1.0
 
 
 func _ready() -> void:
@@ -32,6 +37,9 @@ func _process(delta: float) -> void:
 		return
 	var u := get_node_or_null("/root/LanUpdate")
 	if u == null:
+		return
+	if leave != "":
+		_leave_mode(u)
 		return
 	match phase:
 		"wait":
@@ -61,3 +69,28 @@ func _process(delta: float) -> void:
 				get_tree().change_scene_to_file(ARCADE)
 				phase = "back"
 				t = 60.0
+
+
+func _leave_mode(u: Node) -> void:
+	if left_at == INF:
+		return
+	if left_at < 0.0:
+		var job: Dictionary = u.get("job")
+		var mid := not job.is_empty() and str(job.get("stage", "")) == "files" and int(job.get("off", 0)) > 0 if leave == "fetching" \
+			else not (u.get("serving") as Dictionary).is_empty() and not (u.get("queue") as Array).is_empty()
+		if mid:
+			print("BOT: leaving the lobby in the middle of the transfer (%s)" % leave)
+			multiplayer.multiplayer_peer.close()
+			left_at = t
+		return
+	# (the arcade rejoins the lobby by itself a moment later and may start fetching again: only the cancel counts)
+	if (u.get("job") as Dictionary).is_empty():
+		print("BOT: the fetch was cancelled %.2f s after leaving" % (t - left_at))
+		print("BOT RESULT: PASS")
+		left_at = INF
+		preload("res://tests/bot_end.gd").quit_quietly(get_tree(), 0)
+	elif t - left_at > 3.0:
+		print("BOT ASSERT FAILED: still fetching 3 s after leaving the lobby")
+		print("BOT RESULT: FAIL")
+		left_at = INF
+		preload("res://tests/bot_end.gd").quit_quietly(get_tree(), 1)
