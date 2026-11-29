@@ -38,6 +38,13 @@ extends Node3D
 ##    for the run). Bonk a GATE (a chasm, a big block, brambles) while you hold its tool and it opens onto a little vault
 ##    with a HEART PIECE; 4 pieces = +1 heart for every hero. Each camp's shop has a heart piece on a gold stand that costs
 ##    more than a floor's gold (save up!) and a TOP TIP sign. Mimics are rare now (a surprise) and drop more gold.
+##  - CINDER'S SPARKS (sparks.gd): at every camp a shower of coloured sparks flies out of the campfire, each with a ring
+##    where it lands: catch them (in the air = CATCH! +2 gold) before they fizzle. They stack all run: MIGHTY hits
+##    harder, SWIFT runs faster, HEARTY +1 heart, LUCKY gold from every room; one of each = RAINBOW (a potion). Seeded
+##    and proven fair (tests/dungeon_delve_sparks_test.gd): one hero can catch every spark of every shower.
+##  - QUICK DIVE (the green pad): one biome, floors QUICK_FLOORS (1, 2, then the boss) with a spark camp between, ~10
+##    minutes, BRAVE rules, a clock on the HUD; the results show the time vs the best and where the next dive goes (the
+##    open biomes in turn: quick_zone_for). Saved in deep.quick {runs, best {biome: s}, sparks}.
 ##  - Persistence (main.save "deep"): best depth, bosses beaten, unlocked hats (the hat stand in the
 ##    practice room: bonk it to swap hats) and starting perks (a potion, +1 heart, bombs).
 ## The host runs everything; other machines build the same floor from the seed and mirror the state
@@ -85,6 +92,9 @@ const STAIRS_R := 1.5
 const ATTACK_REACH := 1.05
 const PADS := {"brave": Vector3(-2.2, 0.0, -2.5), "heroic": Vector3(2.2, 0.0, -2.5), "daily": Vector3(-3.5, 0.0, 2.7), "quick": Vector3(0.0, 0.0, -3.4)}
 const QUICK_COLOR := Color(0.45, 1.0, 0.6)  ## QUICK DIVE pad: green (one biome, ~10 minutes)
+## The QUICK DIVE's floors of its biome: the first two, then straight to the boss (bots took ~8 min for all four, and
+## the family's one measured floor took twice a bot's time; floorgen builds any floor for whatever tools the party holds).
+const QUICK_FLOORS: Array[int] = [0, 1, 3]
 const DAILY_COLOR := Color(1.0, 0.82, 0.3)  ## TODAY'S pad: gold (never blue: that's BRAVE)
 const TELL_COLOR := Color(1.0, 0.35, 0.2)
 const TELL_HOT := Color(1.0, 0.55, 0.15)
@@ -201,12 +211,14 @@ var bubbles := {}  ## slot -> bubble node (BUBBLE SHIELD)
 var friend := {}  ## this floor's caged friend (friends.gd pick: {"id", "room", "p"}), {} for none; every machine
 var friend_node := {}  ## every machine: {"root", "bars", "pet", "ring", "t"} for the cage on this floor
 var rumble_t := -1.0  ## Host: seconds to the next fall (RUMBLY floors, rumble.gd); < 0 = not fighting
-var quick := false  ## Host: this run is a QUICK DIVE (one biome's 4 floors, BRAVE rules, timed; ends at its boss)
+var quick := false  ## Host: this run is a QUICK DIVE (QUICK_FLOORS of one biome, BRAVE rules, timed; ends at its boss)
 var quick_zone_v := 0  ## Host: the QUICK DIVE's biome
 var shower: Array = []  ## Host: this camp's CINDER'S SPARKS still to throw (sparks.gd shower)
 var shower_t := 0.0  ## Host: seconds since the camp started
 var shower_out := 0  ## Host: sparks thrown at this camp
 var shower_got := 0  ## Host: ... and caught
+var knight_to := Vector3.INF  ## Host: where a blink is taking the VR knight (_blink_knight), INF when none
+var spark_rings := 0  ## every machine: spark landing rings drawn (tests: a TV machine draws them too)
 var season := ""  ## spring / summer / autumn / winter (core/season_kit.gd override: ARCADE_SEASON)
 
 
@@ -847,7 +859,19 @@ func floor_goal(pos: Vector3) -> Dictionary:
 		"portal": net.state_get("d_portal", null), "tools": int(tl[0]) if tl.size() > 0 else 0, "grabs": grabs})
 
 
+## Host: move the VR knight with the comfort blink. Until the blink places him, the game already counts him at `to`:
+## his old spot can be a room of the NEW floor (a camp's one room sits where a floor's room 2 is), and for those 0.18 s
+## he woke that room, shut its doors and pulled everyone in behind a puzzle door (seed 432278 floor 1-2, 2026-11-29).
+func _blink_knight(to: Vector3, yaw: float) -> void:
+	knight_to = to
+	main.blink(func() -> void:
+		main.vr_rig.place(to, yaw)
+		knight_to = Vector3.INF)
+
+
 func _feet_of(slot: int) -> Vector3:
+	if _is_knight(slot) and knight_to != Vector3.INF:
+		return Vector3(knight_to.x, 0.0, knight_to.z)
 	if _is_knight(slot):
 		var hp: Vector3 = main.vr_rig.head_position()
 		return Vector3(hp.x, 0.0, hp.z)
@@ -1127,7 +1151,7 @@ func load_floor(z: int, fl: int, k: String) -> void:
 	for s in main.heroes:
 		main._warp_hero(int(s), at)
 	if main.vr_rig != null:
-		main.blink(func() -> void: main.vr_rig.place(at + Vector3(0.0, 0.0, 0.8), 0.0))
+		_blink_knight(at + Vector3(0.0, 0.0, 0.8), 0.0)
 	net.event("d_floor", [z, fl, k])
 	_floor_banner(z, fl, k)
 	if k != "shop" and fl == 0 and not story_zones.has(z):  # a new biome this run (not a checkpoint restart)
@@ -1806,8 +1830,7 @@ func _pull_stragglers() -> void:
 		if FloorGen.room_at(f, hp) != lock_room:
 			main._warp_hero(int(s), at)
 	if main.vr_rig != null and FloorGen.room_at(f, _feet_of(0)) != lock_room:
-		var to := at
-		main.blink(func() -> void: main.vr_rig.place(to, NAN))
+		_blink_knight(at, NAN)
 
 
 ## from: where the players came in. Mixed groups: shooters and healers stand at the far side, behind
@@ -2529,7 +2552,7 @@ func _fall(slot: int, r: int, at: Vector3) -> void:
 			best = q.distance_to(at)
 			back = q
 	if _is_knight(slot):
-		main.blink(func() -> void: main.vr_rig.place(back, NAN))
+		_blink_knight(back, NAN)
 	else:
 		main._warp_hero(slot, back)
 
@@ -3019,6 +3042,7 @@ func _throw_spark(sp: Dictionary) -> void:
 
 ## Every machine: the ring where a spark will land (its colour, flashing faster as it comes down, glowing while it waits).
 func _spark_ring(at: Vector3, k: int, flight: float) -> void:
+	spark_rings += 1
 	var col: Color = Sparks.LIST[k - Sparks.BASE]["color"] if Sparks.is_kind(k) else Color.WHITE
 	tele.shape("circle", at, Vector3.FORWARD, Vector2(Sparks.RING_R, 0.0), col, flight, {"style": "disc", "stay": Sparks.GROUND, "hot": col.lightened(0.4), "alpha": 0.4, "y": 0.04})
 
@@ -3099,6 +3123,8 @@ func _next_floor() -> void:
 		return
 	if FloorGen.is_boss_floor(floor_i):
 		after = [zone + 1, 0]  # (past the third zone: the endless depths)
+	elif quick and QUICK_FLOORS.find(floor_i) >= 0 and QUICK_FLOORS.find(floor_i) + 1 < QUICK_FLOORS.size():
+		after = [zone, QUICK_FLOORS[QUICK_FLOORS.find(floor_i) + 1]]
 	else:
 		after = [zone, floor_i + 1]
 	load_floor(zone, floor_i, "shop")

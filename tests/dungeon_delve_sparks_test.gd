@@ -10,7 +10,10 @@ extends SceneTree
 ##  - sparks of every colour show up, never all one colour; most showers make you move;
 ##  - the build: damage / speed grow per spark and stop at MAX_EACH, RAINBOW needs all four;
 ##  - the same seed gives the same shower; deep.gd throws, catches and draws them on every machine;
-##  - the QUICK DIVE goes to the open biomes in turn (a biome opens when the one before's boss falls).
+##  - the VR knight is only ever moved through deep._blink_knight (his old spot must not wake a room of a new floor);
+##  - the QUICK DIVE goes to the open biomes in turn (a biome opens when the one before's boss falls), and every dive
+##    (each biome x seeds, a party that grabs each tool and one that misses them) is solvable floor by floor: it skips a
+##    floor, so its tools differ from a full run's (FloorGen.gate_problem + FloorGen.solve reach the stairs / boss).
 ## Prints "SCRIPT ERROR: SPARKS ..." for each failure.
 
 const Sparks := preload("res://games/dungeon_delve/sparks.gd")
@@ -64,6 +67,7 @@ func _initialize() -> void:
 	print("SPARKS: average walk to the next spark %.1f m" % (move_dist / maxf(1.0, move_n)))
 	_check_build()
 	_check_quick()
+	_check_quick_runs(seeds)
 	_check_sources()
 	print("SPARKS: %s - %d showers checked, %d failures (%d ms)" % ["PASS" if fails == 0 else "FAIL", checks, fails, Time.get_ticks_msec() - t0])
 	quit(1 if fails > 0 else 0)
@@ -183,12 +187,37 @@ func _check_quick() -> void:
 		_fail("biomes open in order (only the Slime King opens the Bone Crypt)")
 
 
+func _check_quick_runs(seeds: int) -> void:
+	var qf: Array = Deep.QUICK_FLOORS
+	if qf.is_empty() or int(qf[0]) != 0 or not FloorGen.is_boss_floor(int(qf.back())):
+		_fail("a QUICK DIVE must start on a biome's first floor and end on its boss floor (%s)" % str(qf))
+	for sd in seeds:
+		var seed_v := 5000 + sd * 104729
+		for z in FloorGen.ZONE_COUNT:
+			for style in ["grab", "miss"]:
+				var tools := FloorGen.tools_by(FloorGen.global_floor(z, 0))
+				for fl in qf:
+					var f := FloorGen.generate(seed_v, z, int(fl), false, "floor", tools)
+					checks += 1
+					var why := FloorGen.gate_problem(f)
+					if why != "":
+						_fail("dive seed %d %d-%d (%s, tools %d): %s" % [seed_v, z + 1, int(fl) + 1, style, tools, why])
+					var sol: Dictionary = FloorGen.solve(f, tools)
+					if sol.size() != (f["rooms"] as Array).size():
+						_fail("dive seed %d %d-%d (%s): only %d of %d rooms can be reached" % [seed_v, z + 1, int(fl) + 1, style, sol.size(), (f["rooms"] as Array).size()])
+					if style == "grab" and int(f["tool"]) >= 0:
+						tools |= 1 << int(f["tool"])
+
+
 func _check_sources() -> void:
 	var src := FileAccess.get_file_as_string("res://games/dungeon_delve/deep.gd")
 	for needle in ["_sparks_step(delta)", "\"d_spark\":", "Sparks.might_mul(", "Sparks.swift_mul(", "_collect_spark(slot, st, k, p)",
 			"Sparks.shower(seed_v", "_finish_quick(won)", "\"quick\": Vector3("]:
 		if not src.contains(needle):
 			_fail("deep.gd is missing %s" % needle)
+	# The VR knight's blink: one helper that counts him at his new spot at once (a stale spot woke the wrong room).
+	if src.count("main.blink(") != 1 or not src.contains("func _blink_knight("):
+		_fail("deep.gd: move the VR knight only with _blink_knight (found %d main.blink calls)" % src.count("main.blink("))
 	if not FileAccess.get_file_as_string("res://games/dungeon_delve/loot.gd").contains("Sparks.mesh(kind)"):
 		_fail("loot.gd doesn't draw sparks")
 	if not FileAccess.get_file_as_string("res://games/dungeon_delve/main.gd").contains("\"quick\"]"):
