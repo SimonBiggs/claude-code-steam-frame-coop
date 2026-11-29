@@ -27,6 +27,7 @@ var hold_t := {}
 var saw_results := false
 var round_at_results := 0
 var max_tv := 0
+const THROW_NEAR := 4.6  ## runners carry a ball this near the belly target before throwing (see _steer)
 var max_giant := 0
 var cpu_throws := 0  # most CPU giant throws seen in one round (host / local only: round_stats)
 var inside_cushion := false
@@ -147,6 +148,14 @@ func _steer(slot: int, delta: float) -> void:
 	hold_t["dodge%d" % slot] = -1.0
 	if main._holding(slot) >= 0 or _client_holding(slot):
 		hold_t[slot] = float(hold_t.get(slot, 0.0)) + delta
+		# Run in closer first, like a kid would: the throw leads TumTum's sway, so a 9 m lob (1.1 s in the air) often
+		# misses when he turns, while a 4 m one (0.55 s) nearly always hits. A lone Deck runner gets only 2-3 balls in a
+		# 44 s round, and throwing from the back failed "runners hit the giant's belly (0)" 1 run in 8 (2026-11-29).
+		var tp: Vector3 = main.target_point()
+		var near := Vector2(a.position.x - tp.x, a.position.z - tp.z).length() < THROW_NEAR
+		if not near and float(hold_t[slot]) < 3.0:
+			kit.slot_stick(main.party, slot, "left", _toward(slot, a.position, Vector3(clampf(a.position.x, -2.0, 2.0), 0.0, tp.z + THROW_NEAR - 0.6), 0.2))
+			return
 		if float(hold_t[slot]) > 0.6:
 			hold_t[slot] = 0.0
 			kit.slot_press(main.party, slot, "accept")

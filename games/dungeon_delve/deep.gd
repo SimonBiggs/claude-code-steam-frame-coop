@@ -3773,6 +3773,16 @@ func _apply_doors() -> void:
 	var ob := int(net.state_get("d_open", 0))
 	var lr := int(net.state_get("d_lock", -1))
 	view.set_pass(ob & ~FloorGen.room_door_bits(f, lr), ob)
+	_settle_heroes()
+
+
+## The walkable floor just changed (a fight shut its doors on a hero standing in the doorway, a new floor): every hero
+## this machine owns steps back onto the floor now, not on its next move (DD guard "walkable ground", 2026-11-29).
+func _settle_heroes() -> void:
+	for s in main.heroes:
+		var h: Hero = main.heroes[s]
+		if h.owned and not FloorGen.walkable(view.rects, view.obst, h.position, Hero.RADIUS):
+			h.position = view.clamp(h.position, h.position, Hero.RADIUS)
 
 
 func _apply_all() -> void:

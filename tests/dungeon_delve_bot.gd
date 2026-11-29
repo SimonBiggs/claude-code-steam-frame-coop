@@ -139,11 +139,6 @@ func _watch() -> String:
 					else:
 						goal_texts[String(gg["text"])] = true
 						goal_some += 0.25
-			for h in main.heroes.values():
-				if not FloorGen.walkable(dp.view.rects, dp.view.obst, h.position, 0.05) and FloorGen.room_at(dp.f, h.position) >= 0:
-					off_floor += 1
-					if OS.has_environment("DD_OFF_DEBUG"):
-						print("OFF FLOOR %s room %d speed %.2f floor %s" % [str(h.position.snappedf(0.01)), FloorGen.room_at(dp.f, h.position), h.speed_mul, dp.built_key])
 		if main.net.mode != "client" and not goal_done:
 			var t: Dictionary = dp.tally
 			var reached := false
@@ -198,10 +193,26 @@ func _watch() -> String:
 	return ""
 
 
+## Every frame: no hero this machine moves stands off the walkable floor (in a pillar, a shut doorway, past a wall).
+## The game keeps them on it at once (main.spawn_spot for every pop, deep._settle_heroes when doors shut), so
+## there is no allowance: the old 0.25 s sample with "fewer than 8" flaked at 10 when warps landed in pillars and
+## doors shut on doorways (2026-11-29). Mirrored heroes (another machine's) only draw, so they aren't counted.
+func _check_floor() -> void:
+	var dp = main.deep
+	if dp.f.is_empty():
+		return
+	for h in main.heroes.values():
+		if h.owned and not FloorGen.walkable(dp.view.rects, dp.view.obst, h.position, 0.05) and FloorGen.room_at(dp.f, h.position) >= 0:
+			off_floor += 1
+			if off_floor <= 5 or OS.has_environment("DD_OFF_DEBUG"):
+				print("OFF FLOOR %s room %d local %s lock %d pass %d floor %s" % [str(h.position.snappedf(0.01)), FloorGen.room_at(dp.f, h.position), str((h.position - FloorGen.room_center(dp.f, FloorGen.room_at(dp.f, h.position))).snappedf(0.01)), int(main.net.state_get("d_lock", -1)), dp.view.pass_bits, dp.built_key])
+
+
 func _process(delta: float) -> void:
 	if main == null or not main.ready_to_play or main.dungeon == null:
 		return
 	if main.deep != null and main.deep.active:
+		_check_floor()
 		brain.tick(delta)
 		var idx := 0
 		for slot in main.party.local_slots():
@@ -465,7 +476,7 @@ func fl_seen_after_camp() -> bool:
 
 func _deep_checks(mode: String) -> void:
 	var dp = main.deep
-	kit.assert_true(off_floor < 8, "%s: heroes stayed on walkable ground (%d)" % [mode, off_floor])
+	kit.assert_eq(off_floor, 0, "%s: heroes stayed on walkable ground (frames off it)" % mode)
 	# The "what now?" guide: points at the key, the gold door and the stairs, and is (almost) never empty between fights.
 	if not main.heroes.is_empty() and goal_some + goal_none > 0.0:
 		kit.info("%s: guide lines %s (%.1f s with a goal, %.1f s without)" % [mode, str(goal_texts.keys()), goal_some, goal_none])
@@ -568,7 +579,11 @@ func _deep_checks(mode: String) -> void:
 	if int(t["downs"]) > 0:
 		kit.assert_true(int(t["revives"]) > 0 or int(t["wipes"]) > 0, "%s: knocked-out heroes got back up (%d downs, %d revives)" % [mode, int(t["downs"]), int(t["revives"])])
 	if main.vr_rig != null:
-		kit.assert_true(main.hands.swings > 0, "the knight hit monsters (%d)" % main.hands.swings)
+		# The TV bots on this machine leave the knight his monster for a while (DeepBot.KNIGHT_SHARE), so a whole local
+		# run gives him real fights, not one lucky hit (seed 432278: 1 hit before the share, 12 after; 2026-11-29).
+		# (A TV machine's bots can't see whom he is after, and a short run may be over before his first fight.)
+		var want_hits := 3 if not short and mode == "local" and not main.party.local_slots().is_empty() else 1
+		kit.assert_true(main.hands.swings >= want_hits, "the knight hit monsters (%d, want %d)" % [main.hands.swings, want_hits])
 	# The run ends and "Again!" goes back to the gentle practice room (crashed on the TV, 25 Oct).
 	var want_end := "win" if goal == "quick" else "wipe"  # (a finished QUICK DIVE already wrote its line and shows its results)
 	if goal != "quick":
