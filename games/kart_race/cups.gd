@@ -58,7 +58,7 @@ const PARTS: Array[String] = ["spoiler", "flag", "duck", "crown", "flames", "bal
 const PART_PICS := {"spoiler": "spoiler", "flag": "flag", "duck": "duckling", "crown": "crown", "flames": "fire", "balloon": "balloon"}
 
 ## Speeds. speed/accel: kart multipliers; catch: the most a kart far behind the leader speeds up; cpu_skill: CPU top
-## speed (x a human kart's); cpu_ease: CPUs slow down when well ahead of the humans; cpu_dodge: CPUs steer round
+## speed (x a human kart's; the race uses streak.gd's HOT STREAK table, which ramps it with the family's wins); cpu_ease: CPUs slow down when well ahead of the humans; cpu_dodge: CPUs steer round
 ## puddles too (they always dodge bumpers); hazards: more of them; cpus/boxes: CPU buddies and ? boxes at all.
 const MODE_ORDER: Array[String] = ["gentle", "zoom", "trial"]
 const MODES := {

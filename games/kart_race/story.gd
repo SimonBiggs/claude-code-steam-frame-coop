@@ -47,7 +47,7 @@ static func place(i: int) -> Dictionary:
 static func save_defaults() -> Dictionary:
 	return {"world": -1, "story_i": 0, "hats": 0, "champs": 0, "golds": 0, "races": 0, "tours": 0,
 		"daily": {"date": "", "time": 0.0, "ghost": [], "laps": 0, "frac": 1.0},
-		"shelf": {}, "garage": {}, "laps": {}, "mode": "gentle", "cups": 0}
+		"shelf": {}, "garage": {}, "laps": {}, "mode": "gentle", "cups": 0, "heat": {}, "streak": {}}
 
 
 ## Story race i -> [place (0..5), race within it (0..2), tour (0 = the story, 1+ bonus tours)].
