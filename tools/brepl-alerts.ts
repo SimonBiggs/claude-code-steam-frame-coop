@@ -16,7 +16,7 @@ const send = (source: string, text: string, images: string[] = []) => (globalThi
 
 type Alert = {
   name: string; kind: "poll" | "tail"; on: boolean; last: string | null; fired: number; lastAt: number;
-  every?: number; check?: () => Promise<string | null | undefined>; quietStart?: boolean; recovered?: string; started?: boolean;
+  every?: number; check?: () => Promise<string | null | undefined>; quietStart?: boolean; recovered?: string; started?: boolean; selfPost?: boolean;
   cmd?: string; match?: RegExp; proc?: ReturnType<typeof Bun.spawn>; timer?: ReturnType<typeof setTimeout>;
 };
 const all = new Map<string, Alert>();
@@ -36,13 +36,82 @@ function post(a: Alert, text: string) {
 // digits here fixes the whole class of chatty alerts (any alert text may include live figures).
 const shape = (t: string | null) => (t === null ? null : t.replace(/\d+(\.\d+)?/g, "#"));
 
+// --- Hysteresis for number-threshold alerts (memory, CPU load, disk) -------------------------------------------
+// 2026-11-29: "low memory: 1.5 GB" / "memory ok again" posted every minute while available memory sat right on
+// 1.5 GB during a family Outer Wilds session. A plain `value < limit` flaps at the edge, so every threshold alert
+// goes through this one state machine instead:
+//   fires once when the value crosses `fire` (for `sustain` readings in a row),
+//   clears only once it is back past `clear` (a clearly better level),
+//   while active it re-posts only when the value is `worse` further past the level it last posted at, or after `coolMin`.
+// dir "below": bad when the value is low (memory, disk); "above": bad when high (load, temperature).
+export type HystEvent = "fire" | "worse" | "remind" | "clear" | null;
+export function hysteresis(o: { dir: "below" | "above"; fire: number; clear: number; worse: number; coolMin: number; sustain?: number }) {
+  const bad = (v: number, lim: number) => (o.dir === "below" ? v < lim : v > lim);
+  const by = (v: number, ref: number) => (o.dir === "below" ? ref - v : v - ref);  // how much worse v is than ref
+  if (o.dir === "below" ? o.clear <= o.fire : o.clear >= o.fire) throw new Error(`hysteresis: clear ${o.clear} must be on the good side of fire ${o.fire}`);
+  const s = { active: false, streak: 0, postedV: 0, postedAt: 0 };
+  const step = (v: number, now = Date.now()): HystEvent => {
+    if (!s.active) {
+      s.streak = bad(v, o.fire) ? s.streak + 1 : 0;
+      if (s.streak < (o.sustain ?? 1)) return null;
+      s.active = true; s.postedV = v; s.postedAt = now;
+      return "fire";
+    }
+    if (!bad(v, o.clear)) { s.active = false; s.streak = 0; return "clear"; }
+    if (by(v, s.postedV) >= o.worse) { s.postedV = v; s.postedAt = now; return "worse"; }
+    if (now - s.postedAt >= o.coolMin * 60_000) { s.postedV = v; s.postedAt = now; return "remind"; }
+    return null;
+  };
+  return Object.assign(step, { state: s });
+}
+
+/** A threshold alert: `read` gives a number (null = no reading), `text(v, event)` the message; posting follows hysteresis(). */
+export function threshold(name: string, everySec: number, read: () => Promise<number | null>, o: Parameters<typeof hysteresis>[0] & {
+  text: (v: number, e: "fire" | "worse" | "remind") => string | Promise<string>; recovered: (v: number) => string;
+}) {
+  const h = hysteresis(o);
+  const r = add(name, everySec, async () => {
+    const v = await read();
+    const a = all.get(name)!;
+    if (v === null) return a.last;
+    const e = h(v);
+    if (e === "clear") { post(a, o.recovered(v)); return null; }
+    if (e) { const t = await o.text(v, e); post(a, t); return t; }
+    return a.last;
+  }, { selfPost: true });
+  return `${r} (fires ${o.dir} ${o.fire}, clears ${o.dir === "below" ? "above" : "below"} ${o.clear})`;
+}
+
+/** Self-test of hysteresis() against the 2026-11-29 flapping trace (no alerts are posted). */
+export function selftest() {
+  const fails: string[] = [];
+  const eq = (what: string, got: any, want: any) => { if (JSON.stringify(got) !== JSON.stringify(want)) fails.push(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); };
+  const run = (h: (v: number, now?: number) => HystEvent, vals: number[], stepMs = 10_000) => vals.map((v, i) => h(v, i * stepMs)).map((e, i) => e && `${i}:${e}`).filter(Boolean);
+  // Memory hovering on the edge: one fire, no clears, no re-posts.
+  const mem = () => hysteresis({ dir: "below", fire: 1.5, clear: 2.5, worse: 0.5, coolMin: 30 });
+  eq("hover", run(mem(), [1.6, 1.49, 1.52, 1.48, 1.51, 1.49, 1.55, 1.47, 1.6, 1.5]), ["1:fire"]);
+  // Clears only above the clear level; refires after that.
+  eq("clear", run(mem(), [1.4, 2.0, 2.4, 2.6, 1.6, 1.4]), ["0:fire", "3:clear", "5:fire"]);
+  // Getting meaningfully worse re-posts; small drift does not.
+  eq("worse", run(mem(), [1.4, 1.2, 0.85, 0.9, 0.3]), ["0:fire", "2:worse", "4:worse"]);
+  // Cool-down: still low after 30 min re-posts once per 30 min.
+  eq("remind", run(mem(), Array(400).fill(1.4)), ["0:fire", "180:remind", "360:remind"]);
+  // "above" direction with sustain (CPU load on 16 threads).
+  const cpu = hysteresis({ dir: "above", fire: 16, clear: 12, worse: 8, coolMin: 60, sustain: 2 });
+  eq("cpu", run(cpu, [17, 10, 17, 18, 15, 16.5, 13, 27, 11.9, 17]), ["3:fire", "7:worse", "8:clear"]);
+  let threw = false; try { hysteresis({ dir: "below", fire: 2, clear: 1, worse: 1, coolMin: 1 }); } catch { threw = true; }
+  eq("bad levels rejected", threw, true);
+  return fails.length ? `FAIL\n${fails.join("\n")}` : "ok: hysteresis selftest passed (6 cases)";
+}
+
 async function runPoll(a: Alert) {
   if (!a.on) return;
   try {
     const now = (await a.check!()) ?? null;
     const first = !a.started;
     a.started = true;
-    if (shape(now) !== shape(a.last)) {
+    if (a.selfPost) { a.last = now; }  // threshold(): the check posts for itself
+    else if (shape(now) !== shape(a.last)) {
       if (now !== null && !(first && a.quietStart)) post(a, now);
       else if (now === null && a.last !== null && !first && a.recovered !== "") post(a, a.recovered ?? `ok again (was: ${a.last})`);
     }
@@ -74,7 +143,7 @@ function runTail(a: Alert) {
   })().catch((e) => post(a, `tail failed: ${e}`));
 }
 
-export function add(name: string, everySec: number, check: () => Promise<string | null | undefined>, o: { quietStart?: boolean; recovered?: string /* "" = none */ } = {}) {
+export function add(name: string, everySec: number, check: () => Promise<string | null | undefined>, o: { quietStart?: boolean; recovered?: string /* "" = none */; selfPost?: boolean } = {}) {
   off(name);
   const a: Alert = { name, kind: "poll", on: true, last: null, fired: 0, lastAt: 0, every: everySec, check, ...o };
   all.set(name, a);
@@ -296,31 +365,39 @@ export function startAll() {
     return s === "active" ? null : `voice-bridge service is ${s}`;
   }, { recovered: "voice-bridge is running again" });
 
-  add("memory", 10, async () => {
-    const m = await meminfo();
-    return m.MemAvailable < 1.5 ? `low memory: ${m.MemAvailable.toFixed(1)} GB free of ${m.MemTotal.toFixed(0)} GB` : null;
-  }, { recovered: "memory ok again" });
+  // Number thresholds all go through threshold() (hysteresis: fire / clear apart, re-post only when worse or after a
+  // cool-down; 2026-11-29 the memory alert flapped every minute at its edge). "Available" = MemAvailable, which counts
+  // reclaimable cache (MemFree does not).
+  const availGB = async () => { const m = await meminfo(); return Number.isFinite(m.MemAvailable) ? m.MemAvailable : null; };
+  let memTotal = 0;
+  meminfo().then((m) => { memTotal = m.MemTotal; }).catch(() => {});
+  threshold("memory", 10, availGB, {
+    dir: "below", fire: 1.5, clear: 2.5, worse: 0.5, coolMin: 30,
+    text: (v, e) => `${e === "fire" ? "low memory" : e === "worse" ? "low memory, getting worse" : "still low memory"}: ${v.toFixed(1)} GB available of ${memTotal.toFixed(0)} GB`,
+    recovered: (v) => `memory ok again: ${v.toFixed(1)} GB available`,
+  });
+  threshold("memory-trend", 30, availGB, {
+    dir: "below", fire: 3, clear: 4, worse: 1, coolMin: 60,
+    text: (v, e) => `${e === "remind" ? "memory still tight" : "memory getting tight"}: ${v.toFixed(1)} GB available (new test games wait below 2.5 GB)`,
+    recovered: (v) => `memory headroom back: ${v.toFixed(1)} GB available`,
+  });
 
-  // CPU / memory (Simon, 2026-10-24: "keep an eye on the RAM and cpu usage"). Live figures in the text are fine:
-  // runPoll compares the text with digits masked, so these post only when the state changes.
-  let hot = 0;
-  add("cpu", 30, async () => {
-    const load = parseFloat((await Bun.file("/proc/loadavg").text()).split(" ")[0]);
-    const threads = navigator.hardwareConcurrency;
-    hot = load > threads ? hot + 1 : 0;
-    if (hot < 2) return null;
-    const top = (await $`ps -eo pcpu,comm --sort=-pcpu`.nothrow().quiet()).stdout.toString().split("\n").slice(1).filter(l => !/ ps$/.test(l.trim())).slice(0, 3).map(l => l.trim().replace(/\s+/, "% ")).join(", ");
-    return `CPU overloaded: load ${load.toFixed(1)} on ${threads} threads (top: ${top.replace(/\d/g, "")})`;
-  }, { recovered: "CPU load back to normal" });
-  add("memory-trend", 30, async () => {
-    const m = await meminfo();
-    return m.MemAvailable < 3 ? `memory getting tight: ${m.MemAvailable.toFixed(1)} GB free (new test games wait below 2.5 GB)` : null;
-  }, { recovered: "memory headroom back above 3 GB" });
+  // CPU (Simon, 2026-10-24: "keep an eye on the RAM and cpu usage"): 1-min load over the thread count for two
+  // readings in a row; clears below 75% of the threads.
+  const threads = navigator.hardwareConcurrency;
+  threshold("cpu", 30, async () => parseFloat((await Bun.file("/proc/loadavg").text()).split(" ")[0]), {
+    dir: "above", fire: threads, clear: threads * 0.75, worse: threads * 0.5, coolMin: 60, sustain: 2,
+    text: async (v, e) => {
+      const top = (await $`ps -eo pcpu,comm --sort=-pcpu`.nothrow().quiet()).stdout.toString().split("\n").slice(1).filter(l => !/ ps$/.test(l.trim())).slice(0, 3).map(l => l.trim().replace(/\s+/, "% ")).join(", ");
+      return `${e === "remind" ? "CPU still overloaded" : "CPU overloaded"}: load ${v.toFixed(1)} on ${threads} threads (top: ${top})`;
+    },
+    recovered: (v) => `CPU load back to normal (${v.toFixed(1)} on ${threads} threads)`,
+  });
 
-  add("disk", 300, async () => {
-    const out = (await $`df -BG --output=avail ${HOME}`.nothrow().quiet()).stdout.toString();
-    const gb = parseInt(out.split("\n")[1]);
-    return gb < 20 ? `low disk: ${gb} GB free` : null;
+  threshold("disk", 300, async () => { const gb = parseInt((await $`df -BG --output=avail ${HOME}`.nothrow().quiet()).stdout.toString().split("\n")[1]); return Number.isFinite(gb) ? gb : null; }, {
+    dir: "below", fire: 20, clear: 25, worse: 5, coolMin: 360,
+    text: (v, e) => `${e === "remind" ? "still low disk" : "low disk"}: ${v} GB free`,
+    recovered: (v) => `disk ok again: ${v} GB free`,
   });
 
   // Steam Frame (VR headset) online / offline: when it comes back, duo-catch-up (timer) deploys anything it missed.
