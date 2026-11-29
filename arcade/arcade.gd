@@ -55,7 +55,7 @@ const GAMES := [
 	{"id": "starship_crew", "multi": true, "cat": "action", "name": "STARSHIP CREW", "scene": "res://games/starship_crew/main.tscn",
 		"blurb": "Fly the little starship through glowing rings while the crew zaps space rocks and silly aliens all the way home!"},
 	{"id": "dungeon_delve", "multi": true, "cat": "action", "name": "DUNGEON DELVE", "scene": "res://games/dungeon_delve/main.tscn",
-		"blurb": "Soot the grumpy dragon took Cinder's treasure! Bop slimes, grab keys and go down, down, down to get it back - alone or together"},
+		"blurb": "Soot the grumpy dragon took Cinder's treasure! New: a 10-minute QUICK DIVE, and Cinder's sparks to catch between floors - every run a new build"},
 	{"id": "crystal_saga", "multi": true, "cat": "action", "name": "CRYSTAL SAGA", "scene": "res://games/crystal_saga/main.tscn",
 		"blurb": "Be the hero in VR! Swing your sword, raise your hand for magic, and restore the Crystal of Light with your party."},
 	{"id": "balloon_pop", "multi": true, "cat": "party", "name": "BALLOON POP", "scene": "res://games/balloon_pop/main.tscn",

@@ -12,6 +12,7 @@ extends RefCounted
 const MeshKit := preload("res://core/mesh_kit.gd")
 const ResCache := preload("res://core/res_cache.gd")
 const Relics := preload("res://games/dungeon_delve/relics.gd")
+const Sparks := preload("res://games/dungeon_delve/sparks.gd")
 
 enum { COIN, COIN5, POTION, HEART, KEY, BOMBS, DASH, BASH, BOW, MAXHEART, SWORD, CHARM, HOOK, MITT, JAR, PIECE }
 const TOOL_KINDS: Array[int] = [HOOK, MITT, JAR]  ## in floorgen.gd TOOLS order
@@ -94,6 +95,8 @@ static func shop_stock(rng: RandomNumberGenerator, zone: int, heroic: bool) -> A
 static func mesh(kind: int) -> ArrayMesh:
 	if Relics.is_relic_kind(kind):
 		return Relics.mesh(Relics.id_of_kind(kind))
+	if Sparks.is_kind(kind):
+		return Sparks.mesh(kind)
 	return ResCache.get_or_make("dd_loot_%d_v1" % kind, func() -> Resource: return _build(kind)) as ArrayMesh
 
 

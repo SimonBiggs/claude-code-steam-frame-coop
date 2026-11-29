@@ -1,8 +1,9 @@
 extends Control
 ## DUNGEON DELVE deep HUD (TV / Deck screens): icons first, few words.
-##  top left: zone + floor, gold, keys, Cinder's tools, heart pieces (n/4)
+##  top left: zone + floor (a QUICK DIVE's clock after it), gold, keys, Cinder's tools, heart pieces (n/4)
 ##  top right: the map of rooms you've seen (a gate shows in its tool's colour, a "?" heart behind it)
-##  top middle: the boss's name and health  bottom: one card per hero: hearts, potions, bombs, ability
+##  top middle: the boss's name and health  bottom: one card per hero: hearts, potions, bombs, ability, relics, and
+##  the hero's CINDER'S SPARKS (sparks.gd: a flame of each colour with how many)
 ##  a prompt pill (A attack, X ability, B bomb, Y potion) when something new can be done.
 
 const UiKit := preload("res://core/ui_kit.gd")
@@ -11,9 +12,12 @@ const Loot := preload("res://games/dungeon_delve/loot.gd")
 const Relics := preload("res://games/dungeon_delve/relics.gd")
 const Classes := preload("res://games/dungeon_delve/classes.gd")
 const Wishes := preload("res://games/dungeon_delve/wishes.gd")
+const Sparks := preload("res://games/dungeon_delve/sparks.gd")
+const HudKit := preload("res://core/hud_kit.gd")
 
 var party: Node
 var zone_label: Label
+var zone_text := ""  ## the floor's name (zone_label adds the QUICK DIVE clock to it)
 var gold_label: Label
 var key_label: Label
 var tool_box: HBoxContainer  ## Cinder's tools the party holds (icons in their colours) + the heart pieces
@@ -110,6 +114,7 @@ func set_floor(f: Dictionary) -> void:
 		zone_label.text = "%s %d-%d" % [String(zd["short"]), z + 1, int(f["floor"]) + 1]
 		if int(f["zone"]) >= FloorGen.ZONE_COUNT:
 			zone_label.text = "DEPTH %d %s" % [FloorGen.global_floor(int(f["zone"]), int(f["floor"])) + 1, String(f.get("mod", ""))]
+	zone_text = zone_label.text
 	map.f = f
 	map.queue_redraw()
 	pill_t = 10.0
@@ -242,6 +247,13 @@ func _rebuild_cards(st: Dictionary, deep: Node) -> void:
 				var ri: Dictionary = Relics.info(String(rid))
 				if not ri.is_empty():
 					low.add_child(UiKit.icon(String(ri["icon"]), ri["color"], px * (0.7 if many else 0.8)))
+			var sparks: Dictionary = sd.get("sparks", {})
+			for spi in Sparks.LIST:
+				var sn := int(sparks.get(String(spi["id"]), 0))
+				if sn > 0:
+					low.add_child(UiKit.icon(String(spi["icon"]), spi["color"], px * (0.7 if many else 0.8)))
+					if sn > 1:
+						low.add_child(UiKit.label(str(sn), "tiny"))
 		# Something new to do? Show the prompt pill again.
 		if party.is_local(int(s)):
 			var can := "%s/%d/%d" % [String(sd.get("abil", "")), mini(1, int(sd.get("bomb", 0))), mini(1, int(sd.get("pot", 0)))]
@@ -252,6 +264,10 @@ func _rebuild_cards(st: Dictionary, deep: Node) -> void:
 
 func update(delta: float, deep: Node) -> void:
 	pill_t -= delta
+	var q: Array = deep.net.state_get("d_quick", [])
+	var want_zone := zone_text + ("   " + HudKit.clock_text(float(q[1])) if q.size() >= 2 else "")
+	if zone_label != null and zone_text != "" and zone_label.text != want_zone:
+		zone_label.text = want_zone
 	var want := ""
 	var pairs: Array = []
 	var st: Dictionary = deep.net.state_get("d_stats", {})
