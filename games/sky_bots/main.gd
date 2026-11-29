@@ -56,6 +56,7 @@ const Hub := preload("res://games/sky_bots/hub.gd")
 const Hats := preload("res://games/sky_bots/hats.gd")
 const Story := preload("res://games/sky_bots/story.gd")
 const PicksScript := preload("res://games/sky_bots/picks.gd")
+const Stars := preload("res://games/sky_bots/stars.gd")
 
 const GAME_ID := "sky_bots"
 const HUB_WAIT := 5.0  ## seconds in Gizmo Town before the pick orbs pop up
@@ -67,6 +68,7 @@ const THEME_SKY := {"meadow": "day", "gears": "stormy", "cove": "sunset", "snow"
 ## What the giant's headline asks for at each job (VR).
 const JOB_HEAD := {"bridge": "PULL THE BRIDGES DOWN!", "crank": "TURN THE CRANK!", "boulder": "THROW THE BOULDER!",
 	"ice": "SMASH THE ICE!", "tree": "PUSH THE TREES OVER!", "clock": "SWING THE CLOCK HAND!"}
+const STAR_COLOR := Color(1.0, 0.85, 0.3)  ## STAR JOBS (stars.gd): cards, the HUD row when done
 const ISLE_COLORS: Array[Color] = [Color(0.5, 0.9, 0.45), Color(0.6, 0.75, 1.0), Color(1.0, 0.6, 0.45), Color(0.85, 0.93, 1.0),
 	Color(0.35, 0.8, 0.5), Color(0.75, 0.55, 0.95)]
 
@@ -96,6 +98,10 @@ var group_cam: CameraRig  ## the shared view (nobody seated on this screen): fra
 var huds := {}  ## slot -> UiKit root (-1 = the shared view)
 var bolt_labels := {}  ## slot -> Label
 var tiny_labels := {}  ## slot -> Label (little bots let out on this island)
+var star_rows := {}  ## slot -> [Control row, Label] (this trip's STAR JOB: stars.gd)
+var star_job := {}  ## host: this trip's star job (stars.gd pick); every machine reads state "star"
+var star_prog: Array = []  ## host: last sent [have, done] (state "starp")
+var last_run := {}  ## host: the last RUN telemetry line (bots read it)
 var hat_prompts := {}  ## slot -> Control (Y: swap hat, in Gizmo Town)
 var gear_pics := {}  ## slot -> Control
 var prompts := {}  ## slot -> Control
@@ -212,7 +218,7 @@ func _setup(m: String) -> void:
 			force_island = clampi(int(OS.get_environment("SKY_ISLAND")), 0, G.ISLANDS)
 		_begin_session()
 	else:
-		for k in ["deep", "hubp", "ldesc", "wall", "gear", "goal_on", "bolts", "cp", "boxes", "hats"]:
+		for k in ["deep", "hubp", "ldesc", "wall", "gear", "goal_on", "bolts", "cp", "boxes", "hats", "star", "starp"]:
 			if net.state_has(k):
 				_on_state_changed(k, net.state_get(k, null))
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -266,6 +272,7 @@ func _begin_session() -> void:
 	hub.apply(Story.power(save.data), false)
 	hub.set_lamp(_sparks_lit())
 	hub.set_tiny(int(save.data.tiny), false)
+	hub.set_stars(save.data.stars, false)
 	_send_hats()
 	if not bool(save.data.intro):
 		save.data.intro = true
@@ -288,7 +295,7 @@ func _send_deep() -> void:
 
 ## Host: how far Gizmo Town has grown, for every machine.
 func _send_hub(pop: bool) -> void:
-	net.state_set("hubp", [Story.power(save.data), _sparks_lit(), pop, int(save.data.tiny)])
+	net.state_set("hubp", [Story.power(save.data), _sparks_lit(), pop, int(save.data.tiny), (save.data.stars as Array).duplicate()])
 
 
 func _sparks_lit() -> int:
@@ -406,8 +413,97 @@ func _go_island(i: int) -> void:
 		"job": G.job_of(desc), "jobs": 0, "jobs_giant": 0, "jobs_button": 0, "job_wait": 0.0, "mega": 0}
 	for rid in brains:
 		(brains[rid] as Brain).reset()
+	_start_star_job(i, desc)
 	print("Sky Bots island %d (%s): seed %d, %s, attempt %d, %d platforms, %d bolts" % [i, G.island_name(desc), int(desc.s), mode,
 		int(level.lv.get("attempt", 0)), (level.lv.plats as Array).size(), (level.lv.bolts as Array).size()])
+
+
+## Host: this trip's STAR JOB (stars.gd): picked for this very island, told on a card, shown on every HUD.
+func _start_star_job(i: int, desc: Dictionary) -> void:
+	var bits := int((save.data.stars as Array)[i]) if i > 0 else (31 if String(save.data.day_star) == Seeded.today() else 0)
+	star_job = Stars.pick(level.lv, bits, int(desc.s))
+	var forced := OS.get_environment("SKY_STAR")  # (bots: this job on every island)
+	if Stars.KINDS.has(forced) and Stars.valid(level.lv, forced):
+		star_job = {"k": forced, "n": Stars.need(level.lv, forced), "new": true}
+	if i == 0 and not star_job.is_empty():
+		star_job["new"] = String(save.data.day_star) != Seeded.today()
+	star_prog = []
+	net.state_set("starp", [0, false])
+	net.state_set("star", star_job)
+	_star_tick()
+	if star_job.is_empty():
+		return
+	_story_beat({"who": "STAR JOB" if bool(star_job.new) else "STAR JOB, FOR FUN", "line": Stars.line(star_job),
+		"pic": String(Stars.PICS.get(String(star_job.k), "star")), "color": STAR_COLOR, "duration": 4.0})
+	print("Sky Bots star job: %s (%d)%s" % [String(star_job.k), int(star_job.n), "" if bool(star_job.new) else " for fun"])
+
+
+## Host, every frame on an island: the star job's progress (sent when it changes); a cheer when it's done.
+func _star_tick() -> void:
+	if star_job.is_empty():
+		return
+	var got := {"bolts": int(run.get("bolts", 0)), "bots": int(run.get("tiny", 0)), "pops": int(run.get("pops", 0)),
+		"pounds": int(run.get("pounds", 0))}
+	var prog := Stars.progress(star_job, got, _star_secs())
+	if prog == star_prog:
+		return
+	var was_done := star_prog.size() >= 2 and bool(star_prog[1])
+	star_prog = prog
+	net.state_set("starp", prog)
+	_refresh_hud()
+	if bool(prog[1]) and not was_done and String(star_job.k) != "quick":
+		var at: Vector3 = level.lv.goal
+		if not robots.is_empty():
+			at = (robots.values()[0] as Node3D).position
+		sound_at("power_up", at + Vector3.UP, -2.0, 1.3)
+		if split != null:
+			HudKit.banner(_all_huds(), "STAR JOB DONE!", "Now reach the spark!", {"duration": 2.4, "color": STAR_COLOR})
+		show_headline("STAR JOB DONE!")
+	elif String(star_job.k) == "quick" and not bool(prog[1]) and was_done:
+		sound_at("whistle", level.lv.goal + Vector3.UP, -6.0, 0.9)
+
+
+## The clock job's seconds: the island's time, minus time spent waiting at a giant job (the giant's part, not yours).
+func _star_secs() -> float:
+	return maxf(0.0, island_t - float(run.get("job_wait", 0.0)))
+
+
+## Host, when the spark is reached: the star (saved), its card, the milestone cards. Returns telemetry fields.
+func _award_star(isle: int) -> Dictionary:
+	if star_job.is_empty():
+		return {}
+	_star_tick()
+	var ok := star_prog.size() >= 2 and bool(star_prog[1])
+	var info := {"star_k": String(star_job.k), "star_n": int(star_job.n), "star_ok": ok, "star_new": bool(star_job.new) and ok}
+	if not ok or not bool(star_job.new):
+		if ok:
+			_story_beat({"who": "STAR JOB", "line": "Done again! Well hopped!", "pic": "star", "color": STAR_COLOR, "duration": 3.0})
+		elif bool(star_job.new):
+			_story_beat({"who": "STAR JOB", "line": "Next time! The star waits.", "pic": "star", "color": STAR_COLOR, "duration": 3.0})
+		info["stars"] = Stars.total(save.data.stars)
+		return info
+	if isle > 0:
+		var st: Array = save.data.stars
+		st[isle] = int(st[isle]) | (1 << Stars.KINDS.find(String(star_job.k)))
+		save.data.stars = st
+		var n := Stars.total(st)
+		_story_beat({"who": "A STAR!", "line": "%s: %d of %d stars" % [G.ISLAND_NAMES[isle - 1], Stars.count(int(st[isle])), Stars.PER_ISLAND],
+			"pic": "star", "color": STAR_COLOR, "duration": 3.5})
+		if Stars.cheer(n) != "":
+			_story_beat({"who": "GRANNY GIZMO", "line": Stars.cheer(n), "pic": "skylamp", "color": Story.COLOR, "duration": 3.5})
+		print("Sky Bots: a star on island %d (%s), %d of %d" % [isle, String(star_job.k), n, Stars.TOTAL])
+	else:
+		save.data.day_star = Seeded.today()
+		save.data.day_stars = int(save.data.day_stars) + 1
+		_story_beat({"who": "TODAY'S STAR!", "line": "Come back tomorrow for another!", "pic": "star", "color": STAR_COLOR, "duration": 3.5})
+	save.mark_dirty()
+	var g: Vector3 = level.lv.goal
+	sound_at("sparkle", g + Vector3.UP * 2.0, 0.0, 1.4)
+	confetti(g + Vector3(0, 3.0, 0), STAR_COLOR, 40)
+	if net.mode == "host":
+		net.event("confetti", [g + Vector3(0, 3.0, 0), STAR_COLOR, 40])
+	info["stars"] = Stars.total(save.data.stars)
+	return info
 
 
 ## Every machine: build island d ({} = Gizmo Town).
@@ -689,6 +785,7 @@ func _physics_process(delta: float) -> void:
 				else:
 					_grumble_tell(tl[0], tl[1], float(tl[2]))
 			_host_jobs(delta)
+			_star_tick()
 			if boss != null and boss.alive():
 				boss.host_step(delta, robots.values())
 			hint_t -= delta
@@ -907,7 +1004,9 @@ func _local_sound(n: String, p: Vector3, db: float, pitch: float) -> void:
 
 
 func _stat(what: String) -> void:
-	if net.mode == "client":
+	if net.mode == "client":  # (a TV machine's robots: the host counts them too - falls feed the HOT STREAK, pounds a star job)
+		if phase() == "play" and not party.local_slots().is_empty():
+			net.request(party.local_slots()[0], "stat", [what])
 		return
 	if run.has(what) and run[what] is int:
 		run[what] = int(run[what]) + 1
@@ -1142,6 +1241,7 @@ func _island_cleared(by: int) -> void:
 	save.data.heat = int(hs[0])
 	save.data.best_streak = maxi(int(save.data.get("best_streak", 0)), hot_streak)
 	save.mark_dirty()
+	run.merge(_award_star(isle), true)
 	_telemetry("clear")
 	if first_spark and _sparks_lit() == G.ISLANDS:
 		_story("all_keys")
@@ -1183,6 +1283,7 @@ func _telemetry(end: String) -> void:
 		"cp": int(net.state_get("cp", 0)), "jobs_giant_all": giant.jobs_done if giant != null else 0,
 		"job_moves_all": giant.job_moves if giant != null else 0, "heat": int((level.lv.desc as Dictionary).get("h", 0)),
 		"streak": hot_streak}, true)
+	last_run = info
 	Telemetry.run(GAME_ID, info)
 
 
@@ -1468,6 +1569,12 @@ func _make_hud(slot: int, parent: Control) -> void:
 	var tl := UiKit.label("0", "number")
 	row.add_child(tl)
 	tiny_labels[slot] = tl
+	var srow := UiKit.hbox(6)
+	row.add_child(srow)
+	srow.add_child(StoryCard.picture("star", 40.0, STAR_COLOR))
+	var sl := UiKit.label("", "number")
+	srow.add_child(sl)
+	star_rows[slot] = [srow, sl]
 	if slot >= 0:
 		var pr := UiKit.panel("pill")
 		pr.add_child(UiKit.prompts([["A", "Jump"], ["X", "Punch"]]))
@@ -1517,6 +1624,18 @@ func _refresh_hud() -> void:
 		var gp: Control = gear_pics[slot]
 		if is_instance_valid(gp):
 			gp.modulate = Color(1, 1, 1, 1) if level.gear_got else Color(0.35, 0.35, 0.4, 0.6)
+	var job: Dictionary = net.state_get("star", {}) if on_island else {}
+	var prog: Array = net.state_get("starp", [0, false])
+	for slot in star_rows:
+		var sr: Array = star_rows[slot]
+		if not is_instance_valid(sr[0]):
+			continue
+		(sr[0] as Control).visible = not job.is_empty()
+		if job.is_empty() or prog.size() < 2:
+			continue
+		(sr[1] as Label).text = Stars.hud_text(job, prog)
+		var out := String(job.get("k", "")) == "quick" and not bool(prog[1])
+		(sr[0] as Control).modulate = STAR_COLOR.lightened(0.3) if bool(prog[1]) else (Color(0.6, 0.6, 0.65, 0.7) if out else Color.WHITE)
 
 
 ## A story beat (story.gd key): Granny Gizmo (or Cranky Crab) and a few words, on every machine.
@@ -1614,6 +1733,8 @@ func _on_state_changed(key: String, value: Variant) -> void:
 		"boxes":
 			level.set_boxes(int(value))
 			_refresh_hud()
+		"star", "starp":
+			_refresh_hud()
 		"deep":
 			var dv: Array = value if value is Array else []
 			if dv.size() >= 2:
@@ -1624,6 +1745,8 @@ func _on_state_changed(key: String, value: Variant) -> void:
 					var hp: Array = net.state_get("hubp", [0, 0, false])
 					hub.apply(int(hp[0]), false)
 					hub.set_lamp(int(hp[1]))
+					if hp.size() >= 5:
+						hub.set_stars(hp[4], false)
 		"hubp":
 			var hv: Array = value if value is Array else []
 			if hv.size() >= 3:
@@ -1631,6 +1754,8 @@ func _on_state_changed(key: String, value: Variant) -> void:
 				hub.set_lamp(int(hv[1]))
 				if hv.size() >= 4:
 					hub.set_tiny(int(hv[3]), bool(hv[2]))
+				if hv.size() >= 5:
+					hub.set_stars(hv[4], bool(hv[2]))
 				if bool(hv[2]):
 					sfx.play_at("sparkle", Hub.LAMP_AT + Vector3(0, 4, 0), -2.0)
 		"phase":

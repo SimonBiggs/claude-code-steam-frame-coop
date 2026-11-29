@@ -56,14 +56,21 @@ const LINES := {
 static func save_defaults() -> Dictionary:
 	return {"world": -1, "cleared": 0, "visits": [0, 0, 0, 0, 0, 0, 0], "sparks": 0, "gears": 0, "gear_isles": 0, "bolts": 0,
 		"best_bolts": 0, "crabs": 0, "kings": 0, "daily": "", "daily_done": "", "mode": "", "intro": false, "grown": 0,
-		"tiny": 0, "hats": {}, "ch2": false, "heat": 0, "best_streak": 0}
+		"tiny": 0, "hats": {}, "ch2": false, "heat": 0, "best_streak": 0,
+		"stars": [0, 0, 0, 0, 0, 0, 0], "day_star": "", "day_stars": 0}
 
 
 ## An older save's visits list grows to every island (an island added later starts at 0 visits).
 static func fix_save(data: Dictionary) -> bool:
+	var st: Array = data.get("stars", [])
+	var fixed := false
+	while st.size() < ISLANDS + 1:  # (STAR JOBS: one entry per island, 0 = TODAY'S ISLAND)
+		st.append(0)
+		fixed = true
+	data["stars"] = st
 	var v: Array = data.get("visits", [])
 	if v.size() >= ISLANDS + 1:
-		return false
+		return fixed
 	while v.size() < ISLANDS + 1:
 		v.append(0)
 	data["visits"] = v
