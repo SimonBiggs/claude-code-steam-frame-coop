@@ -1700,11 +1700,21 @@ func _shoot(slot: int, pos: Vector3, yaw: float) -> void:
 
 
 func _warp_hero(slot: int, at: Vector3) -> void:
-	var p := at + _spawn_offset(slot)
+	var p := spawn_spot(at, slot)
 	if party.is_local(slot) and heroes.has(slot):
 		(heroes[slot] as Hero).position = p
 	net.event("warp", [slot, p])
 	sparkle_all(p + Vector3(0, 0.5, 0), party.color_of(slot), 16)
+
+
+## Where hero `slot` lands when the party pops to `at`: spread out by _spawn_offset, but never into a rock or past
+## a wall (Dungeon Delve warped heroes into pillars and through side walls the same way, 2026-11-29).
+func spawn_spot(at: Vector3, slot: int) -> Vector3:
+	for k in [1.0, 0.6, 0.3]:  # closer in where the full spread doesn't fit
+		var q: Vector3 = at + _spawn_offset(slot) * k
+		if world.walk_clamp(at, q, Hero.RADIUS) == q:
+			return q
+	return world.walk_clamp(at, at, Hero.RADIUS)
 
 
 static func _spawn_offset(slot: int) -> Vector3:
@@ -1755,7 +1765,7 @@ func _sync_heroes() -> void:
 			h.setup(s, party.color_of(s), _class_of(s))
 			_hero_gear(h)
 			var sp: Vector3 = net.state_get("spawn", World.entrance(0))
-			h.position = sp + _spawn_offset(s)
+			h.position = spawn_spot(sp, s)
 			heroes[s] = h
 			if net.mode != "client":
 				awards.set_player(s, party.name_of(s))

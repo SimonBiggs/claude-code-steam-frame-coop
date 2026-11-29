@@ -29,6 +29,12 @@ var _wp_cache := {}
 var stall := {}
 var ignore := {}
 var relic_start := {}  ## "floor/slot" -> relics held on arriving at a camp
+## The fake VR knight's share of each fight: the TV bots leave the monster he is walking to alone for KNIGHT_SHARE s
+## (he walks at 2 m/s, they run at 3.4+, so before this they finished every fight first: seed 432278 got 1 sword hit
+## in 170 s, 2026-11-29). Bosses are everyone's.
+const KNIGHT_SHARE := 8.0
+var knight_foe := -1
+var knight_foe_t := 0.0
 
 
 func deep() -> Node:
@@ -124,8 +130,11 @@ func hero(slot: int, delta: float, index: int) -> void:
 			if safe:
 				_go(slot, h, fp2, 0.6, delta)
 				return
-	# Monsters in my room.
-	var foe := _pick_foe(pos, my_room)
+	# Monsters in my room (leaving the knight his).
+	var foe := _pick_foe(pos, my_room, knight_foe if _knights_foe(knight_foe) else -1)
+	if foe >= 0 and _knights_foe(foe):  # his is the last one: keep him company while he gets there
+		_go(slot, h, dp._feet_of(0), 1.6, delta)
+		return
 	if foe >= 0:
 		_fight(slot, h, foe, st, delta)
 		return
@@ -362,13 +371,18 @@ func _incoming(slot: int, h: Node3D) -> bool:
 	return false
 
 
-func _pick_foe(pos: Vector3, room: int) -> int:
+## The monster to fight in `room`: healers first, else the nearest. `skip` (the knight's) only when it is the last one.
+func _pick_foe(pos: Vector3, room: int, skip: int = -1) -> int:
 	var foes: Node = deep().foes
 	var best := -1
 	var bd := INF
+	var skipped := false
 	for id in foes.mons:
 		var m: Dictionary = foes.mons[id]
 		if int(m["room"]) != room or int(m["st"]) == Foes.SLEEP:
+			continue
+		if int(id) == skip:
+			skipped = true
 			continue
 		var p: Vector3 = m["p"]
 		var d := Vector2(p.x - pos.x, p.z - pos.z).length()
@@ -377,7 +391,15 @@ func _pick_foe(pos: Vector3, room: int) -> int:
 		if d < bd:
 			bd = d
 			best = int(id)
-	return best
+	return skip if best < 0 and skipped else best
+
+
+## Is `id` the monster the fake VR knight is on his way to, still his to hit (KNIGHT_SHARE)?
+func _knights_foe(id: int) -> bool:
+	var dp := deep()
+	if id < 0 or id != knight_foe or main.vr_rig == null or not dp._alive(0) or knight_foe_t > KNIGHT_SHARE:
+		return false
+	return dp.foes.mons.has(id) and not Foes.is_boss(int(dp.foes.mons[id]["kind"]))
 
 
 func _fight(slot: int, h: Node3D, id: int, st: Dictionary, delta: float) -> void:
@@ -653,8 +675,10 @@ func knight(delta: float) -> void:
 	kit.vr_stick(rig, Vector2.ZERO)
 	var rest_r: Vector3 = head + Vector3(0.25, -0.5, -0.25)
 	if dp.f.is_empty() or not dp._alive(0):
+		knight_foe = -1
 		kit.vr_reach(rig, VrRig.RIGHT, rest_r, 2.0, delta)
 		return
+	knight_foe_t += delta  # (also while he swats orbs: the TV bots never wait on him for more than KNIGHT_SHARE)
 	var f: Dictionary = dp.f
 	var room := FloorGen.room_at(f, feet)
 	# Swat orbs and goo balls coming close.
@@ -668,6 +692,9 @@ func knight(delta: float) -> void:
 					swing_side = -swing_side
 				return
 	var foe := _pick_foe(feet, room)
+	if foe != knight_foe:
+		knight_foe_t = 0.0
+	knight_foe = foe
 	var goal := Vector3.INF
 	if foe >= 0:
 		var c: Vector3 = dp.foes.center_of(foe)
