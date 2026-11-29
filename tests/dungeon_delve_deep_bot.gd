@@ -5,7 +5,8 @@ extends Node
 ##    Bone Lord's shield phase); uses its ability (bow / dash / bash) and bombs on bosses;
 ##  - between fights: picks up loot, opens chests, stands on puzzle plates / bonks levers (bot k takes
 ##    switch k), breaks cracked walls, opens gates with Cinder's tools, takes keys to locked doors, explores unseen rooms, then stairs;
-##  - in the shop buys what it can afford, then the stairs.
+##  - in the shop: first CINDER'S SPARKS (sparks.gd: runs to the nearest landing ring, waits while more are coming),
+##    then the relic altar, buys what it can afford, then the stairs.
 ## The fake VR knight walks to monsters and swings the sword, holds the blade up to swat orbs, and
 ## follows the heroes otherwise. Navigation: room routes through open doors (floorgen.route), door
 ## waypoints, and a side-step when a pillar is in the way.
@@ -15,6 +16,7 @@ const Foes := preload("res://games/dungeon_delve/foes.gd")
 const WarnRings := preload("res://core/warn_rings.gd")
 const Loot := preload("res://games/dungeon_delve/loot.gd")
 const Relics := preload("res://games/dungeon_delve/relics.gd")
+const Sparks := preload("res://games/dungeon_delve/sparks.gd")
 const VrRig := preload("res://core/vr_rig.gd")
 
 var kit: Node
@@ -447,8 +449,20 @@ func _goal(slot: int, pos: Vector3, room: int, index: int) -> Dictionary:
 	var f: Dictionary = dp.f
 	var walk: int = dp.view.pass_bits
 	var reach_rooms := _reachable(room, walk)
-	# Shop (first the relic altar: each bot takes a different stone).
+	# Shop (first Cinder's sparks, then the relic altar: each bot takes a different stone).
 	if String(f["kind"]) == "shop":
+		var sp_picks: Dictionary = dp.pickups if main.net.mode != "client" else dp._mirror_picks
+		var sbest := Vector3.INF
+		for id1 in sp_picks:
+			var pk1: Dictionary = sp_picks[id1]
+			if Sparks.is_kind(int(pk1["kind"])):
+				var lp: Vector3 = pk1.get("land", pk1["p"])
+				if sbest == Vector3.INF or pos.distance_to(Vector3(lp.x, 0, lp.z)) < pos.distance_to(sbest):
+					sbest = Vector3(lp.x, 0, lp.z)
+		if sbest != Vector3.INF:
+			return {"p": sbest, "near": 0.2}
+		if main.net.mode != "client" and not (dp.shower as Array).is_empty():
+			return {"p": FloorGen.to_world(f, 0, Sparks.SPAWN), "near": 0.5}  # more sparks coming: wait in the open
 		var mine: Array = _stats(slot).get("relics", [])
 		var ak := "%s/%d" % [dp.built_key, slot]
 		if not relic_start.has(ak):

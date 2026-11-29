@@ -257,7 +257,7 @@ func _start_show() -> void:
 	if try_mode != "" and not has_meta("deep_mode_started"):
 		set_meta("deep_mode_started", true)
 		var dm := try_mode
-		if dm in ["brave", "daily"] or (dm == "heroic" and (net.forced_mode("DD_MODE") != "" or deep.heroic_unlocked())):
+		if dm in ["brave", "daily", "quick"] or (dm == "heroic" and (net.forced_mode("DD_MODE") != "" or deep.heroic_unlocked())):
 			deep.start_run(dm)
 
 

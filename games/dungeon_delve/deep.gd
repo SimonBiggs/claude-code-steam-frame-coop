@@ -38,6 +38,13 @@ extends Node3D
 ##    for the run). Bonk a GATE (a chasm, a big block, brambles) while you hold its tool and it opens onto a little vault
 ##    with a HEART PIECE; 4 pieces = +1 heart for every hero. Each camp's shop has a heart piece on a gold stand that costs
 ##    more than a floor's gold (save up!) and a TOP TIP sign. Mimics are rare now (a surprise) and drop more gold.
+##  - CINDER'S SPARKS (sparks.gd): at every camp a shower of coloured sparks flies out of the campfire, each with a ring
+##    where it lands: catch them (in the air = CATCH! +2 gold) before they fizzle. They stack all run: MIGHTY hits
+##    harder, SWIFT runs faster, HEARTY +1 heart, LUCKY gold from every room; one of each = RAINBOW (a potion). Seeded
+##    and proven fair (tests/dungeon_delve_sparks_test.gd): one hero can catch every spark of every shower.
+##  - QUICK DIVE (the green pad): one biome, floors QUICK_FLOORS (1, 2, then the boss) with a spark camp between, ~10
+##    minutes, BRAVE rules, a clock on the HUD; the results show the time vs the best and where the next dive goes (the
+##    open biomes in turn: quick_zone_for). Saved in deep.quick {runs, best {biome: s}, sparks}.
 ##  - Persistence (main.save "deep"): best depth, bosses beaten, unlocked hats (the hat stand in the
 ##    practice room: bonk it to swap hats) and starting perks (a potion, +1 heart, bombs).
 ## The host runs everything; other machines build the same floor from the seed and mirror the state
@@ -64,6 +71,7 @@ const Wishes := preload("res://games/dungeon_delve/wishes.gd")
 const Friends := preload("res://games/dungeon_delve/friends.gd")
 const Rumble := preload("res://games/dungeon_delve/rumble.gd")
 const Story := preload("res://games/dungeon_delve/story.gd")
+const Sparks := preload("res://games/dungeon_delve/sparks.gd")
 const SeasonKit := preload("res://core/season_kit.gd")
 const SEASON_DRIFT := {"spring": Color(1.0, 0.8, 0.9), "summer": Color(1.0, 0.95, 0.5), "autumn": Color(0.95, 0.55, 0.2), "winter": Color(0.97, 0.98, 1.0)}
 
@@ -82,7 +90,11 @@ const TOUCH_GRACE := 0.8  ## extra safe seconds after a bump in the first biome 
 const FLOOR_CHECKPOINT_ZONES := 1
 const STAIRS_R := 1.5
 const ATTACK_REACH := 1.05
-const PADS := {"brave": Vector3(-2.2, 0.0, -2.5), "heroic": Vector3(2.2, 0.0, -2.5), "daily": Vector3(-3.5, 0.0, 2.7)}
+const PADS := {"brave": Vector3(-2.2, 0.0, -2.5), "heroic": Vector3(2.2, 0.0, -2.5), "daily": Vector3(-3.5, 0.0, 2.7), "quick": Vector3(0.0, 0.0, -3.4)}
+const QUICK_COLOR := Color(0.45, 1.0, 0.6)  ## QUICK DIVE pad: green (one biome, ~10 minutes)
+## The QUICK DIVE's floors of its biome: the first two, then straight to the boss (bots took ~8 min for all four, and
+## the family's one measured floor took twice a bot's time; floorgen builds any floor for whatever tools the party holds).
+const QUICK_FLOORS: Array[int] = [0, 1, 3]
 const DAILY_COLOR := Color(1.0, 0.82, 0.3)  ## TODAY'S pad: gold (never blue: that's BRAVE)
 const TELL_COLOR := Color(1.0, 0.35, 0.2)
 const TELL_HOT := Color(1.0, 0.55, 0.15)
@@ -199,6 +211,14 @@ var bubbles := {}  ## slot -> bubble node (BUBBLE SHIELD)
 var friend := {}  ## this floor's caged friend (friends.gd pick: {"id", "room", "p"}), {} for none; every machine
 var friend_node := {}  ## every machine: {"root", "bars", "pet", "ring", "t"} for the cage on this floor
 var rumble_t := -1.0  ## Host: seconds to the next fall (RUMBLY floors, rumble.gd); < 0 = not fighting
+var quick := false  ## Host: this run is a QUICK DIVE (QUICK_FLOORS of one biome, BRAVE rules, timed; ends at its boss)
+var quick_zone_v := 0  ## Host: the QUICK DIVE's biome
+var shower: Array = []  ## Host: this camp's CINDER'S SPARKS still to throw (sparks.gd shower)
+var shower_t := 0.0  ## Host: seconds since the camp started
+var shower_out := 0  ## Host: sparks thrown at this camp
+var shower_got := 0  ## Host: ... and caught
+var knight_to := Vector3.INF  ## Host: where a blink is taking the VR knight (_blink_knight), INF when none
+var spark_rings := 0  ## every machine: spark landing rings drawn (tests: a TV machine draws them too)
 var season := ""  ## spring / summer / autumn / winter (core/season_kit.gd override: ARCADE_SEASON)
 
 
@@ -239,10 +259,14 @@ func diff() -> Dictionary:
 
 ## A pad's colour and word: the family's BRAVE blue / HARD red (core/pick_orbs.gd; "heroic" stays the id), DAILY gold.
 static func pad_color(mname: String) -> Color:
+	if mname == "quick":
+		return QUICK_COLOR
 	return DAILY_COLOR if mname == "daily" else PickOrbs.mode_color(mname)
 
 
 static func pad_name(mname: String) -> String:
+	if mname == "quick":
+		return "QUICK DIVE"
 	return "DAILY" if mname == "daily" else PickOrbs.mode_name(mname)
 
 
@@ -262,6 +286,13 @@ func _build_lobby() -> void:
 		elif mname == "daily":
 			b.star(8, 0.3, 0.16, 0.06, MeshKit.at(Vector3(0, 1.2, 0)), Color(1.0, 0.9, 0.4), true)
 			b.sphere(0.13, MeshKit.at(Vector3(0, 1.2, 0.02)), Color(1.0, 0.75, 0.3), 10, true)
+		elif mname == "quick":
+			# An hourglass with a spark on top: one biome, against the clock.
+			b.cone(0.2, 0.26, MeshKit.at(Vector3(0, 0.98, 0), Vector3.ONE, Vector3(PI, 0, 0)), Color(0.75, 1.0, 0.8), 12, true)
+			b.cone(0.2, 0.26, MeshKit.at(Vector3(0, 1.22, 0)), Color(0.75, 1.0, 0.8), 12, true)
+			b.cylinder(0.24, 0.24, 0.04, MeshKit.at(Vector3(0, 0.84, 0)), Color(0.5, 0.33, 0.2), 12)
+			b.cylinder(0.24, 0.24, 0.04, MeshKit.at(Vector3(0, 1.36, 0)), Color(0.5, 0.33, 0.2), 12)
+			b.sphere(0.09, MeshKit.at(Vector3(0, 1.5, 0)), Color(1.0, 0.55, 0.25), 8, true)
 		else:
 			b.cylinder(0.22, 0.24, 0.16, MeshKit.at(Vector3(0, 1.1, 0)), Color(1.0, 0.8, 0.3), 12, true)
 			for k in 5:
@@ -286,7 +317,7 @@ func _build_lobby() -> void:
 		l.modulate = col.lightened(0.3)
 		l.outline_modulate = Color(0, 0, 0, 0.95)
 		# (DAILY: higher, clear of its gold star, or the gold word and star run together from the Deck / TV camera)
-		l.position = PADS[mname] + Vector3(0.0, 2.8 if mname == "daily" else 1.9, 0.0)
+		l.position = PADS[mname] + Vector3(0.0, 2.8 if mname == "daily" else (2.25 if mname == "quick" else 1.9), 0.0)  # (QUICK DIVE: clear of its hourglass)
 		lobby.add_child(l)
 		pad_labels[mname] = l
 		var best := Label3D.new()
@@ -476,6 +507,10 @@ func _animate_lobby(delta: float) -> void:
 		if bl != null:
 			bl.text = "BEST %d-%d" % [g / FloorGen.FLOORS_PER_ZONE + 1, g % FloorGen.FLOORS_PER_ZONE + 1] if g > 0 else ""
 			var streak := int(net.state_get("d_streak", 0))
+			if mname == "quick":
+				var qb: Dictionary = net.state_get("d_quick_best", {})
+				var qz := int(net.state_get("d_quick_next", 0))
+				bl.text = String(FloorGen.zone_data(qz)["short"]) + ("  BEST %s" % HudKit.clock_text(float(qb[str(qz)])) if qb.has(str(qz)) else "  10 MIN")
 			if mname == "daily" and streak >= 2:
 				bl.text = (bl.text + "  " if bl.text != "" else "") + "%d DAYS IN A ROW!" % streak
 
@@ -490,6 +525,9 @@ func lobby_step(delta: float) -> void:
 		net.state_set("d_hoard", hoard())
 	if main.save != null and bool(net.state_get("d_soot", false)) != ending_seen():
 		net.state_set("d_soot", ending_seen())
+	if main.save != null and net.state_get("d_quick_next", -1) != quick_zone():
+		net.state_set("d_quick_next", quick_zone())
+		net.state_set("d_quick_best", ((progress()["quick"] as Dictionary)["best"] as Dictionary).duplicate())
 	if main.save != null and net.state_get("d_streak", null) != _streak_now():
 		net.state_set("d_streak", _streak_now())
 	if main.save != null and not net.state_has("d_cls"):
@@ -663,7 +701,28 @@ func progress() -> Dictionary:
 		pd["ending"] = false  ## the story's ending was seen (story.gd): Soot is a friend now
 	if not pd.has("streak") or typeof(pd["streak"]) != TYPE_DICTIONARY:
 		pd["streak"] = {"day": "", "n": 0}  ## TODAY'S DUNGEON days in a row (the DAILY pad shows it)
+	if not pd.has("quick") or typeof(pd["quick"]) != TYPE_DICTIONARY:
+		pd["quick"] = {}  ## QUICK DIVE: "runs", "best" {biome: seconds}, "sparks" (caught ever)
+	for qk in ["runs", "sparks"]:
+		if not (pd["quick"] as Dictionary).has(qk):
+			pd["quick"][qk] = 0
+	if typeof((pd["quick"] as Dictionary).get("best")) != TYPE_DICTIONARY:
+		pd["quick"]["best"] = {}
 	return pd
+
+
+## The biome the next QUICK DIVE goes to: the open biomes in turn (a biome opens when the one before's boss falls),
+## so the first dives are the Slime Caves and every boss beaten adds a place to dive.
+func quick_zone() -> int:
+	return quick_zone_for(int((progress()["quick"] as Dictionary)["runs"]), _bosses_beaten())
+
+
+## Pure (tests/dungeon_delve_sparks_test.gd): dive number `runs` with these bosses beaten (bits by biome).
+static func quick_zone_for(runs: int, bosses_bits: int) -> int:
+	var open := 1
+	while open < FloorGen.ZONE_COUNT and bosses_bits & (1 << (open - 1)) != 0:
+		open += 1
+	return posmod(runs, open)
 
 
 ## Host: tell a story beat (story.gd): its cards one after another, starting after delay seconds (after the banner).
@@ -750,6 +809,8 @@ func perks() -> Dictionary:
 
 
 func _record_depth() -> void:
+	if quick:
+		return  # a QUICK DIVE starts in any open biome: its record is the time (finish)
 	var pd := progress()
 	var g := FloorGen.global_floor(zone, floor_i)
 	var best: Dictionary = pd["best"]
@@ -798,7 +859,19 @@ func floor_goal(pos: Vector3) -> Dictionary:
 		"portal": net.state_get("d_portal", null), "tools": int(tl[0]) if tl.size() > 0 else 0, "grabs": grabs})
 
 
+## Host: move the VR knight with the comfort blink. Until the blink places him, the game already counts him at `to`:
+## his old spot can be a room of the NEW floor (a camp's one room sits where a floor's room 2 is), and for those 0.18 s
+## he woke that room, shut its doors and pulled everyone in behind a puzzle door (seed 432278 floor 1-2, 2026-11-29).
+func _blink_knight(to: Vector3, yaw: float) -> void:
+	knight_to = to
+	main.blink(func() -> void:
+		main.vr_rig.place(to, yaw)
+		knight_to = Vector3.INF)
+
+
 func _feet_of(slot: int) -> Vector3:
+	if _is_knight(slot) and knight_to != Vector3.INF:
+		return Vector3(knight_to.x, 0.0, knight_to.z)
 	if _is_knight(slot):
 		var hp: Vector3 = main.vr_rig.head_position()
 		return Vector3(hp.x, 0.0, hp.z)
@@ -831,7 +904,7 @@ func _new_stats(slot: int) -> Dictionary:
 	var hearts := maxi(3, int(d["hearts"]) + int(pk["heart"]) + (1 if knight else int(ci["hearts"])))  # (a HEROIC wizard still gets 3)
 	return {"hp": hearts, "max": hearts, "pot": int(d["potions"]) + int(pk["potion"]) + (0 if knight else int(ci["pots"])),
 		"bomb": int(pk["bombs"]) + (0 if knight else int(ci["bombs"])), "abil": "" if knight else String(ci["abil"]),
-		"dmg": 2 if knight else 1, "charm": 0, "down": false, "cls": cid, "relics": [], "bubble": false, "rise": 0.0, "ph_used": false}
+		"dmg": 2 if knight else 1, "charm": 0, "down": false, "cls": cid, "relics": [], "bubble": false, "rise": 0.0, "ph_used": false, "sparks": {}}
 
 
 func has_relic(slot: int, id: String) -> bool:
@@ -907,7 +980,8 @@ static func daily_seed(date: String = "") -> int:
 ## m: "brave", "heroic" or "daily" (BRAVE rules, the same dungeon for everyone all day: beat your best).
 func start_run(m: String) -> void:
 	daily = m == "daily"
-	mode = "brave" if daily else m
+	quick = m == "quick"
+	mode = "brave" if daily or quick else m
 	seed_v = int(OS.get_environment("DD_SEED")) if OS.has_environment("DD_SEED") else randi() % 1000000
 	if daily:
 		seed_v = daily_seed()
@@ -917,6 +991,13 @@ func start_run(m: String) -> void:
 		var g := clampi(int(OS.get_environment("DD_FLOOR")), 0, 99)
 		zone = g / FloorGen.FLOORS_PER_ZONE
 		floor_i = g % FloorGen.FLOORS_PER_ZONE
+	if quick:
+		zone = quick_zone() if not OS.has_environment("DD_QUICK_ZONE") else clampi(int(OS.get_environment("DD_QUICK_ZONE")), 0, FloorGen.ZONE_COUNT - 1)
+		floor_i = 0
+		quick_zone_v = zone
+		var qd: Dictionary = progress()["quick"]
+		qd["runs"] = int(qd["runs"]) + 1
+	net.state_set("d_quick", [zone, 0] if quick else [])
 	main.set_meta("deep_started", true)
 	net.state_set("mode", mode)
 	stats.clear()
@@ -947,7 +1028,7 @@ func start_run(m: String) -> void:
 	for pl in _players():
 		var s0: int = (pl as Dictionary)["slot"]
 		kinds.append("vr" if _is_knight(s0) else party.machine_kind(s0))
-	runrec = {"mode": mode, "daily": daily, "seed": seed_v, "players": kinds, "solo": kinds.size() == 1,
+	runrec = {"mode": mode, "daily": daily, "quick": quick, "sparks": [0, 0, 0], "seed": seed_v, "players": kinds, "solo": kinds.size() == 1,
 		"floor_times": [], "kos": [], "gold_in": 0, "gold_out": 0, "items": [], "relics": [], "bosses": [],
 		"clock": 0.0, "floor_t0": 0.0, "boss_t0": 0.0, "boss_phase": 1, "done": false,
 		"start_floor": FloorGen.global_floor(zone, floor_i), "classes": [], "hoard0": hoard(), "unlocks": [], "offers": [], "wishes": [],
@@ -1008,7 +1089,12 @@ func load_floor(z: int, fl: int, k: String) -> void:
 			_spawn_pick(Loot.tool_kind(int(f["tool"])), FloorGen.to_world(f, i, r["tool_at"]) + Vector3(0, 0.3, 0), false)
 	for mm in FloorGen.mimic_list(f):
 		foes.spawn(FloorGen.F_MIMIC, FloorGen.to_world(f, int((mm as Array)[0]), (mm as Array)[1]), int((mm as Array)[0]))
+	shower = []
+	shower_t = 0.0
+	shower_out = 0
+	shower_got = 0
 	if k == "shop":
+		shower = Sparks.shower(seed_v, z, fl, maxi(1, _players().size()))  # CINDER'S SPARKS (sparks.gd): the catch
 		var rng := RandomNumberGenerator.new()
 		rng.seed = hash([seed_v, z, fl, "shop"])
 		shop = Loot.shop_stock(rng, z, mode == "heroic")
@@ -1065,7 +1151,7 @@ func load_floor(z: int, fl: int, k: String) -> void:
 	for s in main.heroes:
 		main._warp_hero(int(s), at)
 	if main.vr_rig != null:
-		main.blink(func() -> void: main.vr_rig.place(at + Vector3(0.0, 0.0, 0.8), 0.0))
+		_blink_knight(at + Vector3(0.0, 0.0, 0.8), 0.0)
 	net.event("d_floor", [z, fl, k])
 	_floor_banner(z, fl, k)
 	if k != "shop" and fl == 0 and not story_zones.has(z):  # a new biome this run (not a checkpoint restart)
@@ -1163,6 +1249,9 @@ func _exit_tree() -> void:
 
 ## Host: the run is over (won: beat the last boss).
 func finish(won: bool) -> void:
+	if quick:
+		_finish_quick(won)
+		return
 	_telemetry("win" if won else "wipe")
 	var key := daily_key() if daily else mode
 	var new_best := FloorGen.global_floor(zone, floor_i) > int((progress()["best"] as Dictionary).get(key, 0))
@@ -1198,6 +1287,39 @@ func finish(won: bool) -> void:
 	print("Dungeon Delve: run over, %s, depth %d" % ["won" if won else "lost", g])
 
 
+## Host: a QUICK DIVE is over (won: its boss fell). The record is the time; the results say where the next dive goes.
+func _finish_quick(won: bool) -> void:
+	var secs := float(runrec.get("clock", 0.0))
+	_telemetry("win" if won else "wipe")
+	var qd: Dictionary = progress()["quick"]
+	var best: Dictionary = qd["best"]
+	var key := str(quick_zone_v)
+	var new_best := won and (not best.has(key) or secs < float(best[key]))
+	if new_best:
+		best[key] = snappedf(secs, 0.1)
+	if won:
+		var wins: Dictionary = progress()["wins"]
+		wins["quick"] = int(wins.get("quick", 0)) + 1
+	main.save.mark_dirty()
+	net.state_set("d_quick_best", best.duplicate())
+	net.state_set("d_quick_next", quick_zone())
+	net.state_set("d_phase", "won" if won else "over")
+	var zname := String(FloorGen.zone_data(quick_zone_v)["name"])
+	main.story({"who": "CINDER", "line": "So quick! WOW!" if won else "Let's dive again!", "pic": "cinder",
+		"color": "ffd25a" if won else main.CINDER_COLOR, "duration": 3.5})
+	var rs: Array = runrec.get("sparks", [0, 0, 0])
+	var rows: Array = [["TIME", HudKit.clock_text(secs) + ("  NEW BEST!" if new_best else "")]]
+	if not new_best and best.has(key):
+		rows.append(["BEST", HudKit.clock_text(float(best[key]))])
+	if not won:
+		rows.append(["REACHED", "%d-%d" % [zone + 1, floor_i + 1]])
+	rows.append(["SPARKS", "%d OF %d" % [int(rs[0]), int(rs[1])] + ("  %d CATCH%s" % [int(rs[2]), "ES" if int(rs[2]) != 1 else ""] if int(rs[2]) > 0 else "")])
+	rows.append(["MONSTERS", str(int(tally["kills"]))])
+	rows.append(["NEXT DIVE", String(FloorGen.zone_data(quick_zone())["name"])])
+	main.end_results("DIVE DONE!" if won else "GOOD TRY!", "victory" if won else "defeat", "QUICK DIVE  -  " + zname, rows)
+	print("Dungeon Delve: quick dive over, %s, %s %.1f s, sparks %s" % ["won" if won else "lost", zname, secs, str(rs)])
+
+
 ## The results' "one more go" rows: what the hoard opens next (and how close it is), TODAY'S streak.
 func _one_more_rows(streak: int) -> Array:
 	var out: Array = []
@@ -1213,6 +1335,8 @@ func _one_more_rows(streak: int) -> Array:
 func stop() -> void:
 	active = false
 	mode = ""
+	quick = false
+	shower = []
 	f = {}
 	built_key = ""
 	foes.clear()
@@ -1231,6 +1355,7 @@ func stop() -> void:
 		net.state_set("d_stats", {})
 		net.state_set("d_boss", [])
 		net.state_set("d_phase", "")
+		net.state_set("d_quick", [])
 	if hud != null:
 		hud.visible = false
 	main.dungeon.visible = true
@@ -1521,6 +1646,8 @@ func host_step(delta: float) -> void:
 	_ensure_stats()
 	if not runrec.is_empty():
 		runrec["clock"] = float(runrec.get("clock", 0.0)) + delta  # game time (tests run faster than real time)
+		if quick and int(float(runrec["clock"])) != int((net.state_get("d_quick", [0, 0]) as Array)[1] if (net.state_get("d_quick", []) as Array).size() >= 2 else -1):
+			net.state_set("d_quick", [quick_zone_v, int(float(runrec["clock"]))])  # the HUD's dive clock
 	var ph := String(net.state_get("d_phase", "play"))
 	if ph == "wipe":
 		if phase_t > 3.5:
@@ -1549,6 +1676,7 @@ func host_step(delta: float) -> void:
 	_switches_step(delta, alive)
 	_doors_step(alive)
 	_pickups_step(delta, alive)
+	_sparks_step(delta)
 	_revive_step(delta, alive)
 	_healer_step(delta, alive)
 	_stairs_step(delta, alive)
@@ -1702,8 +1830,7 @@ func _pull_stragglers() -> void:
 		if FloorGen.room_at(f, hp) != lock_room:
 			main._warp_hero(int(s), at)
 	if main.vr_rig != null and FloorGen.room_at(f, _feet_of(0)) != lock_room:
-		var to := at
-		main.blink(func() -> void: main.vr_rig.place(to, NAN))
+		_blink_knight(at, NAN)
 
 
 ## from: where the players came in. Mixed groups: shooters and healers stand at the far side, behind
@@ -1773,6 +1900,9 @@ func _room_clear(r: int, fought: bool) -> void:
 				_revive(int(s))
 	if randf() < 0.15:
 		_spawn_pick(Loot.HEART, c + Vector3(0.0, 0.5, 0.0), true)
+	for s3 in stats:  # LUCKY sparks (sparks.gd): coins pop out of the cleared room for each one
+		for n3 in mini(Sparks.MAX_EACH, int(((stats[s3] as Dictionary).get("sparks", {}) as Dictionary).get("lucky", 0))):
+			_spawn_pick(Loot.COIN5 if n3 == 2 else Loot.COIN, c + Vector3(0.0, 0.6, 0.0), true)
 	for s2 in stats:
 		if has_relic(int(s2), "boom") and int((stats[s2] as Dictionary)["bomb"]) < 9:
 			(stats[s2] as Dictionary)["bomb"] = int((stats[s2] as Dictionary)["bomb"]) + 1
@@ -1919,6 +2049,14 @@ func _boss_down(kind: int, at: Vector3) -> void:
 			if is_instance_valid(self) and active:
 				net.event("d_banner", ["THE END", "victory"])
 				main.show_headline("THE END! KEEP GOING DEEPER?", 5.0))
+	if quick and zone == quick_zone_v:
+		# The QUICK DIVE's boss: that's the dive done (after the treasure pick and Soot's grumble).
+		var wait := 5.0 + (Story.ENDING.size() * Story.GAP if ending_now else 0.0)
+		runrec["won"] = true
+		get_tree().create_timer(wait).timeout.connect(func() -> void:
+			if is_instance_valid(self) and active and quick:
+				finish(true))
+		return
 	portal = FloorGen.room_center(f, int(f["boss"])) + Vector3(0.0, 0.0, -2.5)
 	net.state_set("d_portal", portal)
 
@@ -2414,7 +2552,7 @@ func _fall(slot: int, r: int, at: Vector3) -> void:
 			best = q.distance_to(at)
 			back = q
 	if _is_knight(slot):
-		main.blink(func() -> void: main.vr_rig.place(back, NAN))
+		_blink_knight(back, NAN)
 	else:
 		main._warp_hero(slot, back)
 
@@ -2632,19 +2770,23 @@ func _pickups_step(delta: float, alive: Array) -> void:
 			v.y -= 12.0 * delta
 			var np := p + v * delta
 			var r: int = pk["room"]
+			var spark := pk.has("spark")  # (a spark flies over everything and lands right on its ring)
 			if r >= 0:
 				np = FloorGen.room_clamp(f, r, np, 0.4)
-				var flat := FloorGen.clamp_move(foes.room_rects[r], foes.obst, Vector3(p.x, 0, p.z), Vector3(np.x, 0, np.z), 0.2)
-				np.x = flat.x
-				np.z = flat.z
+				if not spark:
+					var flat := FloorGen.clamp_move(foes.room_rects[r], foes.obst, Vector3(p.x, 0, p.z), Vector3(np.x, 0, np.z), 0.2)
+					np.x = flat.x
+					np.z = flat.z
 			if np.y <= 0.3:
 				np.y = 0.3
 				v = Vector3(v.x * 0.4, -v.y * 0.3 if absf(v.y) > 1.5 else 0.0, v.z * 0.4)
-				if v.length() < 0.3:
+				if v.length() < 0.3 or spark:
 					v = Vector3.ZERO
 			pk["p"] = np
 			pk["v"] = v
 			p = np
+		if pk.has("spark") and v == Vector3.ZERO:
+			pk["ground"] = float(pk.get("ground", 0.0)) + delta
 		if float(pk["t"]) < 0.5:
 			continue
 		for pl in alive:
@@ -2670,6 +2812,8 @@ func _pickups_step(delta: float, alive: Array) -> void:
 			var rg := int(pk.get("relic", 0))
 			if rg > 0 and (relic_taken.get(rg, {}) as Dictionary).has(s):
 				continue  # already took one of these
+			if pk.has("spark") and p.y > Sparks.CATCH_Y and d > 0.0:
+				continue  # still too high to grab (the VR knight's hands can reach up for it)
 			if d < 0.7 and _collect(s, k, p):
 				if rg > 0:
 					(relic_taken[rg] as Dictionary)[s] = true
@@ -2693,6 +2837,8 @@ func _collect(slot: int, k: int, p: Vector3) -> bool:
 	var st: Dictionary = stats[slot]
 	var knight := _is_knight(slot)
 	var text := ""
+	if Sparks.is_kind(k):
+		return _collect_spark(slot, st, k, p)
 	match k:
 		Loot.COIN, Loot.COIN5:
 			var n := 1 if k == Loot.COIN else 5
@@ -2840,6 +2986,110 @@ func _pack_pickups() -> PackedFloat32Array:
 	return out
 
 
+# --- Cinder's sparks (sparks.gd): the catch at every camp, the build that grows each run -------------------
+
+## Host: throw this camp's sparks out of the fire when they're due, fizzle the ones left on the floor too long,
+## and say how many the party caught when the last one is gone.
+func _sparks_step(delta: float) -> void:
+	if kind != "shop":
+		return
+	var was := shower_t
+	shower_t += delta
+	if not shower.is_empty() and shower_out == 0 and was < Sparks.START - 0.8 and shower_t >= Sparks.START - 0.8:
+		net.event("d_banner", ["CATCH THE SPARKS!", "level"])
+		if int((progress()["quick"] as Dictionary)["sparks"]) == 0 and main.save != null:  # the very first camp: Cinder says what they do
+			main.story({"who": "CINDER", "line": "Catch my sparks! They make you strong!", "pic": "cinder", "color": main.CINDER_COLOR, "duration": 3.5})
+	while not shower.is_empty() and shower_t >= float((shower[0] as Dictionary)["go"]):
+		_throw_spark(shower.pop_front())
+	var left := 0
+	for id in pickups.keys():
+		var pk: Dictionary = pickups[id]
+		if not pk.has("spark"):
+			continue
+		if float(pk.get("ground", 0.0)) > Sparks.GROUND:
+			poof(Vector3(pk["p"]) + Vector3(0, 0.2, 0), Color(0.5, 0.5, 0.55), 10)
+			pickups.erase(id)
+			continue
+		left += 1
+	if shower.is_empty() and shower_out > 0 and left == 0:
+		var all := shower_got == shower_out
+		net.event("d_banner", ["ALL %d SPARKS!" % shower_out if all else "%d OF %d SPARKS" % [shower_got, shower_out], "victory" if all else "info"])
+		if all:
+			main.sound_at("cheer", FloorGen.room_center(f, 0), -6.0)
+		shower_out = -1  # (said once)
+
+
+## Host: one spark out of the campfire, flying to its ring.
+func _throw_spark(sp: Dictionary) -> void:
+	var k := int(sp["kind"])
+	var land: Vector2 = sp["land"]
+	var flight := float(sp["flight"])
+	var from := FloorGen.to_world(f, 0, Sparks.FIRE) + Vector3(0.0, Sparks.FIRE_Y, 0.0)
+	_spawn_pick(k, from, false)
+	var pk: Dictionary = pickups[next_pick - 1]
+	pk["v"] = Sparks.launch_velocity(land, flight)
+	pk["spark"] = true
+	pk["ground"] = 0.0
+	var at := FloorGen.to_world(f, 0, land)
+	pk["land"] = at
+	shower_out += 1
+	if runrec.has("sparks"):
+		(runrec["sparks"] as Array)[1] = int((runrec["sparks"] as Array)[1]) + 1
+	_spark_ring(at, k, flight)
+	net.event("d_spark", [at, k, flight])
+	main.sound_at("whoosh", from, -6.0, 1.2 + 0.1 * (shower_out % 3))
+
+
+## Every machine: the ring where a spark will land (its colour, flashing faster as it comes down, glowing while it waits).
+func _spark_ring(at: Vector3, k: int, flight: float) -> void:
+	spark_rings += 1
+	var col: Color = Sparks.LIST[k - Sparks.BASE]["color"] if Sparks.is_kind(k) else Color.WHITE
+	tele.shape("circle", at, Vector3.FORWARD, Vector2(Sparks.RING_R, 0.0), col, flight, {"style": "disc", "stay": Sparks.GROUND, "hot": col.lightened(0.4), "alpha": 0.4, "y": 0.04})
+
+
+## Host: slot caught spark k (always taken: a full colour turns into gold).
+func _collect_spark(slot: int, st: Dictionary, k: int, p: Vector3) -> bool:
+	var sid := Sparks.id_of_kind(k)
+	var si: Dictionary = Sparks.info(sid)
+	var sp: Dictionary = (st.get("sparks", {}) as Dictionary).duplicate()
+	var caught := p.y > 0.45  # before it touched the floor
+	var text := ""
+	if int(sp.get(sid, 0)) >= Sparks.MAX_EACH:
+		_gold += Sparks.FULL_GOLD
+		text = "+%d GOLD" % Sparks.FULL_GOLD
+	else:
+		sp[sid] = int(sp.get(sid, 0)) + 1
+		text = "%s%s  %s" % [String(si["name"]), " x%d" % int(sp[sid]) if int(sp[sid]) > 1 else "", String(si["what"])]
+		if sid == "hearty":
+			st["max"] = mini(8, int(st["max"]) + 1)
+			st["hp"] = mini(int(st["max"]), int(st["hp"]) + 1)
+		if Sparks.rainbow(sp) and not bool(st.get("rainbow", false)):
+			st["rainbow"] = true
+			st["pot"] = mini(MAX_POTS, int(st["pot"]) + 1)
+			net.event("d_banner", ["RAINBOW! +1 POTION", "level"])
+	st["sparks"] = sp
+	if caught:
+		_gold += Sparks.CATCH_GOLD
+		tally["catches"] = int(tally.get("catches", 0)) + 1
+		net_popup(p + Vector3(0, 1.3, 0), "CATCH! +%d" % Sparks.CATCH_GOLD, "score")
+	_sync_money()
+	shower_got += 1
+	tally["sparks"] = int(tally.get("sparks", 0)) + 1
+	if runrec.has("sparks"):
+		var rs: Array = runrec["sparks"]
+		rs[0] = int(rs[0]) + 1
+		rs[2] = int(rs[2]) + (1 if caught else 0)
+	if main.save != null:
+		var qd: Dictionary = progress()["quick"]
+		qd["sparks"] = int(qd["sparks"]) + 1
+		main.save.mark_dirty()
+	stats_dirty = true
+	main.sound_at("sparkle", p, -2.0, 1.0 + 0.15 * int(sp.get(sid, 1)))
+	poof(p + Vector3(0, 0.3, 0), si["color"], 18)
+	net_popup(p + Vector3(0, 0.8, 0), text, "crit" if caught else "heal")
+	return true
+
+
 # --- Stairs, shop -------------------------------------------------------------------------------------
 
 func _stairs_step(delta: float, alive: Array) -> void:
@@ -2873,6 +3123,8 @@ func _next_floor() -> void:
 		return
 	if FloorGen.is_boss_floor(floor_i):
 		after = [zone + 1, 0]  # (past the third zone: the endless depths)
+	elif quick and QUICK_FLOORS.find(floor_i) >= 0 and QUICK_FLOORS.find(floor_i) + 1 < QUICK_FLOORS.size():
+		after = [zone, QUICK_FLOORS[QUICK_FLOORS.find(floor_i) + 1]]
 	else:
 		after = [zone, floor_i + 1]
 	load_floor(zone, floor_i, "shop")
@@ -2972,7 +3224,7 @@ func on_request(slot: int, action: String, args: Array) -> void:
 ## Host: a swing / bonk in front of a hero (yaw = facing). bash = shield bash (shoves, ignores shields).
 ## A hero's hit with relics: GLASS SWORD doubles it.
 func _hit_dmg(slot: int, dmg: float) -> float:
-	return dmg * (2.0 if has_relic(slot, "glass") else 1.0)
+	return dmg * (2.0 if has_relic(slot, "glass") else 1.0) * Sparks.might_mul((stats.get(slot, {}) as Dictionary).get("sparks", {}))
 
 
 ## Host: an archer's arrow / a wizard's magic spark / the bow ability (TRIPLE SHOT: three in a fan).
@@ -3298,7 +3550,7 @@ func _sync_hero_looks() -> void:
 		elif abil == "dash" and cid != "archer":
 			want["weapon"] = "dagger"
 		h.set_look(want)
-		h.speed_mul = float(Classes.info(cid)["speed"]) * (1.25 if (sd.get("relics", []) as Array).has("boots") else 1.0) if Classes.valid(cid) else 1.0
+		h.speed_mul = (float(Classes.info(cid)["speed"]) * (1.25 if (sd.get("relics", []) as Array).has("boots") else 1.0) if Classes.valid(cid) else 1.0) * Sparks.swift_mul(sd.get("sparks", {}))
 		h.set_bubble(bool(sd.get("bubble", false)))
 		h.set_down(bool(sd.get("down", false)))
 
@@ -3555,6 +3807,8 @@ func apply_event(k: String, args: Array) -> void:
 			_floor_banner(int(args[0]), int(args[1]), String(args[2]))
 		"d_heal_ring":
 			heal_ring_fx(args[0])
+		"d_spark":
+			_spark_ring(args[0], int(args[1]), float(args[2]))
 		"d_fall":
 			if not f.is_empty():
 				_fall_fx(args[0], float(args[1]), Rumble.look(f))

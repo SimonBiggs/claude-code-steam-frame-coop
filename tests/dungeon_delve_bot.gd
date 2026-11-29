@@ -17,6 +17,7 @@ extends Node
 ## King); BOT_GOAL=floor after the first floor; DD_FLOOR=3 starts on the first boss floor. BOT_GOAL=guard (with
 ## DD_RELICS=all, BOT_END): plays until BOT_END and checks a long, crowded fight with every relic held (dev.LAND_GUARDS).
 ## BOT_GOAL=retry: wipes the party on floor 2 and checks BRAVE tries floor 2 again (not floor 1).
+## DD_MODE=quick BOT_GOAL=quick: plays a whole QUICK DIVE (one biome, sparks at each camp) to its results.
 ## Checks: the floors went by in order, monsters died, keys opened doors, the boss fell (zone goal),
 ## knocked-out heroes got back up (or none were), heroes stayed on walkable ground, the TV machine
 ## built the same kind of floor and mirrored monsters and hearts. Flat host: DUO_FLAT_HOST=1 on the host.
@@ -26,6 +27,7 @@ const VrRig := preload("res://core/vr_rig.gd")
 const Dungeon := preload("res://games/dungeon_delve/dungeon.gd")
 const DeepBot := preload("res://tests/dungeon_delve_deep_bot.gd")
 const FloorGen := preload("res://games/dungeon_delve/floorgen.gd")
+const Sparks := preload("res://games/dungeon_delve/sparks.gd")
 const Rumble := preload("res://games/dungeon_delve/rumble.gd")
 
 var kit: BotKit
@@ -60,6 +62,7 @@ var goal_done := false
 var rumble_fight := 0.0  ## seconds spent fighting in a RUMBLY room (rumble.gd)
 var cage_seen := 0  ## floors this machine built with a caged friend
 var retry_gold := -1  ## BOT_GOAL=retry: gold when the bot wiped the party
+var camps_seen := {}  ## camps this machine built (Cinder's sparks fly in each)
 var goal_texts := {}  ## every "what now?" line the guide showed (deep.floor_goal)
 var goal_some := 0.0  ## hero-seconds (sampled) on a quiet floor with a goal to follow
 var goal_none := 0.0  ## ... and with none
@@ -117,6 +120,8 @@ func _watch() -> String:
 			if not floors_seen.has(dp.built_key) and not dp.friend_node.is_empty():
 				cage_seen += 1
 			floors_seen[dp.built_key] = true
+			if String(dp.f.get("kind", "")) == "shop":
+				camps_seen[dp.built_key] = true
 			if main.net.mode != "client" and Rumble.in_room(dp.f, dp.lock_room):
 				rumble_fight += 0.25
 			max_foes = maxi(max_foes, dp.foes.mons.size())
@@ -129,12 +134,16 @@ func _watch() -> String:
 					var gg: Dictionary = dp.floor_goal(hp)
 					if gg.is_empty():
 						goal_none += 0.25
+						if OS.has_environment("DD_GUIDE_DEBUG") and int(goal_none * 4) % 20 == 1:
+							print("GUIDE EMPTY at %s room %d open %d cleared %d seen %d keys %d tools %s pass %d stairs %s portal %s picks %s rooms %d exit %d" % [str(hp.snappedf(0.1)), FloorGen.room_at(dp.f, hp), int(main.net.state_get("d_open", 0)), int(main.net.state_get("d_cleared", 0)), int(main.net.state_get("d_seen", 0)), int(main.net.state_get("d_keys", 0)), str(main.net.state_get("d_tools", [])), dp.view.pass_bits, str(dp.view.stairs_at), str(main.net.state_get("d_portal", null)), str(dp.pickups.values().map(func(x: Dictionary) -> int: return int(x["kind"]))), (dp.f["rooms"] as Array).size(), int(dp.f["exit"])])
 					else:
 						goal_texts[String(gg["text"])] = true
 						goal_some += 0.25
 			for h in main.heroes.values():
 				if not FloorGen.walkable(dp.view.rects, dp.view.obst, h.position, 0.05) and FloorGen.room_at(dp.f, h.position) >= 0:
 					off_floor += 1
+					if OS.has_environment("DD_OFF_DEBUG"):
+						print("OFF FLOOR %s room %d speed %.2f floor %s" % [str(h.position.snappedf(0.01)), FloorGen.room_at(dp.f, h.position), h.speed_mul, dp.built_key])
 		if main.net.mode != "client" and not goal_done:
 			var t: Dictionary = dp.tally
 			var reached := false
@@ -148,6 +157,8 @@ func _watch() -> String:
 				reached = int(t["bosses"]) >= 1
 			elif goal == "floor":
 				reached = (t["floors"] as Array).size() >= 2
+			elif goal == "quick":  # DD_MODE=quick: the QUICK DIVE's boss fell and the dive's results showed
+				reached = dp.quick and String(main.net.state_get("d_phase", "")) == "won"
 			elif goal == "retry":  # BRAVE Slime Caves: a wipe on floor 2 tries floor 2 again (deep.FLOOR_CHECKPOINT_ZONES)
 				var fl1: Array = t["floors"]
 				if fl1.size() >= 2 and int(t["wipes"]) == 0 and String(main.net.state_get("d_phase", "")) == "play":
@@ -442,6 +453,16 @@ func _checks() -> void:
 		kit.assert_true(tv > 0, "the TV heroes bopped monsters (%d)" % tv)
 
 
+## A TV machine left a camp (a floor after it was built): its sparks had their time to fly.
+func fl_seen_after_camp() -> bool:
+	var keys: Array = floors_seen.keys()
+	var camp_i := -1
+	for i in keys.size():
+		if camps_seen.has(keys[i]) and camp_i < 0:
+			camp_i = i
+	return camp_i >= 0 and camp_i < keys.size() - 1
+
+
 func _deep_checks(mode: String) -> void:
 	var dp = main.deep
 	kit.assert_true(off_floor < 8, "%s: heroes stayed on walkable ground (%d)" % [mode, off_floor])
@@ -462,12 +483,17 @@ func _deep_checks(mode: String) -> void:
 			kit.assert_eq(int(main.deep.f.get("tools_in", 0)) & ~int(ctl[0]), 0, "client built the floor with the tools the party held")
 		if kit.seen("d_friend", 1) > 0:
 			kit.assert_true(cage_seen >= 1, "client built the friend's cage it saw freed (%d)" % cage_seen)
+		if camps_seen.size() >= 1 and fl_seen_after_camp():
+			kit.assert_true(dp.spark_rings >= 1, "client drew Cinder's spark rings at the camp (%d)" % dp.spark_rings)
 		return
 	var t: Dictionary = dp.tally
 	var fl: Array = t["floors"]
 	kit.assert_true(fl.size() >= 1, "%s: a deep floor started (%s)" % [mode, str(fl)])
 	for i in range(1, fl.size()):
-		kit.assert_true(int(fl[i]) == int(fl[i - 1]) + 1 or int(t["wipes"]) > 0, "%s: floors went down in order (%s)" % [mode, str(fl)])
+		var want_next := int(fl[i - 1]) + 1
+		if dp.quick and dp.QUICK_FLOORS.find(int(fl[i - 1]) % FloorGen.FLOORS_PER_ZONE) >= 0 and dp.QUICK_FLOORS.find(int(fl[i - 1]) % FloorGen.FLOORS_PER_ZONE) + 1 < dp.QUICK_FLOORS.size():
+			want_next = int(fl[i - 1]) - int(fl[i - 1]) % FloorGen.FLOORS_PER_ZONE + dp.QUICK_FLOORS[dp.QUICK_FLOORS.find(int(fl[i - 1]) % FloorGen.FLOORS_PER_ZONE) + 1]
+		kit.assert_true(int(fl[i]) == want_next or int(t["wipes"]) > 0, "%s: floors went down in order (%s)" % [mode, str(fl)])
 	kit.assert_true(int(t["kills"]) > 0, "%s: monsters were beaten (%d)" % [mode, int(t["kills"])])
 	if goal == "boss":
 		kit.assert_true(goal_done, "%s: the boss was beaten: %s" % [mode, str(t)])
@@ -490,6 +516,25 @@ func _deep_checks(mode: String) -> void:
 		kit.assert_true(int(t["keys"]) >= 1 and int(t["doors"]) >= 1, "%s: a key opened a door (%d keys, %d doors)" % [mode, int(t["keys"]), int(t["doors"])])
 	var pd: Dictionary = dp.progress()
 	kit.assert_true(int(pd["runs"]) >= 1, "%s: the run was saved (%s)" % [mode, str(pd)])
+	# CINDER'S SPARKS (sparks.gd): every camp throws them; the bots run for the rings and catch some.
+	var rs: Array = dp.runrec.get("sparks", [0, 0, 0])
+	if camps_seen.size() >= 1 and (fl.size() >= 2 or dp.shower.is_empty()):
+		kit.info("%s: sparks caught %d of %d (%d in the air), builds %s" % [mode, int(rs[0]), int(rs[1]), int(rs[2]), str(dp.stats.values().map(func(sd: Dictionary) -> Dictionary: return sd.get("sparks", {})))])
+		kit.assert_true(int(rs[1]) >= Sparks.shower_size(1), "%s: Cinder threw her sparks at the camp (%s)" % [mode, str(rs)])
+		if not main.heroes.is_empty():
+			kit.assert_true(int(rs[0]) >= 1, "%s: the heroes caught sparks (%s)" % [mode, str(rs)])
+			var held := 0
+			for sd0 in dp.stats.values():
+				for n0 in ((sd0 as Dictionary).get("sparks", {}) as Dictionary).values():
+					held += int(n0)
+			kit.assert_true(held >= 1, "%s: caught sparks are in the heroes' builds" % mode)
+	if goal == "quick":
+		kit.assert_true(goal_done, "%s: the QUICK DIVE was finished: %s" % [mode, str(t)])
+		kit.assert_eq((fl as Array).size(), dp.QUICK_FLOORS.size(), "%s: a dive is %d of one biome's floors (%s)" % [mode, dp.QUICK_FLOORS.size(), str(fl)])
+		kit.assert_true(int(fl[0]) % FloorGen.FLOORS_PER_ZONE == 0 and int(fl.back()) == int(fl[0]) + FloorGen.FLOORS_PER_ZONE - 1, "%s: the dive went from its biome's first floor to its boss (%s)" % [mode, str(fl)])
+		kit.assert_true(int(rs[1]) >= (dp.QUICK_FLOORS.size() - 1) * Sparks.shower_size(1), "%s: a camp of sparks between every two floors (%s)" % [mode, str(rs)])
+		kit.assert_true(((pd["quick"] as Dictionary)["best"] as Dictionary).has(str(dp.quick_zone_v)), "%s: the dive time was saved (%s)" % [mode, str(pd["quick"])])
+		kit.info("%s: QUICK DIVE took %.0f s game time (%s)" % [mode, float(dp.runrec.get("clock", 0.0)), str(dp.runrec.get("floor_times", []))])
 	if goal == "zone":
 		kit.assert_true(int(t["bosses"]) >= 1, "%s: the boss was beaten" % mode)
 		kit.assert_true(int(t.get("relics", 0)) >= mini(1, main.heroes.size()), "%s: heroes each picked one boss treasure (%d)" % [mode, int(t.get("relics", 0))])
@@ -525,11 +570,13 @@ func _deep_checks(mode: String) -> void:
 	if main.vr_rig != null:
 		kit.assert_true(main.hands.swings > 0, "the knight hit monsters (%d)" % main.hands.swings)
 	# The run ends and "Again!" goes back to the gentle practice room (crashed on the TV, 25 Oct).
-	dp.finish(false)
+	var want_end := "win" if goal == "quick" else "wipe"  # (a finished QUICK DIVE already wrote its line and shows its results)
+	if goal != "quick":
+		dp.finish(false)
 	# Only THIS run's line (its run id): other bots and runs share the test telemetry file.
 	var run_id := String(dp.runrec.get("run", ""))
 	var runs: Array = preload("res://core/telemetry.gd").read("dungeon_delve").filter(func(r: Dictionary) -> bool: return String(r.get("run", "")) == run_id)
-	kit.assert_true(run_id != "" and runs.size() == 1 and String((runs[0] as Dictionary).get("end", "")) == "wipe" and (runs[0] as Dictionary).has("dmg_by") and (runs[0] as Dictionary).has("floor_times") and (runs[0] as Dictionary).has("falls") and (runs[0] as Dictionary).has("friends"), "%s: this run wrote one telemetry line (%s)" % [mode, str(runs).left(200)])
+	kit.assert_true(run_id != "" and runs.size() == 1 and String((runs[0] as Dictionary).get("end", "")) == want_end and (runs[0] as Dictionary).has("dmg_by") and (runs[0] as Dictionary).has("floor_times") and (runs[0] as Dictionary).has("falls") and (runs[0] as Dictionary).has("friends"), "%s: this run wrote one telemetry line (%s)" % [mode, str(runs).left(200)])
 	kit.assert_eq(String(main.net.state_get("phase", "")), "results", "%s: a finished run shows the results" % mode)
 	main.on_request(0, "again", [])
 	kit.assert_true(not dp.active and String(main.net.state_get("phase", "")) == "practice" and main.dungeon.visible, "%s: Again goes back to the gentle practice room" % mode)
