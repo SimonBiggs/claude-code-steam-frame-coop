@@ -1,0 +1,146 @@
+#!/bin/bash
+# ow-mods-sync DECK [--server-ip STEAMID64] [--no-manager]
+# Put the Steam Machine's Outer Wilds mod set on a family Steam Deck so it matches the Steam Machine exactly. This is
+# how abigail-deck was done by hand on 2026-11-28, made into a tool:
+#   1. OWML folder (mod loader + every mod and its config.json): ~/.var/app/com.outerwildsmods.owmods_gui/data/
+#      OuterWildsModManager/OWML (Logs not copied; mods gone here are removed there).
+#   2. The patched game: the whole "Outer Wilds" folder except OuterWilds_Data/StreamingAssets, checksummed with
+#      rsync -c, so the Deck gets the OWML-patched Managed/ (Assembly-CSharp.dll etc.). The game build on both
+#      machines must match (appmanifest buildid), or nothing is copied.
+#   3. QSB defaultServerIP on the Deck (what a blank CONNECT box joins): default David 76561199226030202, who has
+#      his own copy of the game; --server-ip changes it. The Steam Machine's own preset is never touched.
+#   4. The Outer Wilds Mod Manager (flatpak com.outerwildsmods.owmods_gui), the same version + commit as the Steam
+#      Machine, as a --user install from Flathub, with the same settings.json / gui_settings.json (autoEnableDeps
+#      etc.) so it opens on the same OWML folder and shows the same mods. A launcher goes on the Deck's Desktop, and
+#      a non-Steam shortcut goes into its Steam library for Game Mode (added only while Steam runs and no game is
+#      running; otherwise exit 1 and duo-catch-up retries). --no-manager skips this step.
+# After that the game loads the mods when started normally from Steam, with or without the Mod Manager.
+# Licence: the family has ONE Steam Families licence for Outer Wilds (+ David's own copy), so only one family member
+# at a time can play on the shared licence. Echoes of the Eye DLC state must match the host for QSB joins.
+# Offline Deck: a job in ~/.cache/duo-pending-cmds/<deck>-ow-mods.sh (duo-catch-up runs it every 2 min).
+# Exit codes: 0 = done and verified; 1 = try again later (offline, game running, Steam shortcut waiting);
+#             3 = Outer Wilds not installed on the Deck; 4 = game build differs/update pending; 5 = verify failed.
+set -u -o pipefail
+D=${1:?usage: ow-mods-sync DECK [--server-ip STEAMID64] [--no-manager]}; shift
+SERVER=76561199226030202; MANAGER=1; ARGS=("$@")
+while [ $# -gt 0 ]; do case $1 in
+  --server-ip) SERVER=$2; shift 2 ;; --no-manager) MANAGER=0; shift ;; *) echo "unknown option $1" >&2; exit 2 ;;
+esac; done
+APP=com.outerwildsmods.owmods_gui
+DATA=$HOME/.var/app/$APP/data                       # same path on the Deck (both are /home/deck)
+G="$HOME/.steam/steam/steamapps/common/Outer Wilds"
+ACF=$HOME/.local/share/Steam/steamapps/appmanifest_753640.acf
+say() { echo "[$(date +%FT%T)] ow-mods-sync $D: $*"; }
+loud() { echo "[$(date +%FT%T)] ⚠⚠ ow-mods-sync $D: $*" >&2; }
+queue() {
+  local job=$HOME/.cache/duo-pending-cmds/$D-ow-mods.sh; mkdir -p "${job%/*}"
+  [ -e "$job" ] && return
+  printf '#!/bin/bash\n# One-off (duo-catch-up): Outer Wilds mods (OWML + QSB, patched Managed/) + Mod Manager on %s, same as the Steam Machine (queued by ow-mods-sync %s). Idempotent; exits non-zero until done.\n# catch-up-timeout: 1800\nexec %q %q' \
+    "$D" "$(date '+%F %T')" "$HOME/.local/bin/ow-mods-sync" "$D" > "$job"
+  [ ${#ARGS[@]} -gt 0 ] && printf ' %q' "${ARGS[@]}" >> "$job"; echo >> "$job"; chmod +x "$job"
+  say "queued $job"
+}
+# --- what the Steam Machine has (the reference) ---
+[ -f "$G/OuterWilds_Data/Managed/Assembly-CSharp.dll" ] && [ -d "$DATA/OuterWildsModManager/OWML/Mods" ] \
+  || { loud "the Steam Machine's own Outer Wilds / OWML is missing: nothing to copy"; exit 5; }
+MD5=$(md5sum "$G/OuterWilds_Data/Managed/Assembly-CSharp.dll" | cut -d' ' -f1)
+BUILD=$(sed -n 's/.*"buildid"[[:space:]]*"\([0-9]*\)".*/\1/p' "$ACF")
+FVER=$(flatpak info $APP 2>/dev/null | sed -n 's/^ *Version: //p'); FCOMMIT=$(flatpak info $APP 2>/dev/null | sed -n 's/^ *Commit: //p')
+MODS() { for m in "$1"/*/; do printf '%s %s %s\n' "$(basename "$m")" "$(jq -r .version "$m/manifest.json" 2>/dev/null)" "$(jq -r .enabled "$m/config.json" 2>/dev/null)"; done; }
+LMODS=$(MODS "$DATA/OuterWildsModManager/OWML/Mods")
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 "$D")
+if ! "${SSH[@]}" true 2>/dev/null; then say "offline"; queue; exit 1; fi
+say "online; reference: build $BUILD, Assembly-CSharp.dll $MD5, Mod Manager ${FVER:-?} ${FCOMMIT:0:12}"
+
+# --- 1. find the game on the Deck (any Steam library, SD card too) ---
+pre=$("${SSH[@]}" 'for lib in $(sed -n "s/.*\"path\"[[:space:]]*\"\(.*\)\".*/\1/p" ~/.local/share/Steam/steamapps/libraryfolders.vdf 2>/dev/null) ~/.local/share/Steam; do
+    a="$lib/steamapps/appmanifest_753640.acf"; [ -f "$a" ] || continue
+    echo "GAME=$lib/steamapps/common/Outer Wilds"; sed -n "s/.*\"\(buildid\|StateFlags\)\"[[:space:]]*\"\([0-9]*\)\".*/\1=\2/p" "$a"; break; done
+  pgrep -x OuterWilds.exe >/dev/null && echo RUNNING=1; echo END')
+RG=$(echo "$pre" | sed -n 's/^GAME=//p'); RB=$(echo "$pre" | sed -n 's/^buildid=//p'); RS=$(echo "$pre" | sed -n 's/^StateFlags=//p')
+case "$pre" in *RUNNING=1*) say "Outer Wilds is running on the Deck right now: not touching it, will retry"; queue; exit 1 ;; esac
+GAMEOK=1
+if [ -z "$RG" ]; then
+  loud "BLOCKER: Outer Wilds (app 753640) is NOT installed on $D. Mods NOT installed into the game. Install it from Steam on the Deck (needs the family licence free), then this job finishes by itself."
+  GAMEOK=0
+elif [ "$RS" != 4 ] || [ "$RB" != "$BUILD" ]; then
+  loud "BLOCKER: Outer Wilds on $D is build ${RB:-?} (StateFlags ${RS:-?}), the Steam Machine has build $BUILD (StateFlags 4 = fully installed). Copying the patched Managed/ across builds would break the game: nothing copied. Let Steam update whichever one is behind."
+  GAMEOK=4
+fi
+RP="--rsync-path=ionice -c3 nice -n19 rsync"
+# --- 2. OWML folder + Mod Manager settings (game-independent) ---
+"${SSH[@]}" "mkdir -p '$DATA/OuterWildsModManager' '$DATA/ow-mod-man'" || { loud "ssh mkdir failed"; exit 1; }
+rsync -a --delete "$RP" --exclude Logs "$DATA/OuterWildsModManager/OWML" "$D:$DATA/OuterWildsModManager/" \
+  || { loud "rsync of the OWML folder failed"; queue; exit 1; }
+rsync -a "$RP" --exclude logs "$DATA/ow-mod-man/" "$D:$DATA/ow-mod-man/" || { loud "rsync of the Mod Manager settings failed"; queue; exit 1; }
+say "OWML folder + Mod Manager settings copied"
+# --- 3. the patched game (same as abigail-deck) ---
+if [ $GAMEOK = 1 ]; then
+  n=$(cd "$G" && rsync -acs "$RP" --exclude 'OuterWilds_Data/StreamingAssets' --out-format='%n' ./ "$D:$RG/" | wc -l) \
+    || { loud "rsync of the game folder failed"; queue; exit 1; }
+  say "game folder synced to '$RG' ($n files changed)"
+fi
+# --- 4. Deck-side settings, Mod Manager, shortcuts, verify ---
+out=$("${SSH[@]}" "bash -s -- $(printf '%q ' "$SERVER" "$MANAGER" "${FCOMMIT:-none}" "${RG:-none}" "$GAMEOK")" <<'EOF'
+SERVER=$1 MANAGER=$2 FCOMMIT=$3 RG=$4 GAMEOK=$5
+APP=com.outerwildsmods.owmods_gui; DATA=$HOME/.var/app/$APP/data; M=$DATA/OuterWildsModManager/OWML/Mods
+f=$M/Raicuparta.QuantumSpaceBuddies/config.json
+[ -f "$f" ] && jq --arg s "$SERVER" '.settings.defaultServerIP.value=$s' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+echo "SERVERIP=$(jq -r .settings.defaultServerIP.value "$f" 2>/dev/null)"
+if [ "$GAMEOK" = 1 ]; then
+  c="$RG/OuterWilds_Data/Managed/OWML.Config.json"   # gamePath is the Steam Machine's; fix it if the Deck's library differs
+  [ -f "$c" ] && jq --arg g "$RG/" '.gamePath=$g' "$c" > "$c.tmp" && mv "$c.tmp" "$c"
+  echo "MD5=$(md5sum "$RG/OuterWilds_Data/Managed/Assembly-CSharp.dll" | cut -d' ' -f1)"
+fi
+for m in "$M"/*/; do echo "MOD $(basename "$m") $(jq -r .version "$m/manifest.json" 2>/dev/null) $(jq -r .enabled "$m/config.json" 2>/dev/null)"; done
+echo "AUTODEPS=$(jq -r .autoEnableDeps "$DATA/ow-mod-man/gui_settings.json" 2>/dev/null)"
+[ "$MANAGER" = 1 ] || exit 0
+if ! flatpak info --user $APP >/dev/null 2>&1 && ! flatpak info --system $APP >/dev/null 2>&1; then
+  flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>&1 | tail -2
+  flatpak install --user -y --noninteractive flathub $APP 2>&1 | tail -3
+fi
+inst=--user; flatpak info --user $APP >/dev/null 2>&1 || inst=--system
+cur=$(flatpak info $inst $APP 2>/dev/null | sed -n 's/^ *Commit: //p')
+if [ "$inst" = --user ] && [ -n "$cur" ] && [ "$FCOMMIT" != none ] && [ "$cur" != "$FCOMMIT" ]; then
+  flatpak update --user -y --noninteractive --commit="$FCOMMIT" $APP 2>&1 | tail -2
+fi
+echo "FVER=$(flatpak info $inst $APP 2>/dev/null | sed -n 's/^ *Version: //p')"
+echo "FCOMMIT=$(flatpak info $inst $APP 2>/dev/null | sed -n 's/^ *Commit: //p')"
+# a game outside ~/.steam/steam (SD card) needs its folder opened to the sandbox
+case "$RG" in none|"$HOME/.local/share/Steam/"*|"$HOME/.steam/steam/"*) ;; *) flatpak override --user --filesystem="$RG" $APP ;; esac
+dsk=$(ls ~/.local/share/flatpak/exports/share/applications/$APP.desktop /var/lib/flatpak/exports/share/applications/$APP.desktop 2>/dev/null | head -1)
+if [ -n "$dsk" ]; then
+  mkdir -p ~/Desktop; cp "$dsk" ~/Desktop/$APP.desktop; chmod +x ~/Desktop/$APP.desktop; echo DESKTOP=ok
+  if grep -qa "$APP" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null; then echo STEAM=ok
+  elif ! pgrep -x steam >/dev/null; then echo STEAM=wait-nosteam
+  elif pgrep -f 'SteamLaunch|mcpelauncher|wineserver|proton|MINECRAFT' >/dev/null || pgrep -x godot >/dev/null; then echo STEAM=wait-busy
+  else XDG_SESSION_TYPE=x11 steamos-add-to-steam "$dsk" >/dev/null 2>&1; sleep 6
+    grep -qa "$APP" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null && echo STEAM=added || echo STEAM=wait-pending
+  fi
+else echo DESKTOP=missing; fi
+EOF
+)
+echo "$out" | grep -v '^MOD ' | sed "s/^/  $D: /"
+rc=0
+RMODS=$(echo "$out" | sed -n 's/^MOD //p')
+if [ "$RMODS" = "$LMODS" ]; then say "verify: mod list matches ($(echo "$LMODS" | wc -l) mods, versions + enabled)"
+else loud "verify FAILED: mod list differs:"; diff <(echo "$LMODS") <(echo "$RMODS") >&2; rc=5; fi
+[ "$(echo "$out" | sed -n 's/^AUTODEPS=//p')" = true ] || { loud "verify FAILED: Mod Manager autoEnableDeps is not true"; rc=5; }
+if [ $GAMEOK = 1 ]; then
+  RMD5=$(echo "$out" | sed -n 's/^MD5=//p')
+  if [ "$RMD5" = "$MD5" ]; then say "verify: Assembly-CSharp.dll md5 $MD5 matches (patched game)"
+  else loud "verify FAILED: Assembly-CSharp.dll on $D is ${RMD5:-missing}, expected $MD5"; rc=5; fi
+fi
+if [ $MANAGER = 1 ]; then
+  v=$(echo "$out" | sed -n 's/^FVER=//p'); c=$(echo "$out" | sed -n 's/^FCOMMIT=//p')
+  if [ -z "$v" ]; then loud "Mod Manager flatpak did NOT install on $D"; rc=5
+  elif [ "$v" != "$FVER" ]; then loud "Mod Manager on $D is $v, Steam Machine has $FVER"; rc=5
+  elif [ "$c" != "$FCOMMIT" ]; then loud "Mod Manager $v on $D is commit ${c:0:12}, Steam Machine ${FCOMMIT:0:12} (same version; Flathub would not give the exact commit)"
+  else say "verify: Mod Manager $v, same commit ${c:0:12} as the Steam Machine"; fi
+  case "$out" in *STEAM=ok*|*STEAM=added*) ;; *STEAM=*) say "Steam shortcut for the Mod Manager waits ($(echo "$out" | sed -n 's/^STEAM=//p')): will retry"; [ $rc = 0 ] && rc=1 ;; esac
+fi
+[ $GAMEOK != 1 ] && rc=$([ $GAMEOK = 0 ] && echo 3 || echo 4)
+if [ $rc = 0 ]; then say "DONE: mods + Mod Manager on $D match the Steam Machine; QSB blank-box join = $SERVER"
+  rm -f "$HOME/.cache/duo-pending-cmds/$D-ow-mods.sh"
+else queue; say "not finished (exit $rc)"; fi
+exit $rc
