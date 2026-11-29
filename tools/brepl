@@ -317,19 +317,47 @@ if (args[0] === "--serve") {
   };
   globalThis.reload = async (...names) => (await Promise.all((names.length ? names : Object.keys(MODULES)).map((n) => globalThis.loadModule(n)))).join(", ");
   for (const n of Object.keys(MODULES)) await globalThis.loadModule(n);
-  // Save a module = reload it (debounced; editors write files in several steps).
-  const { watch } = await import("node:fs");
-  const pending = {};
-  for (const [name, path] of Object.entries(MODULES)) {
-    const dir = path.slice(0, path.lastIndexOf("/")), file = path.slice(path.lastIndexOf("/") + 1);
-    try {
-      watch(dir, (_ev, f) => {
-        if (f !== file) return;
-        clearTimeout(pending[name]);
-        pending[name] = setTimeout(async () => send("brepl", await globalThis.loadModule(name)), 400);
-      });
-    } catch {}
-  }
+  // Save a module = reload it (debounced; editors write files in several steps). 2026-11-29: Bun's fs.watch on a
+  // folder goes deaf to a file after an atomic-rename save (writeModule, most editors): it reports the temp name or
+  // the target once, then nothing for that file again, so only the FIRST save of alerts.ts reloaded. Now every module
+  // is also polled by path (watchFile: a stat every 400 ms, survives renames and inode changes) and any event only
+  // reloads when the file's inode/mtime/size really changed. watchModule(name, path) / unwatchModule(name) add or
+  // remove one (dev.debt() kind brepl-watch saves a scratch module twice by rename and checks both reload; names
+  // starting "__" reload quietly).
+  const { watch, watchFile, unwatchFile } = await import("node:fs");
+  const { stat } = await import("node:fs/promises");
+  const pending = {}, sigs = {}, unwatchers = {};
+  const sigOf = async (p) => { try { const s = await stat(p); return `${s.ino}:${s.mtimeMs}:${s.size}`; } catch { return null; } };
+  const changed = async (name) => {
+    const path = MODULES[name];
+    if (!path) return;
+    const sig = await sigOf(path);
+    if (!sig || sig === sigs[name]) return;  // mid-rename (no file yet) or nothing changed: a later event/poll catches it
+    sigs[name] = sig;
+    clearTimeout(pending[name]);
+    pending[name] = setTimeout(async () => { const r = await globalThis.loadModule(name); if (!name.startsWith("__")) send("brepl", r); }, 400);
+  };
+  globalThis.watchModule = async (name, path) => {
+    globalThis.unwatchModule?.(name, true);
+    MODULES[name] = path;
+    sigs[name] = await sigOf(path);
+    const dir = path.slice(0, path.lastIndexOf("/")), stops = [];
+    try { const w = watch(dir, () => changed(name)); stops.push(() => w.close()); } catch {}  // fast path when it works
+    const poll = () => changed(name);
+    watchFile(path, { interval: 400 }, poll);
+    stops.push(() => unwatchFile(path, poll));
+    unwatchers[name] = stops;
+    return `watching ${name} (${path})`;
+  };
+  globalThis.unwatchModule = (name, keep = false) => {
+    for (const s of unwatchers[name] ?? []) try { s(); } catch {}
+    delete unwatchers[name];
+    clearTimeout(pending[name]);
+    if (keep) return;
+    delete MODULES[name];
+    delete sigs[name];
+  };
+  for (const [name, path] of Object.entries(MODULES)) await globalThis.watchModule(name, path);
   Bun.listen({
     unix: SOCK,
     socket: {

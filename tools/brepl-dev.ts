@@ -329,6 +329,8 @@ export async function debt() {
   for (const j of ((globalThis as any).jobs?.() ?? []).filter((j: any) => j.status === "running" && j.secs > 24 * 3600)) issues.push({ kind: "brepl-reaper", what: `job #${j.id} ${j.name} has run ${Math.round(j.secs / 3600)} h`, fix: "brepl --restart when nothing else runs; check the reaper in tools/brepl" });
   for (const f of globalsGuardFailures()) issues.push({ kind: "brepl-guard", what: `shared-globals guard test case fails: ${f}`, fix: "fix genericGlobals / declaredNames in dev.ts (tools/brepl-dev.ts) until GLOBALS_GUARD_CASES all pass" });
   // Bun.$ must run bash, not Bun's own shell (which refuses two redirects / case, and silently mis-runs for loops, $?): installShellFix.
+  // Saving a brepl module must reload it every time, not just the first (2026-11-29: alerts.ts edits after the first never reloaded).
+  for (const f of await moduleWatchFailures()) issues.push({ kind: "brepl-watch", what: f, fix: f.includes("brepl --restart") ? "brepl --restart when no family game is running (tools/brepl is installed already)" : "fix watchModule in tools/brepl (the save-to-reload watcher) until moduleWatchFailures() is empty" });
   for (const f of await shellFixFailures()) issues.push({ kind: "brepl-shell", what: `Bun.$ shell case fails: ${f}`, fix: "fix installShellFix / bashScript in dev.ts (tools/brepl-dev.ts) until SHELL_CASES all pass" });
   // Channel followers must never replay old entries (2026-11-26: `tail -n0 -F channel.jsonl` re-printed the whole
   // file each time brepl's startup trimmed it, flooding the main session with 11-02..11-10 alerts). The cases follow a
@@ -1675,6 +1677,40 @@ export async function channelTailFollowers(): Promise<string[]> {
       if (text.includes("\u0000")) continue;  // binaries
       if (text.split("\n").some((l) => !/^\s*(#|\/\/|\*)/.test(l) && CHANNEL_TAIL_RE.test(l))) out.push(p);
     }
+  }
+  return out;
+}
+
+/** brepl's save-to-reload watcher must reload on EVERY save (2026-11-29: Bun's fs.watch on the module folder went
+ *  deaf after the first atomic-rename save of alerts.ts, so later saves never reloaded). Saves a scratch module twice
+ *  by atomic rename (as writeModule and editors do), then once in place, through the core's watchModule and checks
+ *  every save reloaded.
+ *  Returns what failed ([] = fine). dev.debt() runs it (kind brepl-watch). */
+export async function moduleWatchFailures(): Promise<string[]> {
+  const g = globalThis as any;
+  if (typeof g.watchModule !== "function") return ["the running brepl core has the old save-to-reload watcher (only the first atomic-rename save of a module reloads): brepl --restart"];
+  const { mkdtemp, rename, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const dir = await mkdtemp(join(tmpdir(), "brepl-watch-check-"));
+  const name = `__watchcheck${process.pid}`, path = join(dir, "scratch.ts"), key = `__breplWatchCheck_${name}`;
+  const body = (v: number) => `export function start() { (globalThis as any)[${JSON.stringify(key)}] = ${v}; }\n`;
+  // Saves 1 and 2 by atomic rename; save 3 in place (after a rename Bun's folder watch also misses in-place writes).
+  const save = async (v: number) => { if (v === 3) return await writeFile(path, body(v)); const tmp = join(dir, `scratch.check-${v}.ts`); await writeFile(tmp, body(v)); await rename(tmp, path); };
+  const out: string[] = [];
+  try {
+    await save(0);
+    await g.watchModule(name, path);
+    for (const v of [1, 2, 3]) {
+      await Bun.sleep(1100);  // a new mtime and past the reload debounce
+      await save(v);
+      let ok = false;
+      for (let i = 0; i < 40 && !ok; i++) { await Bun.sleep(100); ok = g[key] === v; }
+      if (!ok) { out.push(`${v === 3 ? "in-place" : "atomic-rename"} save #${v} of a scratch module did not reload within 4 s (saw ${g[key] ?? "nothing"})`); break; }
+    }
+  } finally {
+    g.unwatchModule?.(name);
+    delete g[name]; delete g[key];
+    await rm(dir, { recursive: true, force: true });
   }
   return out;
 }
