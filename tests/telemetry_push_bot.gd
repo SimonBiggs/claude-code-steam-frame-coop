@@ -18,7 +18,7 @@ func _ready() -> void:
 
 func _wait_empty(s: float) -> bool:
 	var until := Time.get_ticks_msec() + int(s * 1000)
-	while Time.get_ticks_msec() < until:
+	while Time.get_ticks_msec() < until:  # wall-clock-ok: a real HTTP send to the receiver
 		if Push.pending().is_empty():
 			return true
 		await get_tree().create_timer(0.25).timeout
@@ -43,7 +43,7 @@ func _run() -> void:
 	if OS.get_environment("TELEMETRY_BOT_CHECKIN_ONLY") == "1":
 		# A machine with nothing to send still checks in once per arcade start (core/telemetry_push.gd _checkin).
 		var until := Time.get_ticks_msec() + 30000
-		while bool(svc.get("_checkin")) and Time.get_ticks_msec() < until:
+		while bool(svc.get("_checkin")) and Time.get_ticks_msec() < until:  # wall-clock-ok: a real HTTP check-in
 			await get_tree().create_timer(0.25).timeout
 		_end(not bool(svc.get("_checkin")) and Push.pending().is_empty(), "checked in with nothing to send")
 		return

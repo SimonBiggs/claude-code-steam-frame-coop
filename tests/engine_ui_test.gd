@@ -49,7 +49,7 @@ func _run() -> void:
 	# let the last sounds finish (in REAL time: --fixed-fps runs faster than the audio clock), so
 	# nothing is mid-playback at exit (Godot reports playing streams as leaked instances)
 	var settle_until := Time.get_ticks_msec() + 2500
-	while Time.get_ticks_msec() < settle_until:
+	while Time.get_ticks_msec() < settle_until:  # wall-clock-ok: sounds play out on the real audio clock
 		await get_tree().process_frame
 	print("[runner] ENGINE TEST DONE: %d checks, %d failed, %.1f s" % [checks, failures, (Time.get_ticks_msec() - t0) / 1000.0])
 	print("ENGINE_TEST_RESULT %s" % ("PASS" if failures == 0 else "FAIL"))

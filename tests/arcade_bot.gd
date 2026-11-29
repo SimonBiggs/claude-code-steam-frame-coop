@@ -307,9 +307,12 @@ class Runner extends Node:
 		# Wait for the game in seconds, not frames: a lobby host waits 0.4 s (game time) so the "start" reaches the TV, and
 		# networked bots run without --fixed-fps, where 40 frames were over long before that (2026-10-30: a false
 		# "A launches ... now running: nothing" as host).
-		var t_end := Time.get_ticks_msec() + 3000
-		while Time.get_ticks_msec() < t_end:
+		# (game time, not the wall clock: a busy machine runs fewer game seconds per real one, so a 3 s wall deadline could
+		# end before the host's 0.4 s of game time did; dev.debt test-wall-clock-wait, 2026-11-29)
+		var waited := 0.0
+		while waited < 3.0:
 			await frames(1)
+			waited += get_process_delta_time()
 			var c := get_tree().current_scene
 			if c != null and c.scene_file_path == want_scene:
 				break
