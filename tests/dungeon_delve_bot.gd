@@ -142,6 +142,8 @@ func _watch() -> String:
 			for h in main.heroes.values():
 				if not FloorGen.walkable(dp.view.rects, dp.view.obst, h.position, 0.05) and FloorGen.room_at(dp.f, h.position) >= 0:
 					off_floor += 1
+					if OS.has_environment("DD_OFF_DEBUG"):
+						print("OFF FLOOR %s room %d speed %.2f floor %s" % [str(h.position.snappedf(0.01)), FloorGen.room_at(dp.f, h.position), h.speed_mul, dp.built_key])
 		if main.net.mode != "client" and not goal_done:
 			var t: Dictionary = dp.tally
 			var reached := false
