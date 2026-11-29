@@ -105,16 +105,102 @@ func tick(delta: float, playing: bool) -> void:
 		_draw()
 
 
+## The cursor stays on the island the mayor can build on: inside the open land's box (never out over the
+## lake round the island, 11-15: a lone TV mayor's cursor sailed off into the water) and out of misted
+## districts (it slides along their edge). Pure (tests/tiny_town_tycoon_cursor_test.gd drives it).
+func step_cursor(from: Vector2, move: Vector2) -> Vector2:
+	var box := play_box()
+	if box.size.x <= 0.0:  # no open land at all (never on a real island): the old whole-board clamp
+		return Vector2(clampf(from.x + move.x, 0.5, Defs.GRID - 0.5), clampf(from.y + move.y, 0.5, Defs.GRID - 0.5))
+	if not can_stand(from, box):
+		from = home_spot()
+	var to := _box_clamp(from + move, box)
+	if can_stand(to, box):
+		return to
+	var tx := _box_clamp(Vector2(from.x + move.x, from.y), box)  # slide along a misted edge
+	if can_stand(tx, box):
+		return tx
+	var tz := _box_clamp(Vector2(from.x, from.y + move.y), box)
+	if can_stand(tz, box):
+		return tz
+	return from
+
+
+## Cell box (in cells) round every open land / river / road cell; empty when there is none. Cached until the mist, land or roads change.
+var _box_key := ""
+var _box := Rect2()
+
+func play_box() -> Rect2:
+	var key := "%d/%d/%d/%d/%d" % [town.open_mask, town.seed_value, town.dist_version, town.tree_version, town.lay_version]
+	if key == _box_key and _ok.size() == Defs.GRID * Defs.GRID:
+		return _box
+	_box_key = key
+	var lo := Vector2i(Defs.GRID, Defs.GRID)
+	var hi := Vector2i(-1, -1)
+	for z in Defs.GRID:
+		for x in Defs.GRID:
+			if town.is_open(x, z) and (town.terrain(x, z) != Defs.T_WATER or town.has_road(x, z)):
+				lo = Vector2i(mini(lo.x, x), mini(lo.y, z))
+				hi = Vector2i(maxi(hi.x, x), maxi(hi.y, z))
+	_box = Rect2() if hi.x < 0 else Rect2(Vector2(lo), Vector2(hi - lo + Vector2i.ONE))
+	# Allowed cells: open, and land / river / road or right beside one (a cell of sea at the coast, never a bay).
+	_ok.resize(Defs.GRID * Defs.GRID)
+	_ok.fill(0)
+	for z in Defs.GRID:
+		for x in Defs.GRID:
+			if not town.is_open(x, z):
+				continue
+			for dz in range(-1, 2):
+				for dx in range(-1, 2):
+					var nx := x + dx
+					var nz := z + dz
+					if town.inside(nx, nz) and town.is_open(nx, nz) and (town.terrain(nx, nz) != Defs.T_WATER or town.has_road(nx, nz)):
+						_ok[z * Defs.GRID + x] = 1
+	return _box
+
+var _ok := PackedByteArray()
+
+
+## gdev hot reload: the allowed cells are worked out again by the new code.
+func _on_hot_reload() -> void:
+	_box_key = ""
+
+
+func can_stand(p: Vector2, box: Rect2) -> bool:
+	var c := Vector2i(floori(p.x), floori(p.y))
+	return town.inside(c.x, c.y) and box.grow(0.01).has_point(p) and _ok.size() == Defs.GRID * Defs.GRID \
+		and _ok[c.y * Defs.GRID + c.x] == 1
+
+
+## Where the cursor goes when its cell is no longer allowed (a new island): the middle of the open land.
+func home_spot() -> Vector2:
+	var box := play_box()
+	var best := box.get_center()
+	var best_d := INF
+	for z in Defs.GRID:
+		for x in Defs.GRID:
+			var p := Vector2(x + 0.5, z + 0.5)
+			if town.is_open(x, z) and town.is_land(x, z) and p.distance_squared_to(box.get_center()) < best_d:
+				best_d = p.distance_squared_to(box.get_center())
+				best = p
+	return best
+
+
+func _box_clamp(p: Vector2, box: Rect2) -> Vector2:
+	return Vector2(clampf(p.x, box.position.x + 0.5, box.end.x - 0.5), clampf(p.y, box.position.y + 0.5, box.end.y - 0.5))
+
+
 func _input_tick(delta: float) -> void:
 	var party: Node = main.party
+	var box := play_box()
+	if box.size.x > 0.0 and not can_stand(cur, box):  # a new island / first frame: back onto the land
+		cur = home_spot()
 	var mv: Vector2 = party.stick(SLOT, "move")
 	if mv.length() > 0.12:
 		var f := Vector3(sin(cam_yaw), 0.0, cos(cam_yaw)) * -1.0
 		var r := Vector3(-f.z, 0.0, f.x)
 		var d := r * mv.x - f * mv.y
-		cur += Vector2(d.x, d.z) * CURSOR_SPEED * delta
-		cur.x = clampf(cur.x, 0.5, Defs.GRID - 0.5)
-		cur.y = clampf(cur.y, 0.5, Defs.GRID - 0.5)
+		cur = step_cursor(cur, Vector2(d.x, d.z) * CURSOR_SPEED * delta)
 	var look: Vector2 = party.stick(SLOT, "look")
 	cam_yaw -= look.x * 1.8 * delta
 	cam_dist = clampf(cam_dist + look.y * 0.6 * delta, 0.35, 1.4)
