@@ -101,6 +101,20 @@ func _run() -> void:
 		await _frames(90)
 		probs = VrViewCheck.problems(root)
 		_check(probs.is_empty(), "a card near a wall stays readable when the player %s: %s" % [step[2], probs])
+	# the nose to the wall (nothing fits in front: the card goes VR_CLOSEST away, behind the wall's face, which the
+	# check allows), then a step back: the card must not stay put behind the wall. The lazy follow kept it there while
+	# its distance and facing were fine, and whether the walk above ended like that hung on the frame times (nightly
+	# 11-22/23/25 under load: "hidden behind ... 0.9 m" after "steps back"). Now UiKit._vr_note_hidden moves it.
+	cam.position = Vector3(0, 1.6, -0.45)
+	cam.rotation = Vector3.ZERO
+	await _frames(3)
+	UiKit.vr_place(c, cam, c.distance, c.height)
+	await _frames(30)
+	var nose_d := cam.global_position.distance_to(c.global_position)
+	cam.position.z += 0.35
+	await _frames(40)
+	probs = VrViewCheck.problems(root)
+	_check(probs.is_empty() and nose_d < 0.6, "a card put behind the wall's face with the nose to it (%.2f m) comes out when the player steps back: %s" % [nose_d, probs])
 	# re-placed (stepping aside, new text) and the rig blinks up the stairs in the same frame: it still rides along
 	cam.position = Vector3(0, 1.6, 0)
 	cam.rotation = Vector3.ZERO

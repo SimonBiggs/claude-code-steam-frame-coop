@@ -43,8 +43,6 @@ static func _follow(l: Label3D, cam: Node3D, world: Node, height: float, dist: f
 		_ui().vr_set_near(l, k)
 		_place(l, cam, target)
 		return
-	var to := l.global_position - cam.global_position
-	to.y = 0.0
 	if _ui().vr_must_move(l, cam, fwd, dist, k):  # (the one stay-put rule, UiKit.vr_must_move)
 		l.set_meta("vr_moving", true)
 	_ui().vr_dodge_moved(l, spot)
@@ -57,8 +55,8 @@ static func _follow(l: Label3D, cam: Node3D, world: Node, height: float, dist: f
 	if l.get_meta("vr_moving", false):
 		_ui().vr_set_near(l, k)
 		var dt := cam.get_process_delta_time()
-		if to.dot(fwd) < 0.0 or l.global_position.distance_to(target) > dist * 1.6:
-			_place(l, cam, target)  # behind / far off (turned round, teleported): never glide through the head
+		if _ui().vr_jump(l, cam, fwd, target, dist):
+			_place(l, cam, target)  # behind / far off / hidden (UiKit.vr_jump): never glide through the head or a wall
 			_ui().vr_stop(l)
 			return
 		_place(l, cam, l.global_position.lerp(target, _ui().vr_glide(l, dt)))  # (one glide rule: UiKit.vr_glide)

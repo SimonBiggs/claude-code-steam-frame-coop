@@ -37,7 +37,10 @@ func _initialize() -> void:
 	var worst := 0.0
 	var steps := 0
 	var t_all := Time.get_ticks_msec()
-	while Time.get_ticks_msec() - t_all < 10000:
+	# wall-clock-ok: the scripts load on ResourceLoader's threads in real time. This only stops a hang: it is not what's
+	# checked (the per-step budget below is), and a 10 s cap failed "never finished loading" when the 4 test threads were
+	# busy (SCHED_IDLE behind a landing's bots); 120 s still ends a stuck load.
+	while Time.get_ticks_msec() - t_all < 120000:  # wall-clock-ok: real-time thread loads (see above)
 		var t_step := Time.get_ticks_usec()
 		var all_done := Progress.load_some(3.0)
 		worst = maxf(worst, (Time.get_ticks_usec() - t_step) / 1000.0)  # timing-spike-ok: load_some() steps can't be re-run

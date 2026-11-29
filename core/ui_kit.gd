@@ -1045,7 +1045,31 @@ static func vr_spot(cam: Node3D, target: Vector3, n: Node = null, fresh := false
 		# still over a pick (nowhere clear yet: the orbs are popping in, the player is walking up to them): look again soon
 		n.set_meta("vr_spot", [now + (4 if n.get_meta("vr_dodge_covers", false) else 24), k, lift, dodge, k2])
 		n.set_meta("vr_spot_keep", keep_sig)
+		_vr_note_hidden(n, cam)
 	return {"pos": head.lerp(pos, k2), "k": k * k2, "dodge": dodge, "lift": lift}
+
+
+## Where a placed panel IS now (the lazy follow leaves it put), seen from the eyes as they are now: hidden behind
+## something (VrViewCheck.blocker, the same test core/vr_view_check.gd fails)? Then vr_must_move moves it and
+## vr_jump puts it in front at once (it can't be seen anyway, so no glide out of the wall). Worked out with each fresh
+## vr_spot (every 24 frames at most). Before, the stay-put rule looked at distance and facing only: a card put at
+## VR_CLOSEST with the nose to a wall sits behind the wall's face (allowed: nothing fits in front), and when the
+## player stepped back it stayed there, hidden (vr_view_check_test 3b: failed or passed on the exact path the card
+## took, so only under load, nightly 11-22/23/25).
+static func _vr_note_hidden(n: Node, cam: Node3D) -> void:
+	if not n is Node3D or not cam is Camera3D or not n.has_meta("vr_placed") or not (n as Node3D).is_visible_in_tree():
+		n.remove_meta("vr_hidden")
+		return
+	n.set_meta("vr_hidden", VrViewCheck.blocker(cam as Camera3D, n as Node3D, VrViewCheck._centre(n as Node3D)) != "")
+
+
+## A moving follower goes to its spot at once instead of gliding: behind the player or far off (they turned right
+## round, or a blink teleport moved them: a glide would fly it through their head, core/vr_view_check.gd saw it 5 m
+## behind, facing away), or hidden where it was (_vr_note_hidden). ONE rule for vr_follow and VrText.
+static func vr_jump(n: Node3D, cam: Node3D, fwd: Vector3, target: Vector3, d: float) -> bool:
+	var to := n.global_position - cam.global_position
+	to.y = 0.0
+	return to.dot(fwd) < 0.0 or n.global_position.distance_to(target) > d * 1.6 or n.get_meta("vr_hidden", false)
 
 
 ## Which picks (VrViewCheck.KEEP_CLEAR) are up now, as one number: vr_spot works a spot out afresh when it changes.
@@ -1211,8 +1235,6 @@ static func _vr_follow(n: Node3D, cam: Node3D, dist: float, height: float, delta
 	var k := float(spot.k)
 	target = spot.pos
 	d *= k
-	var to := n.global_position - cam.global_position
-	to.y = 0.0
 	if vr_must_move(n, cam, fwd, d, k):
 		n.set_meta("vr_moving", true)
 	vr_dodge_moved(n, spot)
@@ -1224,9 +1246,7 @@ static func _vr_follow(n: Node3D, cam: Node3D, dist: float, height: float, delta
 		return
 	if n.get_meta("vr_moving", false):
 		vr_set_near(n, k)
-		# Behind the player or far off (they turned right round, or a blink teleport moved them): a glide would fly
-		# the card through their head (core/vr_view_check.gd saw it 5 m behind, facing away): put it in front at once.
-		if to.dot(fwd) < 0.0 or n.global_position.distance_to(target) > d * 1.6:
+		if vr_jump(n, cam, fwd, target, d):  # (behind / far off / hidden: in front at once)
 			_face(n, target, cam)
 			vr_stop(n)
 			return
@@ -1259,6 +1279,7 @@ static func vr_glide(n: Node3D, delta: float) -> float:
 static func vr_stop(n: Node3D) -> void:
 	n.set_meta("vr_moving", false)
 	n.remove_meta("vr_dodging")
+	n.remove_meta("vr_hidden")  # (it is at a fresh spot now; the next fresh vr_spot looks again)
 
 
 ## The lazy follow's "stay put" zone: ONE rule for every follower (vr_follow's cards and banners, VrText labels).
@@ -1269,6 +1290,8 @@ static func vr_stop(n: Node3D) -> void:
 ## player lean to 0.3 m, and height (a crouch, stairs) never counted (Mystery Manor 2026-11-12: "0.49 m from the head",
 ## then "doesn't face the head (0.26)"). `d` = how far the panel's spot is now (metres, k and world_scale in).
 static func vr_must_move(n: Node3D, cam: Node3D, fwd: Vector3, d: float, k: float) -> bool:
+	if n.get_meta("vr_hidden", false):  # (behind a wall from where the eyes are now: _vr_note_hidden)
+		return true
 	var to := n.global_position - cam.global_position
 	var flat := Vector3(to.x, 0.0, to.z)
 	if flat.length() < 0.01 or fwd.angle_to(flat.normalized()) > deg_to_rad(35.0) or flat.length() > d * 1.45 \
