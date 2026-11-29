@@ -2,22 +2,31 @@
 """family-link: keep every family machine's Claude connected to the Steam Machine's Claude (Simon, 2026-11-01:
 "I want all the Decks / Claudes to be able to keep connected").
 
-  family-link install <deck|all> [--now]   give a Deck the full link kit (idempotent): bun + brepl core + modules,
+  family-link install <deck|all> [--now] [--if-idle]
+                                           give a Deck the full link kit (idempotent): bun + brepl core + modules,
                                            brepl.service, brepl MCP, the shared device base (`mc-kit install
                                            --base`: desk/mc/mcsim modules, uinput-ctl, screen-rec, CLAUDE-TOOLS.md,
                                            uv), tv-shot, ~/from-steam-machine.txt + ~/to-steam-machine.txt, the
                                            "Staying connected" section of ~/CLAUDE-TOOLS.md, and brepl-tunnel@<deck>
                                            here. An offline Deck gets a pending job (duo-catch-up runs it within
                                            2 min of the Deck coming online). --now: fail instead of queueing.
+                                           --if-idle: exit 1 (try later) while a game runs on the Deck (queued jobs).
   family-link status                       one table: every Deck + the laptop (wifi column flags a Deck that is not
                                            on the living room Wi-Fi, or lacks the living-room autoconnect priority)
   family-link watch                        one line per new message from any device (brepl channel entries from
                                            peers/windows + ~/to-steam-machine.txt on every online Deck over ssh),
                                            plus rate-limited "link up/down" lines and an ALERT line when brepl.service
                                            crash-loops (or has an old core) here or on a Deck. Keep ONE Monitor on this.
+                                           Drift it knows how to fix is fixed by itself (AUTOFIX lines under the ALERT):
+                                           old brepl core/modules or brepl.service stopped -> `install`; no living-room
+                                           Wi-Fi priority -> living-room-wifi.sh; Deck renamed -> `deck-addr --fix`. At
+                                           most once per Deck per fix per hour, never while a game runs on that Deck
+                                           (retried every check). Log: ~/.cache/family-link/autofix.log.
+  family-link autofix-test                 self-test of the auto-fix rules (no ssh; dev.debt runs it)
   family-link kick [deck]                  make waiting tunnels probe now (netwatch calls it when the net is back)
 
-Rules: never restarts Steam or games, never types into a screen, never touches devkit pairing. brepl.service on a
+Rules: never restarts Steam or games, never types into a screen, never touches devkit pairing, never auto-fixes a
+Deck while a game runs on it. brepl.service on a
 Deck is only (re)started when it isn't running (a running one keeps its REPL state; core updates say so instead).
 """
 import json, os, re, shlex, shutil, socket, subprocess, sys, threading, time
@@ -100,7 +109,7 @@ def queue(deck):
                 # default 120 s killed every try right after the doc step for weeks (david/abigail/simon-deck, 2026-11-28).
                 f"# catch-up-timeout: 600\n"
                 f"{shlex.join(SSH)} {deck} true || exit 1\n"
-                f"exec {HOME}/.local/bin/family-link install {deck} --now >>{STATE}/install.log 2>&1\n")
+                f"exec {HOME}/.local/bin/family-link install {deck} --now --if-idle >>{STATE}/install.log 2>&1\n")
     os.chmod(p, 0o755)
     return p
 
@@ -237,6 +246,11 @@ def wifi_cell(d, kv, seen):
 # brepl crash loops (2026-11-28: samuel-deck's brepl.service restarted 43,000+ times on one bad channel.jsonl line
 # and nothing noticed). status shows them in the brepl column; watch posts an ALERT line (BREPL_CHECK_S).
 BREPL_HEALTH = r'''echo "nr=$(systemctl --user show brepl.service -p NRestarts --value 2>/dev/null) sub=$(systemctl --user show brepl.service -p SubState --value 2>/dev/null) core=$(md5sum ~/.local/bin/brepl 2>/dev/null | cut -c1-12)"'''
+# Decks (watch): plus the service state, every brepl core file's md5 (a stale module is drift too, not only the CLI)
+# and the living-room Wi-Fi preference count, so watch can fix what `install` / living-room-wifi.sh would fix.
+DECK_HEALTH = (BREPL_HEALTH.replace('"nr=', '"act=$(systemctl --user is-active brepl.service 2>/dev/null) nr=')
+               + "\ncd ~ && md5sum " + " ".join(BREPL_CORE) + " 2>/dev/null | sed 's/^/md5 /'\n"
+               + "echo \"wifipref=$(nmcli -t -f NAME,AUTOCONNECT-PRIORITY con show 2>/dev/null | grep -c '^MeshachHadassahLivingRoom.*:\\(9[0-9]\\|100\\)$')\"\n")
 BREPL_LOOP_RESTARTS = 5      # more automatic restarts than this since the last start = crash loop
 BREPL_CHECK_S = 600
 
@@ -248,16 +262,50 @@ def hub_core():
         return ""
 
 
-def brepl_problem(kv, core=None):
-    """'' if brepl.service looks healthy, else a short reason (crash loop / stale core) for status and watch."""
+def hub_md5s():
+    r = subprocess.run(["md5sum", *BREPL_CORE], capture_output=True, text=True, cwd=HOME)
+    return dict(reversed(l.split(None, 1)) for l in r.stdout.splitlines() if " " in l)
+
+
+def parse_health(out):
+    """DECK_HEALTH output -> kv dict, with kv['md5'] = {rel path: md5}."""
+    kv, md5 = {}, {}
+    for line in out.splitlines():
+        if line.startswith("md5 "):
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                md5[parts[2].strip()] = parts[1]
+        else:
+            kv.update(x.split("=", 1) for x in line.split() if "=" in x)
+    kv["md5"] = md5
+    return kv
+
+
+def drifts(kv, core=None, md5s=None, deck=True):
+    """[(fix kind, text)] for brepl.service / Wi-Fi drift. Kinds: 'crash' (needs a person or Claude to read the
+    journal: never auto-fixed), 'install' (`family-link install` fixes it), 'wifi' (living-room-wifi.sh fixes it).
+    core: the hub's brepl md5 (status); md5s: the hub's {file: md5} for every core file (watch)."""
     nr, sub = int(kv.get("nr") or 0), kv.get("sub", "")
     out = []
     if sub == "auto-restart" or nr > BREPL_LOOP_RESTARTS:
-        out.append(f"CRASH-LOOP ({nr} restarts" + (", restarting now)" if sub == "auto-restart" else ")")
-                   + " - journalctl --user -u brepl")
+        out.append(("crash", f"CRASH-LOOP ({nr} restarts" + (", restarting now)" if sub == "auto-restart" else ")")
+                    + " - journalctl --user -u brepl"))
+    elif deck and kv.get("act") in ("inactive", "failed"):
+        out.append(("install", f"not running ({kv['act']}) - family-link install"))
     if core and kv.get("core") not in (None, "", "none", core):
-        out.append("old brepl core - family-link install")
-    return "; ".join(out)
+        out.append(("install", "old brepl core - family-link install"))
+    if md5s and kv.get("md5") is not None:
+        old = [f.split("/")[-1] for f, m in md5s.items() if kv["md5"].get(f) != m and f != ".local/bin/brepl"]
+        if old:
+            out.append(("install", f"old brepl modules ({', '.join(old[:4])}{'...' if len(old) > 4 else ''}) - family-link install"))
+    if deck and kv.get("wifipref", "1") == "0":
+        out.append(("wifi", "no living-room Wi-Fi priority - living-room-wifi.sh"))
+    return out
+
+
+def brepl_problem(kv, core=None):
+    """'' if brepl.service looks healthy, else a short reason (crash loop / stale core) for status."""
+    return "; ".join(t for k, t in drifts(kv, core, deck=False) if k != "wifi")
 
 
 def local_brepl_kv():
@@ -384,6 +432,263 @@ def status():
         issues = [{"what": f"deck-addr --check failed: {e}", "fix": "run it by hand"}]
     for i in issues:
         print(f"⚠ {i['what']}\n    fix: {i['fix']}")
+
+
+# ---------------- auto-fix ----------------
+# Simon's rules (do-it-for-them, fix-tech-debt, two-ants): an ALERT that tells a human to run a command Claude could run
+# is fixed by watch itself. 2026-11-29: "old brepl core - family-link install" for samuel-deck then simon-deck, both
+# fixed by hand. Same for the Wi-Fi preference (status said "(no pref)", jobs were queued by hand) and a Deck renamed
+# on the Deck (deck-addr --check said "fix: deck-addr --fix ALIAS"). Crash loops still need someone to read the journal.
+AUTOFIX_STATE = f"{STATE}/autofix.json"
+AUTOFIX_LOG = f"{STATE}/autofix.log"
+AUTOFIX_EVERY_S = 3600          # at most one attempt per Deck per fix kind per hour
+# One rule for "a game is running" (the union of game-deploy-deck / ow-mods-sync / stardew-smapi-deck's checks:
+# Steam launches, Proton/Wine, Minecraft, the arcade's Godot). Sent on stdin (bash -s), never in the ssh command
+# line: pgrep -f matched the shell carrying the pattern itself (game-quit, 2026-11).
+GAME_CHECK = r'''
+g=$(pgrep -a -f -i 'steamapps/common/|/reaper |SteamLaunch|mcpelauncher|wine64-preloader|wineserver|proton |MINECRAFT|Stardew' | head -1)
+[ -z "$g" ] && g=$(pgrep -a -x godot | head -1)
+echo "game=${g}"
+'''
+
+
+def game_name(line):
+    """'game=<pgrep -a line>' -> a short readable name ('' = no game)."""
+    g = line.strip()
+    g = g[5:] if g.startswith("game=") else g
+    if not g:
+        return ""
+    names = [n for n in re.findall(r"steamapps[/\\]common[/\\]([^/\\'\"]+)", g, re.I)
+             if not re.match(r"(SteamLinuxRuntime|Proton|Steamworks)", n)]   # the runtime + Proton come first in a launch line
+    if names:
+        return names[-1]
+    m = re.search(r"AppId=(\d+)", g)
+    if m:
+        return f"Steam app {m.group(1)}"
+    parts = g.split()
+    return os.path.basename(parts[1] if len(parts) > 1 and parts[0].isdigit() else parts[0])[:40] or "a game"
+
+
+def game_running(deck):
+    """Name of the game running on deck, '' when none, None when it couldn't be checked (treated as busy)."""
+    r = sh(deck, "bash -s", timeout=15, input=GAME_CHECK)
+    if r.returncode != 0:
+        return None
+    line = next((l for l in r.stdout.splitlines() if l.startswith("game=")), None)
+    return None if line is None else game_name(line)
+
+
+def fix_install(deck):
+    r = subprocess.run([os.path.realpath(__file__),
+                        "install", deck, "--now"], capture_output=True, text=True, timeout=900)
+    with open(f"{STATE}/install.log", "a") as f:
+        f.write(f"# auto-fix by family-link watch {time.strftime('%F %T')}\n{r.stdout}{r.stderr}")
+    if r.returncode:
+        tail = [l for l in (r.stdout + r.stderr).strip().splitlines() if l.strip()]
+        return False, (tail[-1] if tail else f"install exit {r.returncode}")[:160]
+    # verify: the drift is gone
+    v = sh(deck, DECK_HEALTH, timeout=20)
+    if v.returncode == 0:
+        left = [t for k, t in drifts(parse_health(v.stdout), hub_core(), hub_md5s()) if k == "install"]
+        if left:
+            return False, "install ran but still: " + "; ".join(left)
+    return True, "family-link install"
+
+
+def fix_wifi(deck):
+    with open(f"{HOME}/.local/share/deck-tools/living-room-wifi.sh") as f:
+        r = sh(deck, "cat > /tmp/wifi-prefer.sh; systemd-run --user --quiet --wait --pipe --collect bash /tmp/wifi-prefer.sh; "
+                     "rc=$?; rm -f /tmp/wifi-prefer.sh; exit $rc", timeout=60, input=f.read())
+    out = (r.stdout + r.stderr).strip().replace("\n", "; ")[:160]
+    if r.returncode == 0:
+        p = f"{PENDING}/{deck}-living-room-wifi.sh"
+        if os.path.exists(p):
+            os.remove(p)
+    return r.returncode == 0, out or f"exit {r.returncode}"
+
+
+def fix_addr(deck):
+    r = subprocess.run([f"{HOME}/.local/bin/deck-addr", "--fix", deck], capture_output=True, text=True, timeout=120)
+    return r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "; ")[:160]
+
+
+# kind -> (fixer, needs the Deck idle). deck-addr --fix only edits ssh config here, so a game doesn't matter.
+FIXERS = {"install": (fix_install, True), "wifi": (fix_wifi, True), "addr": (fix_addr, False)}
+
+
+class AutoFix:
+    """want(deck, kind, why) is called on every health check while drift is present. It runs the fixer in a thread
+    when (1) the Deck isn't running a game and (2) the last attempt for (deck, kind) is over AUTOFIX_EVERY_S old;
+    otherwise it says why it waits (once per reason) and the next check tries again. Every attempt is logged."""
+
+    def __init__(self, out=None, fixers=None, busy=None, clock=time.time, state=AUTOFIX_STATE, log=AUTOFIX_LOG, threaded=True):
+        self.out = out or (lambda line: emit(line))
+        self.fixers = fixers if fixers is not None else FIXERS
+        self.busy = busy or game_running
+        self.clock, self.state_path, self.log_path, self.threaded = clock, state, log, threaded
+        self.running, self.said = set(), {}
+        self.lock = threading.Lock()
+        try:
+            self.last = json.load(open(state))
+        except (OSError, ValueError):
+            self.last = {}
+
+    def _log(self, line):
+        try:
+            with open(self.log_path, "a") as f:
+                f.write(f"{time.strftime('%F %T')} {line}\n")
+        except OSError:
+            pass
+
+    def _say(self, key, line, once=True):
+        """Emit + log; with once, a line identical to the last one for key is only logged."""
+        self._log(line)
+        if once and self.said.get(key) == line:
+            return
+        self.said[key] = line
+        self.out(line)
+
+    def clear(self, deck, kind):
+        """Drift gone (fixed by hand or by us): forget the waiting message so a new drift is announced again."""
+        self.said.pop(f"{deck}:{kind}", None)
+
+    def want(self, deck, kind, why=""):
+        key = f"{deck}:{kind}"
+        fixer, needs_idle = self.fixers[kind]
+        with self.lock:
+            if key in self.running:
+                return
+        now = self.clock()
+        last = self.last.get(key, 0)
+        if now - last < AUTOFIX_EVERY_S:
+            nxt = time.strftime("%H:%M", time.localtime(last + AUTOFIX_EVERY_S))
+            self._say(key, f"AUTOFIX {deck} {kind}: auto-fix failed: still drifted after the {time.strftime('%H:%M', time.localtime(last))} try"
+                           f" (one try per hour; next after {nxt})")
+            return
+        if needs_idle:
+            g = self.busy(deck)
+            if g is None or g:
+                self._say(key, f"AUTOFIX {deck} {kind}: waiting - " + (f"{g} is running on {deck}" if g else f"couldn't check {deck} for a running game")
+                               + f"; retrying at the next check ({BREPL_CHECK_S // 60} min)")
+                return
+        with self.lock:
+            if key in self.running:
+                return
+            self.running.add(key)
+        self.last[key] = now
+        try:
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.last, f)
+            os.replace(tmp, self.state_path)
+        except OSError:
+            pass
+        self._say(key, f"AUTOFIX {deck} {kind}: fixing ({why or kind}) with {fixer.__name__.replace('fix_', '')}", once=False)
+
+        def run():
+            try:
+                ok, detail = fixer(deck)
+            except Exception as e:  # noqa
+                ok, detail = False, f"{type(e).__name__}: {e}"
+            finally:
+                with self.lock:
+                    self.running.discard(key)
+            if ok:
+                self.said.pop(key + ":fail", None)
+                self._say(key, f"AUTOFIX {deck} {kind}: auto-fixed ({detail})", once=False)
+            else:   # the same failure every hour (e.g. no living-room Wi-Fi saved) is said once, then only logged
+                self._say(key + ":fail", f"AUTOFIX {deck} {kind}: auto-fix failed: {detail}")
+        if self.threaded:
+            threading.Thread(target=run, daemon=True).start()
+        else:
+            run()
+
+
+def autofix_test():
+    """Self-test (dev.debt runs it): drift classification, game names, the hourly limit, game gating, failure lines.
+    No ssh, no Godot. Prints failures, exit 1 if any."""
+    import tempfile
+    fails = []
+    check = lambda cond, what: cond or fails.append(what)
+    md5s = {".local/bin/brepl": "aaa", ".local/share/brepl/dev.ts": "bbb", ".local/share/brepl/alerts.ts": "ccc"}
+    out = "act=active nr=0 sub=running core=aaa\nmd5 aaa  .local/bin/brepl\nmd5 bbb  .local/share/brepl/dev.ts\nmd5 ccc  .local/share/brepl/alerts.ts\nwifipref=2\n"
+    kv = parse_health(out)
+    check(drifts(kv, "aaa", md5s) == [], f"healthy Deck shows drift {drifts(kv, 'aaa', md5s)}")
+    kv2 = parse_health(out.replace("core=aaa", "core=zzz").replace("md5 bbb", "md5 old").replace("wifipref=2", "wifipref=0"))
+    kinds = [k for k, _ in drifts(kv2, "aaa", md5s)]
+    check(kinds == ["install", "install", "wifi"], f"old core + old dev.ts + no wifi pref -> {kinds}")
+    check("old brepl core - family-link install" in brepl_problem(kv2, "aaa"), "ALERT text for an old core changed")
+    kv3 = parse_health(out.replace("act=active", "act=inactive").replace("sub=running", "sub=dead"))
+    check([k for k, _ in drifts(kv3, "aaa", md5s)] == ["install"], "stopped brepl.service is not an install drift")
+    kv4 = parse_health(out.replace("nr=0", "nr=40").replace("sub=running", "sub=auto-restart"))
+    check([k for k, _ in drifts(kv4, "aaa", md5s)] == ["crash"], "crash loop must stay a human/Claude job, not auto")
+    for line, want in [("game=", ""), ("game=4242 /home/deck/.local/share/Steam/steamapps/common/Outer Wilds/OuterWilds.exe", "Outer Wilds"),
+                       ("game=77 reaper SteamLaunch AppId=413150 -- x", "Steam app 413150"),
+                       ("game=1150181 steam-runtime-launch-client -- /x/steamrt64/reaper SteamLaunch AppId=753640 -- '/h/steamapps/common/SteamLinuxRuntime_4'/_v2-entry-point "
+                        "-- '/h/steamapps/common/Proton 11.0'/proton waitforexitandrun  '/h/steamapps/common/Outer Wilds/OuterWilds.exe'", "Outer Wilds"),
+                       ("game=1150415 S:\\steamapps\\common\\Outer Wilds\\OuterWilds.exe", "Outer Wilds"), ("game=99 /home/deck/DuoArena/godot --main-pack x", "godot")]:
+        check(game_name(line) == want, f"game_name({line!r}) = {game_name(line)!r}, want {want!r}")
+    # the game check must not see itself: run it here the way it runs on a Deck (stdin), with no game -> our own
+    # shell must not match. If a real game runs here (Outer Wilds on the TV), it must be found.
+    r = subprocess.run(["bash", "-s"], input=GAME_CHECK, capture_output=True, text=True, timeout=10)
+    here = game_name(next((l for l in r.stdout.splitlines() if l.startswith("game=")), "game="))
+    real = subprocess.run(["bash", "-c", "pgrep -x OuterWilds.exe || pgrep -x godot || pgrep -f -i SteamLaunch"], capture_output=True).returncode == 0
+    if not real:
+        check(here == "", f"GAME_CHECK with no game running reports {here!r} (matches itself?)")
+    else:
+        check(here != "", "a game is running here but GAME_CHECK found none")
+    # the AutoFix rules, with a fake clock, fake fixers and a fake game state
+    d = tempfile.mkdtemp(prefix="flfix-")
+    lines, calls, t, game = [], [], [1_000_000.0], [""]
+    result = [(True, "ok")]
+    def fx(deck):
+        calls.append(deck)
+        return result[0]
+    af = AutoFix(out=lines.append, fixers={"install": (fx, True), "addr": (fx, False)}, busy=lambda dk: game[0],
+                 clock=lambda: t[0], state=f"{d}/s.json", log=f"{d}/l.log", threaded=False)
+    af.want("samuel-deck", "install", "old brepl core")
+    check(calls == ["samuel-deck"], f"idle Deck with drift: fixer calls {calls}")
+    check(any("auto-fixed" in l for l in lines), f"no auto-fixed line: {lines}")
+    lines.clear()
+    t[0] += 600
+    af.want("samuel-deck", "install")
+    af.want("samuel-deck", "install")
+    check(calls == ["samuel-deck"], "ran twice within the hour")
+    check(len(lines) == 1 and "auto-fix failed" in lines[0], f"within the hour, want one 'auto-fix failed' line: {lines}")
+    lines.clear()
+    t[0] += 3600
+    game[0] = "Outer Wilds"
+    af.want("samuel-deck", "install")
+    af.want("samuel-deck", "install")
+    check(calls == ["samuel-deck"], "ran while a game was running")
+    check(len(lines) == 1 and "Outer Wilds" in lines[0] and "waiting" in lines[0], f"game running: want one waiting line: {lines}")
+    game[0] = None
+    af.want("samuel-deck", "install")
+    check(calls == ["samuel-deck"], "ran although the game check failed")
+    game[0] = ""
+    result[0] = (False, "rsync: connection reset")
+    lines.clear()
+    af.want("samuel-deck", "install")
+    check(calls == ["samuel-deck"] * 2 and any("auto-fix failed: rsync: connection reset" in l for l in lines), f"failure line: {lines}")
+    af.want("simon-deck", "install")
+    check(calls[-1] == "simon-deck", "the hourly limit must be per Deck")
+    game[0] = "Outer Wilds"
+    af.want("simon-deck", "addr")
+    check(calls[-1] == "simon-deck" and len(calls) == 4, "deck-addr --fix (local only) must not wait for a game")
+    af2 = AutoFix(out=lines.append, fixers={"install": (fx, True)}, busy=lambda dk: "", clock=lambda: t[0],
+                  state=f"{d}/s.json", log=f"{d}/l.log", threaded=False)
+    af2.want("simon-deck", "install")
+    check(len(calls) == 4, "the hourly limit must survive a watch restart (state file)")
+    check(os.path.getsize(f"{d}/l.log") > 0, "nothing logged")
+    shutil.rmtree(d, ignore_errors=True)
+    # queued installs wait for an idle Deck too
+    check("--if-idle" in open(os.path.realpath(__file__)).read().split("def queue", 1)[1].split("def install", 1)[0],
+          "queue() jobs must pass --if-idle")
+    for f in fails:
+        print(f"family-link autofix-test: {f}")
+    if fails:
+        sys.exit(1)
+    print("ok")
 
 
 # ---------------- watch ----------------
@@ -619,26 +924,53 @@ def watch_deck(deck, flap):
 
 def watch_brepl_health():
     """Every BREPL_CHECK_S: brepl.service on this machine and every online Deck; one ALERT line when one starts
-    crash-looping (or its core is stale), one OK line when it recovers. Nothing while nothing changes."""
-    prev = {}
+    crash-looping (or its core/modules are stale, or it stopped, or the Wi-Fi preference is missing), one OK line when
+    it recovers. Drift `install` / living-room-wifi.sh fixes is then fixed by AutoFix (AUTOFIX lines). Hourly:
+    deck-addr --check, and a renamed Deck gets `deck-addr --fix`. Nothing while nothing changes."""
+    prev, af, n = {}, AutoFix(), 0
     while True:
-        core = hub_core()
+        core, md5s = hub_core(), hub_md5s()
         res = {HUB: local_brepl_kv()}
 
         def probe(d):
-            r = sh(d, BREPL_HEALTH, timeout=12)
+            r = sh(d, DECK_HEALTH, timeout=15)
             if r.returncode == 0:
-                res[d] = dict(x.split("=", 1) for x in r.stdout.split() if "=" in x)
+                res[d] = parse_health(r.stdout)
         th = [threading.Thread(target=probe, args=(d,)) for d in DECKS]
         [t.start() for t in th]
         [t.join() for t in th]
         for dev, kv in res.items():
-            bad = brepl_problem(kv, core if dev != HUB else None)
-            if bad and prev.get(dev) != bad:
-                emit(f"ALERT {dev} brepl.service: {bad}")
-            elif not bad and prev.get(dev):
-                emit(f"OK {dev} brepl.service healthy again")
-            prev[dev] = bad
+            hub = dev == HUB
+            found = drifts(kv, None if hub else core, None if hub else md5s, deck=not hub)
+            for group, kinds in (("brepl.service", ("crash", "install")), ("wifi", ("wifi",))):
+                bad = "; ".join(t for k, t in found if k in kinds)
+                pk = dev if group == "brepl.service" else f"{dev}:wifi"   # brepl key unchanged: same lines as before
+                if bad and prev.get(pk) != bad:
+                    emit(f"ALERT {dev} {group}: {bad}")
+                elif not bad and prev.get(pk):
+                    emit(f"OK {dev} {group} healthy again")
+                prev[pk] = bad
+            if hub:
+                continue
+            for kind in ("install", "wifi"):
+                why = "; ".join(t.split(" - ")[0] for k, t in found if k == kind)
+                if why:
+                    af.want(dev, kind, why)
+                else:
+                    af.clear(dev, kind)
+        if n % max(1, AUTOFIX_EVERY_S // BREPL_CHECK_S) == 0:
+            try:
+                issues = json.loads(subprocess.run([f"{HOME}/.local/bin/deck-addr", "--check", "--json"], capture_output=True,
+                                                   text=True, timeout=120).stdout or "[]")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                issues = []
+            for i in issues:
+                if i.get("kind") == "deck-name-drift" and i.get("deck") in DECKS:
+                    if prev.get(f"{i['deck']}:addr") != i["what"]:
+                        emit(f"ALERT {i['deck']} ssh name: {i['what']}")
+                        prev[f"{i['deck']}:addr"] = i["what"]
+                    af.want(i["deck"], "addr", "Deck renamed on the Deck")
+        n += 1
         time.sleep(BREPL_CHECK_S)
 
 
@@ -662,6 +994,12 @@ def main():
         targets = DECKS if a[1] == "all" else [a[1]]
         rc = 0
         for d in targets:
+            if "--if-idle" in a:   # queued jobs (duo-catch-up): never mid-game; exit 1 = it retries in 2 min
+                g = game_running(d)
+                if g is None or g:
+                    print(f"{d}: {g + ' running' if g else 'offline / game check failed'} at {time.strftime('%T')}: not now, retried later")
+                    rc = 1
+                    continue
             try:
                 rc |= install(d, now="--now" in a)
             except Exception as e:  # noqa
@@ -676,6 +1014,8 @@ def main():
         watch()
     elif a[0] == "channel-test":
         channel_test()
+    elif a[0] == "autofix-test":
+        autofix_test()
     elif a[0] == "kick":
         kick(a[1] if len(a) > 1 else None)
     else:
