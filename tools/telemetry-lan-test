@@ -54,4 +54,7 @@ try {
   await rm(tmp, { recursive: true, force: true });
 }
 console.log(fails.length ? `FAIL telemetry-lan-test ${deck}: ${fails.length}` : `PASS telemetry-lan-test ${deck}: RUN lines crossed the home network (UDP hello + HTTP) into a test receiver`);
+// A PASS is proof the send path works: dev.debt then reads a quiet week (no RUN lines) as "nobody played the arcade",
+// not as broken telemetry (2026-11-29: telemetry-gap sat in dev.debt for days while the family just played other games).
+if (!fails.length) await Bun.write(join(process.env.HOME!, ".cache/duo-arena/telemetry-lan-test.ok"), `${deck} ${new Date().toISOString()}\n`);
 process.exit(fails.length ? 1 : 0);

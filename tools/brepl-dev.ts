@@ -664,8 +664,13 @@ export async function debt() {
       }
     }
     const seen = checkins.length ? `; machines that started the arcade and reached the Steam Machine this week: ${checkins.join(", ")} (so they can send; no rounds finished)` : "; no machine has started the arcade and checked in this week either";
-    if (days > 7) issues.push({ kind: "telemetry-gap", what: (newest ? `no real RUN lines from any machine for ${days} days (newest ${new Date(newest * 1000).toISOString().slice(0, 10)})` : "no real RUN lines have ever reached ~/.cache/duo-arena/telemetry") + seen,
-      fix: "check duo-telemetry-recv (systemctl --user status duo-telemetry-recv; journalctl --user -u duo-telemetry-recv); prove a Deck's path with tools/telemetry-lan-test DECK (test receiver, refuses while Godot runs there); then ask whether the family played at all" });
+    // The send path proven this week (tools/telemetry-lan-test PASS) + receiver up = a quiet week means nobody played
+    // the arcade (dev.favourites() says what they played instead), not debt. Devices that DID play but never checked in
+    // are still caught above (telemetry-device-silent).
+    const lanOk = await stat(join(HOME, ".cache/duo-arena/telemetry-lan-test.ok")).then(s => Date.now() - s.mtimeMs < 7 * 86400_000, () => false);
+    const recvUp = (await sh("systemctl --user is-active duo-telemetry-recv")).out === "active";
+    if (days > 7 && !(lanOk && recvUp)) issues.push({ kind: "telemetry-gap", what: (newest ? `no real RUN lines from any machine for ${days} days (newest ${new Date(newest * 1000).toISOString().slice(0, 10)})` : "no real RUN lines have ever reached ~/.cache/duo-arena/telemetry") + seen,
+      fix: "check duo-telemetry-recv (systemctl --user status duo-telemetry-recv; journalctl --user -u duo-telemetry-recv); prove a Deck's path with tools/telemetry-lan-test DECK (test receiver, refuses while Godot runs there; a PASS silences this for 7 days); then check dev.favourites() for whether the family played the arcade at all" });
     for (const f of await readdir(TELEMETRY_STORE).catch(() => [] as string[])) {
       if (!f.endsWith(".meta.json")) continue;
       const m = JSON.parse(await readFile(join(TELEMETRY_STORE, f), "utf8").catch(() => "{}"));
