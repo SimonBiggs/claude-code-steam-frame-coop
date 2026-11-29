@@ -103,7 +103,7 @@ func _test_playback(sfx: Node) -> void:
 	# Background warm-up.
 	sfx.warm(["ui_open", "ui_close"], true)
 	var deadline := Time.get_ticks_msec() + 10000
-	while sfx.get("_bg_task") as int >= 0 and Time.get_ticks_msec() < deadline:
+	while sfx.get("_bg_task") as int >= 0 and Time.get_ticks_msec() < deadline:  # wall-clock-ok: warm-up runs on a WorkerThreadPool thread in real time
 		await frames(1)
 	check(int(sfx.get("_bg_task")) < 0, "background warm() finishes")
 	# Bus volume helpers.
@@ -186,7 +186,7 @@ func _test_music() -> void:
 	await frames(2)
 	check(music.current_mood == "victory", "victory jingle starts")
 	var deadline := Time.get_ticks_msec() + 15000
-	while finished.is_empty() and Time.get_ticks_msec() < deadline:
+	while finished.is_empty() and Time.get_ticks_msec() < deadline:  # wall-clock-ok: the jingle plays out on the real audio clock
 		await frames(1)
 	await frames(2)
 	check(finished == ["victory"], "jingle_finished emitted")
@@ -205,7 +205,7 @@ func _test_music() -> void:
 	for i in 3:
 		music.play_track(i)
 		var dl := Time.get_ticks_msec() + 30000
-		while int(music.get("current")) != i and Time.get_ticks_msec() < dl:
+		while int(music.get("current")) != i and Time.get_ticks_msec() < dl:  # wall-clock-ok: tracks are made on a thread and fade in real time
 			await frames(1)
 		check(int(music.get("current")) == i and music.playing, "play_track(%d) plays the classic track" % i)
 		if i == 0:
@@ -225,7 +225,7 @@ func _test_music() -> void:
 
 func _wait_ready(music: Node, mood: String, seconds: float) -> bool:
 	var deadline := Time.get_ticks_msec() + int(seconds * 1000.0)
-	while not music.is_mood_ready(mood) and Time.get_ticks_msec() < deadline:
+	while not music.is_mood_ready(mood) and Time.get_ticks_msec() < deadline:  # wall-clock-ok: moods are synthesised on a thread in real time
 		await frames(1)
 	return music.is_mood_ready(mood)
 
