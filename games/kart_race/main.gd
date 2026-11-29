@@ -67,6 +67,7 @@ const Deep := preload("res://games/kart_race/deep.gd")
 const SurprisesScript := preload("res://games/kart_race/surprises.gd")
 const Town := preload("res://games/kart_race/town.gd")
 const SeasonKit := preload("res://core/season_kit.gd")
+const Streak := preload("res://games/kart_race/streak.gd")
 
 ## Simple mode picture cues on the TV views (no words): [pad button, icons, icon colour].
 ## The "go" button follows the player's controls (A on a pad, W / up on a keyboard), see _cue_button.
@@ -250,6 +251,9 @@ var gift_built := ""  # what the orbs show now (every machine rebuilds them from
 var town_races := 0  # races finished (the save's, synced): Bolt's race town grows from it
 var town_node: Node3D
 var town_key := ""
+# HOT STREAK (streak.gd): the CPUs ramp with the family's wins (host; heat / streak saved per speed).
+var race_heat := 0  # the heat the CPUs drive at this race
+var cpu_ease_f := 0.85  # how much the CPUs slow when well ahead of the kids (gentle speeds)
 
 var center_label: Label
 var help_label: Label
@@ -1676,9 +1680,11 @@ func _start_race(ti: int) -> void:
 	# CPU buddies fill the grid (fewer as more people play).
 	var humans := human_count()
 	var want_cpu := clampi(GRID_FILL - humans, 0, MAX_CPU) if bool(mode_info().cpus) else 0
+	race_heat = _heat(speed_mode)
+	cpu_ease_f = float(Streak.at(speed_mode, race_heat).ease)
 	for j in cpus.size():
 		cpus[j].set_active(j < want_cpu)
-		cpus[j].cpu_skill = float(mode_info().cpu_skill) * (1.0 - 0.02 * j)
+		cpus[j].cpu_skill = float(Streak.at(speed_mode, race_heat).skill) * (1.0 - 0.02 * j)
 		cpus[j].set_kart("medium", "")  # CPUs always drive the middle kart (fair)
 	if SIMPLE_MODE:
 		laps = base_laps + (1 if speed_mode == "trial" else 0)
@@ -1903,7 +1909,7 @@ func rubber(k) -> float:
 	if k.cpu:
 		f *= k.cpu_skill
 		if bool(md.cpu_ease) and best_h > -INF and k.total > best_h + 12.0:
-			f *= 0.85
+			f *= cpu_ease_f  # (HOT STREAK: eases off less once the family keeps winning)
 	elif bool(md.cpu_ease) and best_h - last_h > 50.0 and k.total >= best_h - 1.0:
 		f *= 0.95
 	return f
@@ -1930,6 +1936,15 @@ func _load_story() -> void:
 	if OS.has_environment("KART_TOWN"):  # tests / WHAT'S NEW: a town this many races big
 		d["races"] = maxi(int(d["races"]), int(OS.get_environment("KART_TOWN")))
 	town_races = int(d["races"])
+	# HOT STREAK: a new sitting starts one step cooler (whoever picks up the pad next warms up first).
+	var heat: Dictionary = d.get("heat", {}) if d.get("heat", {}) is Dictionary else {}
+	for m in heat.keys():
+		heat[m] = Streak.HotStreak.session_start(int(heat[m]))
+	d["heat"] = heat
+	d["streak"] = {}
+	if OS.has_environment("KART_HEAT"):  # tests: start this hot (every speed)
+		for m in Streak.HEAT:
+			heat[m] = int(OS.get_environment("KART_HEAT"))
 	print("Grand Tour: world %d, race %d (%s), %d hats, %d golds" % [int(d["world"]), int(d["story_i"]),
 		str(Story.place(int(Story.where(int(d["story_i"]))[0])).name), hats_won, int(d["golds"])])
 
@@ -2080,6 +2095,9 @@ func _story_after_race(order: Array, cup_beats: Array = []) -> void:
 	if best != null and best.place == 1:
 		d["golds"] = int(d["golds"]) + 1
 	var beats: Array = []
+	var hot := _streak_after_race(order, best)
+	if not hot.is_empty():
+		beats.append(hot)
 	var town_now := Deep.town_size(town_races)
 	if town_now.x > town_was.x:  # Bolt's race town grew a building (by the start line)
 		var tb: Array = Deep.TOWN[town_now.x - 1]
@@ -2087,6 +2105,7 @@ func _story_after_race(order: Array, cup_beats: Array = []) -> void:
 			"duration": 3.0})
 	elif town_now.y > town_was.y:
 		beats.append({"who": "BOLT'S TOWN", "line": "Another balloon!", "pic": "balloon", "color": BOLT_COLOR, "duration": 3.0})
+	var teaser := _town_teaser(town_races)
 	if Story.is_daily(track_desc):
 		var dd: Dictionary = d["daily"]
 		var today := Seeded.today()
@@ -2123,6 +2142,8 @@ func _story_after_race(order: Array, cup_beats: Array = []) -> void:
 				beats.append({"who": "BOLT", "line": "The whole tour! WOW!", "pic": "boltbot", "color": BOLT_COLOR, "duration": 3.5})
 			else:
 				beats.append({"who": "BOLT", "line": "I'll build the next one!", "pic": "boltbot", "color": BOLT_COLOR, "duration": 3.0})
+	if not teaser.is_empty() and beats.size() < 2:  # a reason for one more race (only when the results aren't busy)
+		beats.append(teaser)
 	save.mark_dirty()
 	_race_telemetry("finish", order)
 	net.event("race_hats", [hats_won])
@@ -2134,6 +2155,54 @@ func _story_after_race(order: Array, cup_beats: Array = []) -> void:
 			get_tree().create_timer(3.2 * j).timeout.connect(func() -> void:
 				if state == "results":
 					story(b))
+
+
+## HOT STREAK (streak.gd): the saved heat of a speed (0 for time trial / unknown).
+func _heat(m: String) -> int:
+	if save == null:
+		return 0
+	var heat: Variant = save.data.get("heat", {})
+	return clampi(int((heat as Dictionary).get(m, 0)), 0, Streak.cap(m)) if heat is Dictionary else 0
+
+
+## Host / local after a finished race: step the speed's heat (a human won = clean; best human last = rough). Returns the
+## story card to show when the CPUs heat up ({} = none; cooling is quiet).
+func _streak_after_race(order: Array, best) -> Dictionary:
+	if save == null or Streak.cap(speed_mode) <= 0:
+		return {}
+	var in_race := 0
+	var humans := 0
+	for k in order:
+		if k.active:
+			in_race += 1
+			if not k.cpu:
+				humans += 1
+	var best_place: int = int(best.place) if best != null and best.finished else -1
+	var heat: Dictionary = save.data.get("heat", {}) if save.data.get("heat", {}) is Dictionary else {}
+	var streaks: Dictionary = save.data.get("streak", {}) if save.data.get("streak", {}) is Dictionary else {}
+	var falls := Streak.falls_for(best_place, in_race, maxi(1, humans))
+	var r := Streak.step(int(heat.get(speed_mode, 0)), int(streaks.get(speed_mode, 0)), falls, maxi(1, humans), speed_mode)
+	if int(r[0]) != int(heat.get(speed_mode, 0)):
+		print("Hot streak: %s heat %d -> %d (streak %d, best place %d of %d)" % [speed_mode, int(heat.get(speed_mode, 0)), int(r[0]),
+			int(r[1]), best_place, in_race])
+	heat[speed_mode] = int(r[0])
+	streaks[speed_mode] = int(r[1])
+	save.data["heat"] = heat
+	save.data["streak"] = streaks
+	if int(r[2]) > 0:
+		return {"who": "HOT STREAK", "line": Streak.line(int(r[1])), "pic": Streak.PIC, "color": "ff8c33", "duration": 3.0}
+	return {}
+
+
+## The next building of Bolt's race town and how many races until it ({} when the town is finished).
+static func _town_teaser(races: int) -> Dictionary:
+	var size := Deep.town_size(races)
+	if size.x >= Deep.TOWN.size():
+		return {}
+	var n := Deep.TOWN_EVERY - posmod(races, Deep.TOWN_EVERY)
+	var tb: Array = Deep.TOWN[size.x]
+	return {"who": "BOLT'S TOWN", "line": "%d more race%s: %s!" % [n, "" if n == 1 else "s", String(tb[2]).to_lower()],
+		"pic": String(tb[1]), "color": BOLT_COLOR, "duration": 3.0}
 
 
 ## One RUN line per race (core/telemetry.gd) for balancing from real play.
@@ -2190,7 +2259,7 @@ func _race_telemetry(how: String, order: Array) -> void:
 		"air": air, "shortcut": short, "items": items, "hats": hats_won, "vr": cockpit != null and not cockpit.fake,
 		"net": net.mode, "solo": humans == 1, "end": how, "season": season, "gifts": ",".join(PackedStringArray(gifts.values())),
 		"sp_kind": surprise_kind, "sp_spots": track.surprises.size(), "sp_tells": int(surprises.st.tells), "sp_hits": int(surprises.st.hits),
-		"sp_saved": int(surprises.st.saved), "hz_tells": int(surprises.st.hz_tells), "town": Deep.town_size(town_races).x}.merged(
+		"sp_saved": int(surprises.st.saved), "hz_tells": int(surprises.st.hz_tells), "town": Deep.town_size(town_races).x, "heat": race_heat}.merged(
 		cockpit.steer_stats() if cockpit != null else {}).merged({"rescue_peak": snappedf(rescue_peak, 0.01), "rescue_secs": snappedf(rescue_secs, 0.1)}))
 
 

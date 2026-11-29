@@ -6,7 +6,7 @@ extends SceneTree
 ## race or a time trial); over many seeds of every cup race and the tour's races, every surprise spot passes
 ## TrackGen.check (a circle on one side of the road leaving a clear lane, on a gentle stretch seen coming, away from
 ## ramps / splits / arrows / boxes / hazards / the start) and nearly every track gets spots; Bolt's race town always
-## finds room by the start, clear of every road. Prints "KART DEEP: PASS" or "FAIL".
+## finds room by the start, clear of every road; the HOT STREAK (streak.gd) is fair at every heat. Prints "KART DEEP: PASS" or "FAIL".
 
 const TrackGen := preload("res://games/kart_race/trackgen.gd")
 const Story := preload("res://games/kart_race/story.gd")
@@ -15,6 +15,7 @@ const Deep := preload("res://games/kart_race/deep.gd")
 const Town := preload("res://games/kart_race/town.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const Streak := preload("res://games/kart_race/streak.gd")
 
 var fails := 0
 const UI_ICONS: Array[String] = ["star", "flag", "fire", "clock", "crown", "trophy", "shield"]
@@ -25,6 +26,12 @@ func _initialize() -> void:
 	var pic_ok := func(n: String) -> bool: return StoryCard.has_picture(n) or UI_ICONS.has(n)
 	for w in Deep.check(pic_ok):
 		_fail("DATA: " + w)
+	# HOT STREAK (streak.gd): fair at every heat, the rules, and its kart speed matches kart.gd.
+	for w in Streak.check():
+		_fail("HOT STREAK: " + w)
+	_expect(StoryCard.has_picture(Streak.PIC), "the HOT STREAK card has a picture")
+	var kart_src := FileAccess.get_file_as_string("res://games/kart_race/kart.gd")
+	_expect(kart_src.contains("const MAX_SPEED := %.1f" % Streak.MAX_SPEED), "streak.gd MAX_SPEED matches kart.gd")
 	# What drops when.
 	_expect(Deep.surprise_kind("daily", "", 3, "zoom", "winter") == "", "nothing drops on today's track")
 	_expect(Deep.surprise_kind("cup", "candy", 0, "zoom", "winter") == "", "nothing drops in a cup's first race")

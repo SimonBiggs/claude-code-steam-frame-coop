@@ -22,6 +22,9 @@ extends Node
 
 const FAKE_PAD := 40
 const Cups := preload("res://games/kart_race/cups.gd")
+const Streak := preload("res://games/kart_race/streak.gd")
+var heat_wrong := ""  # HOT STREAK: a CPU racing at a skill its heat doesn't give
+var heat_seen := {}  # heats the CPUs raced at
 
 var main
 var t := 0.0
@@ -269,6 +272,14 @@ func _end_run(mode: String) -> void:
 			fails.append("a RUN line for every race (%d of %d)" % [logged_races, races])
 		if splits_seen < 1:
 			fails.append("split lanes on some track")
+	if heat_wrong != "":
+		fails.append("HOT STREAK: " + heat_wrong)
+	if mode != "client" and logged_races >= 1 and Streak.cap(main.speed_mode) > 0 and main.save != null \
+			and not (main.save.data.get("streak", {}) as Dictionary).has(main.speed_mode):
+		fails.append("HOT STREAK: the %s streak was saved after a race" % main.speed_mode)
+	if OS.has_environment("KART_HEAT") and mode != "client" and not heat_seen.is_empty() \
+			and not heat_seen.has(mini(int(OS.get_environment("KART_HEAT")), Streak.cap(main.speed_mode))):
+		fails.append("HOT STREAK: KART_HEAT=%s raced at heats %s" % [OS.get_environment("KART_HEAT"), str(heat_seen.keys())])
 	if bad_lap_hold:
 		fails.append("VR: hands resting on a seated driver's lap must not hold the wheel")
 	if squeeze_n > 30 and squeeze_held < squeeze_n * 0.9:
@@ -281,8 +292,8 @@ func _end_run(mode: String) -> void:
 	print("BOT DEEP: mode=%s pit=%s picks=%d gates=%d cup_races=%d hazards=%d classes=%s speed=%s items=%s shelf=%s medals=%d lap_ghost=%s" % [
 		mode, pit_seen, pit_picks, gates_seen, cup_races, hazards_seen, ",".join(PackedStringArray(classes_seen.keys())), main.speed_mode,
 		",".join(PackedStringArray(main.items_given.keys())), shelf_seen, Cups.medals(main.shelf), lap_ghost_seen])
-	print("BOT DEEP2: mode=%s season=%s/%s gift_orbs=%d gifts=%s surprises=%s town=%d" % [mode, main.season, season_seen, gift_orbs_seen,
-		str(main.gifts), str(sst), town_seen])
+	print("BOT DEEP2: mode=%s season=%s/%s gift_orbs=%d gifts=%s surprises=%s town=%d heats=%s saved_heat=%s" % [mode, main.season, season_seen, gift_orbs_seen,
+		str(main.gifts), str(sst), town_seen, str(heat_seen.keys()), str(main.save.data.get("heat", {}) if main.save != null else {})])
 	print("BOT RESULT: %s" % ("PASS" if fails.is_empty() else "FAIL"))
 	preload("res://tests/bot_end.gd").quit_quietly(get_tree(), 0 if fails.is_empty() else 1)
 
@@ -316,6 +327,14 @@ func _deep_checks() -> void:
 		town_seen = maxi(town_seen, int(main.town_node.get_meta("buildings", 0)))
 	if main.ghost_node != null and main.ghost_node.visible and main.ghost_path.is_empty():
 		lap_ghost_seen = true
+	# HOT STREAK (streak.gd): the host's CPUs drive at their heat's skill.
+	if main.net.mode != "client" and main.state == "race":
+		heat_seen[main.race_heat] = true
+		for j in main.cpus.size():
+			var c = main.cpus[j]
+			var want: float = float(Streak.at(main.speed_mode, main.race_heat).skill) * (1.0 - 0.02 * j)
+			if c.active and absf(c.cpu_skill - want) > 0.001 and heat_wrong == "":
+				heat_wrong = "%s heat %d: CPU %d skill %.3f, want %.3f" % [main.speed_mode, main.race_heat, j, c.cpu_skill, want]
 
 
 func _join_players(mode: String) -> void:
