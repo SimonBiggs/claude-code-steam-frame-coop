@@ -20,7 +20,7 @@
 //     seats: [{slot, kind: remote/pad/keyboard/virtual (core/party.gd) or vr/remote/ghost/local (main.players), active}]}
 //   await godot.netStatus(g)  // the same for one Game;  godot.launch({..., duoPort}) picks the network port (default control+1000)
 import { spawn, type ChildProcess } from "node:child_process";
-import { copyFile, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";  // sync-ok: safeCwd's single stat per spawn
 import { join, resolve } from "node:path";
 
@@ -531,7 +531,8 @@ export async function evalCaseFailures(control = join(process.env.HOME!, ".local
 /** A headless `godot-test -s` run with a SCRIPT ERROR must exit non-zero quickly and visibly, never hang (2026-11-26:
  *  a SceneTree script whose _initialize stops on an error never reaches quit(), and Godot idles forever; godot-test
  *  now kills it GODOT_TEST_ERROR_GRACE s after the first error). Runs a scratch project WITH the gdev bridge autoload
- *  (like every game). Returns what fails (empty = all pass). dev.debt kind godot-test-hang. */
+ *  (like every game), plus godot-test with NO project (must refuse at once, never sit at the banner). Returns what fails
+ *  (empty = all pass). dev.debt kind godot-test-hang. */
 export const HANG_CASES: { name: string; src: string; env?: Record<string, string>; want: "ok" | "fail" }[] = [
   { name: "ok", src: 'extends SceneTree\nfunc _initialize() -> void:\n\tprint("HANG CASE RAN")\n\tquit(0)\n', want: "ok" },
   { name: "parse-error", src: 'extends SceneTree\nfunc _initialize() -> void:\n\tvar x: int = "no"\n\tquit(0)\n', want: "fail" },
@@ -555,6 +556,29 @@ export async function scriptHangFailures(gt = join(HOME, ".local/bin/godot-test"
   };
   await run(["--import"]);
   const bad: string[] = [];
+  // No project (2026-11-29): headless Godot in a folder without project.godot sat at its banner forever, or "passed"
+  // under --quit-after having run nothing. `cd WT && (A) & (B)` ran B in ~ that way, and it looked like "two
+  // godot-test runs in one project clash". godot-test must refuse at once with a ✖ line (exit 2).
+  const empty = join(HOME, ".cache/godot-test-hang-check-noproject");
+  await mkdir(empty, { recursive: true });
+  await rm(join(empty, "project.godot"), { force: true });
+  const noProj = async (name: string, args: string[], cwd?: string) => {
+    const t0 = Date.now();
+    const p = Bun.spawn(["timeout", "30", gt, "--headless", ...args], { cwd: cwd ?? safeCwd(empty), stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    const secs = (Date.now() - t0) / 1000, all = out + err;
+    if (code === 124) bad.push(`${name}: HUNG at the banner until timeout 30 s (no project.godot)`);
+    else if (code === 0) bad.push(`${name}: exit 0 with no project (a silent pass that ran nothing)`);
+    else if (!/godot-test: ✖ no Godot project/.test(all)) bad.push(`${name}: exit ${code} but no visible "godot-test: ✖ no Godot project" line`);
+    else if (secs > 5) bad.push(`${name}: took ${Math.round(secs)} s to refuse (want at once)`);
+  };
+  // Several runs in ONE project at the same time must all work: the HANG_CASES below already run together in `dir`.
+  await Promise.all([
+    noProj("no-project-scene", ["--path", empty, "res://tests/x_bot.tscn"]),
+    noProj("no-project-quit-after", ["--path", empty, "--fixed-fps", "60", "--quit-after", "600", "res://x.tscn"]),
+    noProj("no-project-cwd", ["--quit-after", "600"], empty),
+    noProj("no-project-import", ["--path", empty, "--import"]),
+  ]);
   await Promise.all(HANG_CASES.map(async c => {
     const r = await run(["-s", `res://case_${c.name.replace(/-/g, "_")}.gd`], c.env);
     const tail = r.out.trim().split("\n").slice(-3).join(" | ").slice(0, 300);

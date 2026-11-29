@@ -19,13 +19,32 @@ export SAVE_TEST=1
 logs=()
 log=""
 script_run=0
+script=""
+proj=""
+no_project_ok=0
 prev=""
 for a in "$@"; do
   [ "$a" = "--" ] && break  # game args after --
   case "$a" in -s|--script) script_run=1 ;; esac
+  case "$a" in --main-pack|-e|--editor|-p|--project-manager|--version|-h|--help|--doctool|--dump-*) no_project_ok=1 ;; esac
+  case "$a" in */project.godot|project.godot) [ "$prev" != "--log-file" ] && proj="$(dirname "$a")" ;; esac
   [ "$prev" = "--log-file" ] && log="$a"
+  [ "$prev" = "--path" ] && proj="$a"
+  case "$prev" in -s|--script) script="$a" ;; esac
   prev="$a"
 done
+# A run must have a Godot project, or it never says so: headless Godot with no project.godot in --path (or the cwd)
+# prints its banner and then idles FOREVER (it opens the project manager), and with --quit-after it exits 0 having run
+# nothing - a silent "pass" (2026-11-29, Kart Race: `cd WT && (A) & (B) & wait` runs the cd in A's background
+# subshell only, so B and a networked joiner ran `--path .` in ~ and "the second one stalled at the banner").
+# So godot-test refuses at once, visibly. Regression check: dev.debt kind godot-test-hang (godot.ts HANG_CASES).
+if [ "$no_project_ok" = 0 ]; then
+  pdir="${proj:-$PWD}"  # (--upwards is not honoured: headless Godot 4.7 with it ran nothing from a project subfolder; pass --path)
+  if [ ! -f "$pdir/project.godot" ] && { [ "$script_run" = 0 ] || [ "${script#res://}" != "$script" ]; }; then
+    echo "godot-test: ✖ no Godot project: $(cd "$pdir" 2>/dev/null && pwd || echo "$pdir") has no project.godot (--path ${proj:-<none, so the cwd>}). Headless Godot would sit at its banner forever (or 'pass' having run nothing under --quit-after), so nothing was started: exit 2. Check --path / the cwd (\`cd DIR && A & B\` runs the cd only in A's background subshell: use \`cd DIR; A & B\` or --path DIR)." >&2
+    exit 2
+  fi
+fi
 if [ -z "$log" ]; then
   ld="${XDG_RUNTIME_DIR:-/tmp}/godot-test-logs"
   mkdir -p "$ld" && find "$ld" -name '*.log' -mmin +720 -delete 2>/dev/null

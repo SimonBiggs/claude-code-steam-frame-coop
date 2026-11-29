@@ -25,13 +25,18 @@ if f'"id": "{id_}"' not in s:
     open(p, 'w').write(s)
 PY
 timeout 120 godot-test --headless --path . --import >/dev/null 2>&1 || true
-L=$(timeout 150 godot-test --headless --path . --fixed-fps 60 --quit-after 3600 res://tests/${ID}_bot.tscn 2>&1 | grep -c "SCRIPT ERROR" || true)
-(DUO_PORT=7799 DUO_HOST=1 timeout 40 godot-test --headless --path . res://tests/${ID}_bot.tscn > /tmp/mg_host.log 2>&1 &)
+# Own logs and a private random port per run (was a fixed /tmp/mg_*.log + DUO_PORT 7799: two merges at once, or a
+# hand-run test on 7799, joined each other's games and overwrote each other's logs). A run that never printed
+# "BOT RESULT: PASS" fails too: counting SCRIPT ERRORs alone "passed" a run that ran nothing (2026-11-29).
+MG=$(mktemp -d /tmp/merge-game-XXXXXX); PORT=$((20000 + RANDOM % 10000))
+timeout 150 godot-test --headless --path . --fixed-fps 60 --quit-after 3600 res://tests/${ID}_bot.tscn > "$MG/local.log" 2>&1 || true
+(DUO_PORT=$PORT DUO_HOST=1 timeout 40 godot-test --headless --path . res://tests/${ID}_bot.tscn > "$MG/host.log" 2>&1 &)
 sleep 3
-DUO_PORT=7799 DUO_JOIN=127.0.0.1 timeout 33 godot-test --headless --path . res://tests/${ID}_bot.tscn > /tmp/mg_client.log 2>&1 || true
+DUO_PORT=$PORT DUO_JOIN=127.0.0.1 timeout 33 godot-test --headless --path . res://tests/${ID}_bot.tscn > "$MG/client.log" 2>&1 || true
 sleep 6
-H=$(grep -c "SCRIPT ERROR" /tmp/mg_host.log || true); C=$(grep -c "SCRIPT ERROR" /tmp/mg_client.log || true)
-echo "$NAME test errors: local=$L host=$H client=$C"
+bad() { grep -q "SCRIPT ERROR" "$1" && { echo "errors"; return; }; grep -q "BOT RESULT: PASS" "$1" || { echo "no-pass"; return; }; echo 0; }
+L=$(bad "$MG/local.log"); H=$(bad "$MG/host.log"); C=$(bad "$MG/client.log")
+echo "$NAME tests: local=$L host=$H client=$C (logs in $MG)"
 if [ "$L$H$C" != "000" ]; then echo "NOT deploying: fix errors first"; exit 1; fi
 duo-deploy "Add $NAME to the arcade" | tail -1
 cd "$LIVE" && git worktree list | grep -F "[$BR]" | awk '{print $1}' | xargs -r -I{} sh -c 'godot-quit-in "$1"; git worktree remove --force "$1"' _ {} && git branch -D "$BR" >/dev/null
