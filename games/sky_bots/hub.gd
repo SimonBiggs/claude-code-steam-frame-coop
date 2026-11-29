@@ -10,6 +10,8 @@ const UiKit := preload("res://core/ui_kit.gd")
 ## a lighthouse, a clock tower, a jungle hut, a bandstand, a hat shop ...), every LITTLE BOT rescued from a bot box
 ## comes to live here (they toddle about the back of the town), and the Sky Lamp grows a halo ring for each far
 ## island's spark.
+## STAR JOBS (stars.gd): an arch of 18 star sockets round the Sky Lamp, three per island in the island's colour; each
+## star won lights gold and twinkles.
 
 const MeshKit := preload("res://core/mesh_kit.gd")
 const SeasonKit := preload("res://core/season_kit.gd")
@@ -46,6 +48,10 @@ var islets: Array[Node3D] = []
 var halos: Array[Node3D] = []
 var tinies: Array[Node3D] = []
 var tiny_shown := 0
+var star_holder: Node3D
+var star_lit: Array[Node3D] = []
+var stars_key := ""
+var lit_keys := {}  ## "island:j" of the stars lit now
 
 
 func build(the_season: String) -> void:
@@ -58,6 +64,12 @@ func build(the_season: String) -> void:
 	halos.clear()
 	tinies.clear()
 	tiny_shown = 0
+	star_lit.clear()
+	stars_key = ""
+	lit_keys.clear()
+	star_holder = Node3D.new()
+	star_holder.name = "Stars"
+	add_child(star_holder)
 	shown = 0
 	var body := StaticBody3D.new()
 	body.collision_layer = 1
@@ -314,6 +326,60 @@ func set_tiny(n: int, pop: bool) -> void:
 	tiny_shown = want
 
 
+const STARS_UP := 2.2  ## the star arch's middle over the lamp's foot ...
+const STARS_R := 2.1  ## ... and its radius
+const STAR_ISLE: Array[Color] = [Color(0.5, 0.9, 0.45), Color(0.6, 0.75, 1.0), Color(1.0, 0.6, 0.45), Color(0.85, 0.93, 1.0),
+	Color(0.35, 0.8, 0.5), Color(0.75, 0.55, 0.95)]  ## (main.gd ISLE_COLORS)
+
+
+## Where star k (0..17: island k / 3) sits on the arch over the Sky Lamp.
+static func star_spot(k: int) -> Vector3:
+	var a := lerpf(PI * 0.92, PI * 0.08, float(k) / 17.0)
+	return LAMP_AT + Vector3(cos(a) * STARS_R, STARS_UP + sin(a) * STARS_R, 0.9)
+
+
+## Every machine: the stars won (stars: the save's list, one bit per job kind, index = island). New ones pop.
+func set_stars(stars: Variant, pop: bool) -> void:
+	if not stars is Array or star_holder == null:
+		return
+	var key := str(stars)
+	if key == stars_key:
+		return
+	stars_key = key
+	var was := lit_keys.duplicate()
+	var fresh: Array[Node3D] = []
+	lit_keys.clear()
+	for c in star_holder.get_children():
+		c.queue_free()
+	star_lit.clear()
+	var dim := MeshKit.Builder.new()
+	for isle in range(1, 7):
+		var bits := int(stars[isle]) if (stars as Array).size() > isle else 0
+		var n := 0
+		for b in 5:
+			n += (bits >> b) & 1
+		for j in 3:
+			var at := star_spot((isle - 1) * 3 + j)
+			if j < n:
+				var lb := MeshKit.Builder.new()
+				lb.star(5, 0.22, 0.1, 0.07, MeshKit.at(Vector3.ZERO), Color(1.0, 0.85, 0.3), true)
+				var s := Node3D.new()
+				s.position = at
+				s.add_child(MeshKit.instance(lb.build(), false))
+				star_holder.add_child(s)
+				star_lit.append(s)
+				lit_keys["%d:%d" % [isle, j]] = true
+				if not was.has("%d:%d" % [isle, j]):
+					fresh.append(s)
+			else:
+				dim.star(5, 0.16, 0.07, 0.05, MeshKit.at(at), STAR_ISLE[isle - 1].darkened(0.35), false)
+	star_holder.add_child(MeshKit.instance(dim.build(), false))
+	if pop:
+		for st in fresh:
+			st.scale = Vector3.ONE * 0.01
+			create_tween().tween_property(st, "scale", Vector3.ONE, 0.6).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT).set_delay(0.6)
+
+
 ## How far the town has grown (story.gd power). New pieces pop up.
 func apply(power: int, pop: bool) -> void:
 	var want := clampi(power, 0, pieces.size())
@@ -353,6 +419,8 @@ func animate(_delta: float) -> void:
 		var rr := 2.6 + float(i % 4) * 0.7
 		t.position = CENTER + Vector3(cos(a) * rr, absf(sin(now * 9.0 + i)) * 0.06, -absf(sin(a)) * rr * 0.75 - 0.6)
 		t.rotation.y = a + (PI if i % 2 == 0 else 0.0)
+	for i in star_lit.size():  # won stars twinkle and turn a little
+		star_lit[i].rotation.y = sin(now * 1.5 + i) * 0.3
 	if gizmo != null:
 		gizmo.position.y = absf(sin(now * 2.0)) * 0.06
 		gizmo.rotation.z = sin(now * 1.3) * 0.06

@@ -33,6 +33,7 @@ const MAX_PICS := 4  # pictures on a tile
 
 ## Newest first; within a day, the biggest first.
 const ENTRIES := [
+	{"id": "sb-star-jobs", "date": "2026-11-29", "game": "sky_bots", "pic": "star", "line": "Star jobs! Win 18 stars!", "try": {"SKY_ISLAND": "1"}},
 	{"id": "delve-sparks", "date": "2026-11-29", "game": "dungeon_delve", "pic": "cinder", "line": "Catch sparks! Quick Dive!", "try": {"DD_TRY": "quick"}},
 	{"id": "delve-tools", "date": "2026-11-26", "game": "dungeon_delve", "pic": "cinder", "line": "Find tools! Heart pieces!", "try": {"DD_TRY": "brave"}},
 	{"id": "sb-hot-streak", "date": "2026-11-25", "game": "sky_bots", "pic": "grumble", "line": "No falls? Trickier islands!"},

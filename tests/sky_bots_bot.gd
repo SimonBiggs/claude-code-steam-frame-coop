@@ -20,6 +20,7 @@ const VrRig := preload("res://core/vr_rig.gd")
 const G := preload("res://games/sky_bots/levelgen.gd")
 const Brain := preload("res://games/sky_bots/brain.gd")
 const Hub := preload("res://games/sky_bots/hub.gd")
+const Stars := preload("res://games/sky_bots/stars.gd")
 
 var kit: BotKit
 var main: Node
@@ -48,6 +49,8 @@ var hats_seen := false
 var jobs_open_seen := 0
 var mega_popped := false
 var job_phase := 0
+var star_hud_seen := false
+var star_runs: Array = []  # host: [island, seconds, clock, star job, done] per island cleared
 
 
 func _ready() -> void:
@@ -105,6 +108,17 @@ func _watch() -> String:
 			print("BOT AGREE first_island=%d/%d" % [int(d.get("i", -1)), int(d.get("s", 0))])
 		kit.info("island %s seed %d: %d platforms, %d bolts, %d grumbles, %d zaps" % [G.island_name(d), int(d.get("s", 0)),
 			(lv.plats as Array).size(), (lv.bolts as Array).size(), (lv.grumbles as Array).size(), (lv.zaps as Array).size()])
+	if not main.level.lv.is_empty() and main.phase() == "play":
+		for slot in main.star_rows:
+			var sr: Array = main.star_rows[slot]
+			if is_instance_valid(sr[0]) and (sr[0] as Control).visible and (sr[1] as Label).text != "":
+				star_hud_seen = true
+	if main.net.mode != "client" and not main.last_run.is_empty() and String(main.last_run.get("end", "")) == "clear" \
+			and star_runs.size() < main.finish_log.size():
+		var lr: Dictionary = main.last_run
+		star_runs.append([int(lr.island), float(lr.played_s), int(lr.get("star_n", 0)), String(lr.get("star_k", "")), bool(lr.get("star_ok", false))])
+		kit.info("STAR JOB island %d: %s (%d) %s after %.1f s" % [int(lr.island), String(lr.get("star_k", "")), int(lr.get("star_n", 0)),
+			"DONE" if bool(lr.get("star_ok", false)) else "not done", float(lr.played_s)])
 	if not main.level.lv.is_empty():
 		max_bolts = maxi(max_bolts, (main.level.lv.bolts as Array).size() - main.level.bolts_left())
 		gear_seen = gear_seen or main.level.gear_got
@@ -205,6 +219,10 @@ func _tv_bot(slot: int, delta: float) -> void:
 	if punch:
 		kit.slot_press(main.party, slot, "x")
 	if br.out_pound:
+		kit.slot_press(main.party, slot, "b")
+	elif OS.get_environment("SKY_STAR") == "pound" and ph == "play" and not (r as CharacterBody3D).is_on_floor() \
+			and (r as CharacterBody3D).velocity.y < 0.0 and kit.t - float(br.get_meta("pound_t", -9.0)) > 4.0:
+		br.set_meta("pound_t", kit.t)  # (a player trying the pound star job: B on the way down now and then)
 		kit.slot_press(main.party, slot, "b")
 
 
@@ -368,6 +386,30 @@ func _checks() -> void:
 		kit.assert_true(mega_popped, "%s: the MEGA GRUMBLE dropped in and was beaten" % mode)
 	if main.vr_rig != null and mode != "client" and not short and cleared:
 		kit.assert_true(main.giant.jobs_done > 0, "the VR giant's hands opened a giant job (%d moves)" % main.giant.job_moves)
+	_star_checks(mode, cleared)
+
+
+## STAR JOBS (games/sky_bots/stars.gd): every island built has a star job on every machine, shown on the HUD; the
+## host saves and reports it. SKY_STAR=quick: the bots really beat the clock (the par is fair, not just on paper).
+## SKY_STAR=pound: ground pounds count, a TV machine's too (its robots' stats reach the host). A networked VR host
+## counts the TV machines' robots' jumps (they used to be lost: HOT STREAK never saw their falls).
+func _star_checks(mode: String, cleared: bool) -> void:
+	var jobs: Array = kit.seen_values("star").filter(func(v: Variant) -> bool: return v is Dictionary and not (v as Dictionary).is_empty())
+	kit.assert_true(not jobs.is_empty(), "%s: an island had a star job" % mode)
+	for j in jobs:
+		kit.assert_true(Stars.KINDS.has(String(j.get("k", ""))) and int(j.get("n", 0)) > 0, "%s: a real star job %s" % [mode, str(j)])
+	if main.vr_rig == null:
+		kit.assert_true(star_hud_seen, "%s: the star job shows on the HUD" % mode)
+	if mode == "client" or short or not cleared:
+		return
+	kit.assert_true(not star_runs.is_empty() and String(star_runs[0][3]) != "", "%s: the clear reported its star job (%s)" % [mode, str(star_runs)])
+	var forced := OS.get_environment("SKY_STAR")
+	if forced in ["quick", "pound"]:
+		for sr in star_runs:
+			kit.assert_true(bool(sr[4]), "%s: the %s star job was done on island %d (%.1f s, %d)" % [mode, forced, int(sr[0]), float(sr[1]), int(sr[2])])
+		kit.assert_true(Stars.total(main.save.data.stars) > 0 or int(main.save.data.day_stars) > 0, "%s: a star was saved" % mode)
+	if mode == "host" and main.vr_rig != null and main._people() > 0:
+		kit.assert_true(int(main.last_run.get("jumps", 0)) > 0, "host: the TV machines' robots' jumps were counted (%s)" % str(main.last_run.get("jumps", 0)))
 
 
 func _saw_lift() -> bool:

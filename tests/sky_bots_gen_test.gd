@@ -17,6 +17,7 @@ const G := preload("res://games/sky_bots/levelgen.gd")
 const Seeded := preload("res://core/seeded.gd")
 const TestTime := preload("res://tests/test_time.gd")
 const HotStreak := preload("res://core/hot_streak.gd")
+const Stars := preload("res://games/sky_bots/stars.gd")
 
 var fails := 0
 
@@ -115,6 +116,7 @@ func _initialize() -> void:
 	print("sky bots gen: %d islands checked, worst %.1f ms per island" % [total, worst_ms])
 	_expect(worst_ms < 60.0, "an island generates + checks in under 60 ms here (%.1f ms)" % worst_ms)
 	_hot_streak(maxi(4, n / 4))
+	_star_jobs(maxi(6, n / 4))
 	print("SKY BOTS GEN: %s" % ("PASS" if fails == 0 else "FAIL (%d)" % fails))
 	quit(1 if fails > 0 else 0)
 
@@ -145,6 +147,70 @@ func _hot_streak(n: int) -> void:
 			_expect(var_to_str(G.generate({"i": island, "s": 31, "m": m, "h": 0})) == var_to_str(G.generate({"i": island, "s": 31, "m": m})),
 				"heat 0 = the island from before (%d %s)" % [island, m])
 	print("SKY BOTS GEN: hot streak %d heated islands checked" % checked)
+
+
+## STAR JOBS (stars.gd): on every island, mode and heat, and TODAY'S ISLAND over 400+ days, EVERY job the island
+## could get (any stars already won) is fair: what it asks for is there (and check() proves the robots reach every bolt,
+## box and grumble), the clock is at least PAR_MIN_K x the island's estimate; a first trip never gets the clock; the
+## pick is the same on every machine; a job with stars still to win only offers jobs not done yet; three stars an
+## island, 18 in all. The bot proves the clock can really be beaten (tests/sky_bots_bot.gd).
+func _star_jobs(n: int) -> void:
+	_expect(Stars.TOTAL == G.ISLANDS * Stars.PER_ISLAND, "18 stars = islands x 3")
+	_expect(Stars.count(31) == 3 and Stars.count(0) == 0 and Stars.count(5) == 2, "an island holds three stars")
+	_expect(Stars.total([31, 1, 3, 7, 31, 0, 0]) == 9, "TODAY'S ISLAND's bits never count in the 18")
+	for c in Stars.CHEERS:
+		_expect(Stars.cheer(c) != "" and Stars.cheer(c).length() <= 36, "a short cheer card at %d stars" % c)
+	var all_jobs := func(lv: Dictionary) -> Array:
+		var why: Array = []
+		var seen_k := {}
+		for bits in [0, 1, 2, 4, 8, 16, 3, 9, 24, 7, 31]:
+			var job := Stars.pick(lv, bits, int(lv.desc.s))
+			if job.is_empty():
+				why.append("no star job (bits %d)" % bits)
+				continue
+			seen_k[String(job.k)] = true
+			for x in Stars.problems(lv, job):
+				why.append("bits %d %s: %s" % [bits, String(job.k), str(x)])
+			if bits == 0 and String(job.k) == "quick":
+				why.append("a first trip got the clock")
+			if Stars.count(bits) < Stars.PER_ISLAND and bits & (1 << Stars.KINDS.find(String(job.k))) and bool(job.new):
+				why.append("a job already done offered as new (bits %d)" % bits)
+			if Stars.count(bits) >= Stars.PER_ISLAND and bool(job.new):
+				why.append("a full island offers a new star")
+			if var_to_str(Stars.pick(lv, bits, int(lv.desc.s))) != var_to_str(job):
+				why.append("the pick differs on another machine")
+		for k in Stars.KINDS:
+			if Stars.valid(lv, k) and Stars.problems(lv, {"k": k, "n": Stars.need(lv, k)}).size() > 0:
+				why.append("%s: %s" % [k, str(Stars.problems(lv, {"k": k, "n": Stars.need(lv, k)}))])
+		return why
+	var checked := 0
+	var pars := {}
+	for island in range(1, G.ISLANDS + 1):
+		for m in G.MODES:
+			for heat in range(0, HotStreak.cap(m) + 1):
+				var r := Seeded.validate(func(s: int) -> Dictionary: return G.generate({"i": island, "s": s, "m": m, "h": heat}),
+					all_jobs, n, 4242 + island * 1000 + heat, [0, 1], "STARS %d %s HEAT %d" % [island, m, heat])
+				checked += int(r.checked)
+				fails += (r.failures as Array).size()
+			var lv0 := G.generate({"i": island, "s": 9, "m": m})
+			pars["%d %s" % [island, m]] = Stars.par(lv0)
+	var rd := Seeded.validate_days(func(date: String) -> Dictionary: return G.generate(G.daily_desc("brave", date)), all_jobs, 400, "DAILY STARS")
+	checked += int(rd.checked)
+	fails += (rd.failures as Array).size()
+	# Every kind of job comes up, and a fresh island's next jobs walk through every kind.
+	var kinds_seen := {}
+	for s in 60:
+		var lv := G.generate({"i": 1 + s % G.ISLANDS, "s": 300 + s, "m": "brave"})
+		var bits := 0
+		for trip in 6:
+			var job := Stars.pick(lv, bits, 300 + s + trip)
+			kinds_seen[String(job.k)] = true
+			bits |= 1 << Stars.KINDS.find(String(job.k))
+	_expect(kinds_seen.size() == Stars.KINDS.size(), "every star job comes up (%s)" % str(kinds_seen.keys()))
+	# The clock: the family's clean islands took 35-48 s (2026-11-15); Meadow Hop's clock must sit in that range.
+	_expect(int(pars["1 brave"]) >= 35 and int(pars["1 brave"]) <= 60, "Meadow Hop's brave clock is near the family's clean times (%s)" % str(pars))
+	_expect(int(pars["1 gentle"]) > int(pars["1 brave"]), "gentle gives more time than brave (%s)" % str(pars))
+	print("SKY BOTS GEN: star jobs on %d islands checked, clocks %s" % [checked, str(pars)])
 
 
 func _expect(ok: bool, what: String) -> void:
