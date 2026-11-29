@@ -9,8 +9,14 @@ avahi-browse -rtp _steamos-devkit._tcp 2>/dev/null | awk -F';' '$1=="=" && $3=="
 while read -r host ip port <&3; do
   name=${host%-steamdeck}; name=${name%-steam-deck}; name=${name%-deck}
   alias="$name-deck"; [ "$host" = steamdeck ] && alias="steamdeck-$(echo "$ip" | tr . -)"
+  # A Deck renamed on the Deck itself ("dino" = nathanael-deck, 2026-11-29) is already paired: recognise it by MAC /
+  # ssh host key and keep its alias, never pair it again as a new "dino-deck".
+  if known=$(deck-addr --who "$ip" 2>/dev/null) && [ -n "$known" ]; then
+    [ "$known" != "$alias" ] && echo "$host ($ip) is $known, renamed on the Deck: keeping alias $known (deck-addr --check / --fix)"
+    alias=$known
+  fi
   if ! grep -q "^Host $alias\$" ~/.ssh/config 2>/dev/null; then
-    printf '\n# %s (devkit-paired %s by deck-pair): ssh %s\nHost %s\n    HostName %s.local\n    User deck\n    IdentityFile %s\n    ConnectTimeout 5\n    HostKeyAlias %s\n    StrictHostKeyChecking accept-new\n' \
+    printf '\n# %s (devkit-paired %s by deck-pair): ssh %s\nHost %s\n    HostName %s.local\n    ProxyCommand /home/deck/.local/bin/deck-addr --proxy %%n %%p  # finds the Deck by MAC / host key if its name changes\n    User deck\n    IdentityFile %s\n    ConnectTimeout 5\n    HostKeyAlias %s\n    StrictHostKeyChecking accept-new\n' \
       "$host" "$(date +%F)" "$alias" "$alias" "$host" "$KEY" "$host" >> ~/.ssh/config
     echo "added ssh alias $alias"
   fi
@@ -21,6 +27,7 @@ while read -r host ip port <&3; do
     ssh -o BatchMode=yes -o ConnectTimeout=5 "$alias" true 2>/dev/null || { echo "$host: not paired yet"; continue; }
     echo "paired $host"
   fi
+  deck-addr --learn "$alias" >/dev/null 2>&1   # hostname + MACs, so a later rename doesn't make it look offline
   if ! grep -qx "$alias" "$LIST"; then
     echo "$alias" >> "$LIST"; echo "added $alias to the deploy list"
   fi

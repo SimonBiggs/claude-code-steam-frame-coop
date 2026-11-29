@@ -153,6 +153,8 @@ def install(deck, now=False):
     hn = sh(deck, "cat /etc/hostname").stdout.strip()
     if hn:
         save_hostname(deck, hn)
+    # its hostname + MACs for deck-addr (ssh ProxyCommand): a later rename on the Deck must not make it look offline
+    subprocess.run([f"{HOME}/.local/bin/deck-addr", "--learn", deck], capture_output=True, timeout=60)
     kick(deck)
     with open(f"{STATE}/installed", "a") as f:
         f.write(f"{time.strftime('%F %T')} {deck}\n")
@@ -374,6 +376,14 @@ def status():
     print(fmt(["-" * x for x in w] + ["-" * 12]))
     for r in rows:
         print(fmt(r))
+    # Deck renamed on the Deck itself (nathanael-deck -> "dino", 2026-11-29: looked offline for two weeks). deck-addr
+    # still connects by MAC / host key; this says so and how to point the ssh config at the new name.
+    try:
+        issues = json.loads(subprocess.run([f"{HOME}/.local/bin/deck-addr", "--check", "--json"], capture_output=True, text=True, timeout=60).stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        issues = [{"what": f"deck-addr --check failed: {e}", "fix": "run it by hand"}]
+    for i in issues:
+        print(f"⚠ {i['what']}\n    fix: {i['fix']}")
 
 
 # ---------------- watch ----------------

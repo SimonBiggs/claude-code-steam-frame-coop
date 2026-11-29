@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""deck-addr: find a family Steam Deck on the LAN even after its hostname changed.
+
+2026-11-29: a kid renamed nathanael-deck to "dino" on the Deck itself, so nathanael-deck.local stopped resolving and
+family-link / duo-catch-up showed it offline for two weeks while it sat on the Wi-Fi. The fix is that every Deck's ssh
+alias connects through this (ProxyCommand), which tries, in order:
+  1. the ssh config HostName (mDNS, e.g. dino.local) and the hostname the Deck last reported (avahi, 1.5 s);
+  2. the Deck's known MAC addresses (f8:54:...) in the neighbour table, then its last IP (ping + MAC check), then
+     every Deck advertising _steamos-devkit (pinged, MAC checked);
+  3. no MAC known: every devkit-advertising Deck's ssh host key vs known_hosts for the alias's HostKeyAlias (a
+     renamed Deck keeps its host key). Found by MAC/host key = the name drifted: logged, flagged
+     by `deck-addr --check` (family-link status + dev.debt), fixed with `deck-addr --fix ALIAS`.
+The ssh host key check (HostKeyAlias) still guards against a wrong device answering on that IP.
+Kids pick their Deck's name: never rename a Deck back without asking; point the ssh config at the new name instead.
+
+  deck-addr ALIAS               print the Deck's IP (exit 1 if not found)
+  deck-addr --proxy ALIAS PORT  ssh ProxyCommand (ProxyCommand ~/.local/bin/deck-addr --proxy %n %p)
+  deck-addr --learn ALIAS|all   ssh in and record the Deck's hostname + MAC addresses (deck-pair/family-link run it)
+  deck-addr --check [--json]    every Deck: name drift (configured name dead, MAC on the network), MACs unknown
+  deck-addr --who IP            which paired Deck alias is at IP (by MAC, else ssh host key); empty if none
+  deck-addr --add-mac ALIAS MAC record a MAC by hand (e.g. read off the router or `ip neigh`)
+  deck-addr --fix ALIAS         set ~/.ssh/config HostName to the name the Deck advertises now (backup kept)
+Data: ~/.config/duo-arena/deck-ids.json {alias: {hostname, macs, ip, seen, advertised}} (also read by play-record and
+dev.debt to map a Deck's hostname, e.g. "dino", to its alias). Log: ~/.cache/family-link/deck-addr.log.
+"""
+import fcntl, json, os, re, shutil, socket, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+IDS = f"{HOME}/.config/duo-arena/deck-ids.json"
+DECKS_FILE = f"{HOME}/.config/duo-arena/decks"
+STATE = f"{HOME}/.cache/family-link"
+BROWSE_CACHE = f"{STATE}/devkit-browse.json"
+LOG = f"{STATE}/deck-addr.log"
+SSH_CONFIG = f"{HOME}/.ssh/config"
+SELF = os.path.realpath(__file__)
+
+
+def log(msg):
+    os.makedirs(STATE, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%FT%T')} {msg}\n")
+
+
+def load():
+    try:
+        return json.load(open(IDS))
+    except (OSError, ValueError):
+        return {}
+
+
+def update(alias, **kv):
+    """Merge fields into one Deck's record under a lock (several ssh calls can run at once)."""
+    os.makedirs(os.path.dirname(IDS), exist_ok=True)
+    with open(IDS + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        d = load()
+        rec = d.setdefault(alias, {})
+        for k, v in kv.items():
+            if k == "macs":
+                rec["macs"] = sorted(set(rec.get("macs", [])) | set(v))
+            else:
+                rec[k] = v
+        tmp = IDS + ".tmp"
+        json.dump(d, open(tmp, "w"), indent=1, sort_keys=True)
+        os.replace(tmp, IDS)
+
+
+def decks():
+    try:
+        return [l.strip() for l in open(DECKS_FILE) if l.strip()]
+    except OSError:
+        return []
+
+
+def configured_name(alias):
+    r = subprocess.run(["ssh", "-G", alias], capture_output=True, text=True)
+    m = re.search(r"^hostname (\S+)$", r.stdout, re.M)
+    return m.group(1) if m else alias
+
+
+def is_ip(s):
+    return re.fullmatch(r"\d+\.\d+\.\d+\.\d+", s or "") is not None
+
+
+def mdns(names, timeout=1.5):
+    """name.local -> IPv4 for every name at once (avahi; nss mdns takes 3-5 s even when it works)."""
+    names = [n for n in dict.fromkeys(names) if n]
+    out = {n: n for n in names if is_ip(n)}
+    procs = {n: subprocess.Popen(["avahi-resolve-host-name", "-4", n], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+             for n in names if n not in out and shutil.which("avahi-resolve-host-name")}
+    end = time.time() + timeout
+    for n, p in procs.items():
+        try:
+            o, _ = p.communicate(timeout=max(0.05, end - time.time()))
+            m = re.search(r"\s(\d+\.\d+\.\d+\.\d+)\s*$", o or "")
+            if m:
+                out[n] = m.group(1)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    return out
+
+
+def neigh():
+    """ip -> mac from the kernel neighbour table (usable entries only)."""
+    r = subprocess.run(["ip", "-4", "neigh"], capture_output=True, text=True)
+    out = {}
+    for line in r.stdout.splitlines():
+        m = re.match(r"(\S+) dev \S+ lladdr (\S+) (\S+)", line)
+        if m and m.group(3) not in ("FAILED", "INCOMPLETE"):
+            out[m.group(1)] = m.group(2).lower()
+    return out
+
+
+def ping_all(ips):
+    ps = [subprocess.Popen(["ping", "-c1", "-W1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for ip in dict.fromkeys(ips) if ip]
+    for p in ps:
+        p.wait()
+
+
+def tcp_ok(ip, port=22, t=1.5):
+    try:
+        socket.create_connection((ip, port), timeout=t).close()
+        return True
+    except OSError:
+        return False
+
+
+def browse(max_age=60):
+    """Every Deck advertising the SteamOS devkit service: [(name, ip)], cached for a minute."""
+    try:
+        c = json.load(open(BROWSE_CACHE))
+        if time.time() - c["t"] < max_age:
+            return c["list"]
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        r = subprocess.run(["avahi-browse", "-rtp", "_steamos-devkit._tcp"], capture_output=True, text=True, timeout=3)
+        o = r.stdout
+    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        o = e.stdout.decode() if isinstance(e, subprocess.TimeoutExpired) and e.stdout else ""
+    lst = sorted({(f[3], f[7]) for f in (l.split(";") for l in o.splitlines()) if len(f) > 7 and f[0] == "=" and f[2] == "IPv4"})
+    os.makedirs(STATE, exist_ok=True)
+    json.dump({"t": time.time(), "list": lst}, open(BROWSE_CACHE, "w"))
+    return [list(x) for x in lst]
+
+
+def by_mac(rec):
+    """IP of a Deck with one of rec's MACs on the network, or None."""
+    macs = set(rec.get("macs", []))
+    if not macs:
+        return None
+    find = lambda nb: next((ip for ip, mac in nb.items() if mac in macs), None)
+    ip = find(neigh())
+    if ip:
+        return ip
+    ping_all([rec.get("ip")])
+    ip = find(neigh())
+    if ip:
+        return ip
+    ping_all([a for _, a in browse()])
+    return find(neigh())
+
+
+def ssh_opt(alias, key):
+    r = subprocess.run(["ssh", "-G", alias], capture_output=True, text=True)
+    m = re.search(rf"^{key} (.+)$", r.stdout, re.M)
+    return m.group(1).strip() if m else None
+
+
+def by_hostkey(alias, skip=()):
+    """IP of a devkit-advertising Deck whose ssh host key is the one known_hosts has for this alias (HostKeyAlias).
+    Works with no MAC recorded: a renamed Deck keeps its host key. ssh-keyscan results are cached 5 min per IP."""
+    hka = ssh_opt(alias, "hostkeyalias") or alias
+    r = subprocess.run(["ssh-keygen", "-F", hka], capture_output=True, text=True)
+    known = {tuple(l.split()[1:3]) for l in r.stdout.splitlines() if l and not l.startswith("#") and len(l.split()) >= 3}
+    if not known:
+        return None
+    cache_f = f"{STATE}/hostkey-scan.json"
+    try:
+        cache = json.load(open(cache_f))
+    except (OSError, ValueError):
+        cache = {}
+    ips = [a for _, a in browse() if a not in skip]
+    todo = [ip for ip in ips if time.time() - cache.get(ip, {}).get("t", 0) > 300]
+    procs = {ip: subprocess.Popen(["ssh-keyscan", "-T", "2", ip], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for ip in todo}
+    for ip, p in procs.items():
+        try:
+            o, _ = p.communicate(timeout=4)
+        except subprocess.TimeoutExpired:
+            p.kill(); o = ""
+        cache[ip] = {"t": time.time(), "keys": [l.split()[1:3] for l in o.splitlines() if len(l.split()) >= 3]}
+    if procs:
+        os.makedirs(STATE, exist_ok=True)
+        json.dump(cache, open(cache_f, "w"))
+    return next((ip for ip in ips if known & {tuple(k) for k in cache.get(ip, {}).get("keys", [])}), None)
+
+
+def resolve(alias, quiet=False):
+    """(ip, how, configured) — how is 'name', 'reported-name' or 'mac'."""
+    rec = load().get(alias, {})
+    conf = configured_name(alias)
+    rep = rec.get("hostname") and rec["hostname"] + ".local"
+    adv = rec.get("advertised") and rec["advertised"] + ".local"
+    r = mdns([conf, rep, adv])
+    if r.get(conf):
+        return r[conf], "name", conf
+    for n in (rep, adv):
+        if n and r.get(n):
+            return r[n], "reported-name", conf
+    ip = by_mac(rec)
+    if ip:
+        return ip, "mac", conf
+    ip = by_hostkey(alias, skip=set(r.values()))
+    if ip:
+        mac = neigh().get(ip)
+        if mac:   # host key verified it is this Deck: its MAC is now known too
+            update(alias, macs=[mac])
+        return ip, "host key", conf
+    return None, None, conf
+
+
+def note_found(alias, ip, how, conf):
+    rec = load().get(alias, {})
+    kv = {"ip": ip, "seen": int(time.time())}
+    if how != "name":
+        names = [n for n, a in browse(max_age=300) if a == ip]
+        if names:
+            kv["advertised"] = names[0]
+        last = rec.get("drift_logged", 0)
+        if time.time() - last > 3600:
+            log(f"DRIFT {alias}: configured name {conf} does not resolve; found it by {how} at {ip}"
+                f" (advertises as {names[0] if names else '?'}). Fix: deck-addr --fix {alias}")
+            kv["drift_logged"] = int(time.time())
+    update(alias, **kv)
+    # MACs unknown yet: learn them in the background (at most once an hour), so a future rename is survivable.
+    if not rec.get("macs") and time.time() - rec.get("learn_tried", 0) > 3600:
+        update(alias, learn_tried=int(time.time()))
+        subprocess.Popen([SELF, "--learn", alias], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+LEARN = r'''cat /etc/hostname; for i in /sys/class/net/*; do n=${i##*/}; [ "$n" = lo ] || [ ! -e "$i/device" ] && continue; echo "MAC $n $(cat "$i/address")"; done'''
+
+
+def learn(alias):
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias, LEARN], capture_output=True, text=True, timeout=40)
+    if r.returncode != 0:
+        print(f"{alias}: offline/unreachable, nothing learned", file=sys.stderr)
+        return 1
+    lines = r.stdout.splitlines()
+    hn = lines[0].strip() if lines else ""
+    macs = [l.split()[2].lower() for l in lines[1:] if l.startswith("MAC ") and len(l.split()) == 3]
+    old = load().get(alias, {})
+    update(alias, hostname=hn, macs=macs, learned=int(time.time()))
+    if old.get("hostname") and old["hostname"] != hn:
+        log(f"RENAMED {alias}: hostname {old['hostname']} -> {hn}")
+    print(f"{alias}: hostname {hn}, MACs {', '.join(macs) or 'none'}")
+    return 0
+
+
+def known_hostkeys(alias):
+    hka = ssh_opt(alias, "hostkeyalias") or alias
+    r = subprocess.run(["ssh-keygen", "-F", hka], capture_output=True, text=True)
+    return [l for l in r.stdout.splitlines() if l and not l.startswith("#")]
+
+
+def queue_learn(alias):
+    job = f"{HOME}/.cache/duo-pending-cmds/{alias}-deck-addr-learn.sh"
+    if not os.path.exists(job):
+        os.makedirs(os.path.dirname(job), exist_ok=True)
+        open(job, "w").write(f"#!/bin/bash\n# One-off (duo-catch-up): record {alias}'s hostname + MAC addresses for deck-addr (queued by deck-addr --check {time.strftime('%F')}).\nexec {HOME}/.local/bin/deck-addr --learn {alias}\n")
+        os.chmod(job, 0o755)
+
+
+def check_one(alias, ids):
+    out = []
+    rec = ids.get(alias, {})
+    conf = configured_name(alias)
+    if "deck-addr --proxy" not in (ssh_opt(alias, "proxycommand") or ""):
+        out.append({"kind": "deck-no-proxy", "deck": alias,
+                    "what": f"{alias}: its ~/.ssh/config entry has no 'ProxyCommand ~/.local/bin/deck-addr --proxy %n %p', so a rename on the Deck makes it look offline",
+                    "fix": f"add that ProxyCommand line under 'Host {alias}' (deck-pair writes it for new Decks)"})
+    if not mdns([conf]).get(conf):
+        ip = by_mac(rec)
+        how = "MAC"
+        if not ip:
+            ip, how = by_hostkey(alias), "ssh host key"
+        if ip:
+            names = [n for n, a in browse() if a == ip]
+            adv = names[0] if names else rec.get("advertised") or rec.get("hostname") or "?"
+            out.append({"kind": "deck-name-drift", "deck": alias,
+                        "what": f"{alias}: configured name {conf} does not resolve, but its {how} is on the network at {ip} "
+                                f"(the Deck now calls itself '{adv}'; ssh still works through deck-addr)",
+                        "fix": f"deck-addr --fix {alias}   (points ~/.ssh/config at {adv}.local; don't rename the kid's Deck back without asking)"})
+    if not rec.get("macs"):
+        queue_learn(alias)   # MACs are learned quietly when it's next online; host keys already cover a rename
+        if not known_hostkeys(alias):
+            out.append({"kind": "deck-unidentifiable", "deck": alias,
+                        "what": f"{alias}: no MAC and no known ssh host key recorded, so a hostname change would make it look offline",
+                        "fix": f"deck-addr --learn {alias} (queued for when it's online), or deck-addr --add-mac {alias} MAC"})
+    return out
+
+
+def check():
+    """Problems per Deck: name drift (configured name dead, but its MAC / host key is on the network) and Decks that
+    could not be recognised after a rename (no MAC and no host key known). Decks are checked in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+    ids = load()
+    browse()   # one shared, cached scan
+    with ThreadPoolExecutor(8) as ex:
+        return [i for lst in ex.map(lambda a: check_one(a, ids), decks()) for i in lst]
+
+
+def fix(alias):
+    rec = load().get(alias, {})
+    ip, how, conf = resolve(alias)
+    if not ip:
+        print(f"{alias}: not on the network now, nothing to fix", file=sys.stderr)
+        return 1
+    names = [n for n, a in browse(max_age=0) if a == ip]
+    new = (names[0] if names else rec.get("hostname")) or ""
+    if not new or (new + ".local") == conf:
+        print(f"{alias}: configured name {conf} already right" if new else f"{alias}: can't tell its new name")
+        return 0 if new else 1
+    if not mdns([new + ".local"]).get(new + ".local"):
+        print(f"{alias}: {new}.local doesn't resolve either; not changing ssh config", file=sys.stderr)
+        return 1
+    txt = open(SSH_CONFIG).read()
+    m = re.search(rf"(^Host {re.escape(alias)}\n(?:[ \t]+.*\n?)*?[ \t]+HostName[ \t]+)(\S+)([^\n]*)", txt, re.M)
+    if not m:
+        print(f"{alias}: no HostName line in {SSH_CONFIG}", file=sys.stderr)
+        return 1
+    shutil.copy2(SSH_CONFIG, f"{SSH_CONFIG}.bak-deck-addr-{time.strftime('%Y%m%d-%H%M%S')}")
+    txt = txt[:m.start()] + m.group(1) + f"{new}.local  # renamed on the Deck ({conf} before, {time.strftime('%F')}; deck-addr --fix)" + txt[m.end():]
+    open(SSH_CONFIG, "w").write(txt)
+    update(alias, advertised=new)
+    log(f"FIXED {alias}: ssh HostName {conf} -> {new}.local")
+    print(f"{alias}: ssh HostName {conf} -> {new}.local")
+    return 0
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if a[0] == "--proxy":
+        alias, port = a[1], a[2]
+        ip, how, conf = resolve(alias)
+        if not ip:
+            print(f"deck-addr: {alias} not found on the network ({conf} doesn't resolve, no known MAC seen): asleep/offline?", file=sys.stderr)
+            return 255
+        note_found(alias, ip, how, conf)
+        if how != "name":
+            print(f"deck-addr: {alias}: {conf} doesn't resolve, connecting by {how} to {ip} (deck-addr --check)", file=sys.stderr)
+        os.execvp("socat", ["socat", "STDIO", f"TCP:{ip}:{port},connect-timeout=5"])
+    if a[0] == "--learn":
+        targets = decks() if a[1:] == ["all"] else a[1:]
+        return max([learn(t) for t in targets] or [0])
+    if a[0] == "--check":
+        issues = check()
+        if "--json" in a:
+            print(json.dumps(issues))
+        else:
+            for i in issues:
+                print(f"⚠ {i['what']}\n    fix: {i['fix']}")
+            if not issues:
+                print("all Decks: names resolve (or they are offline) and each can be recognised after a rename")
+        return 1 if any(i["kind"] == "deck-name-drift" for i in issues) else 0
+    if a[0] == "--who":
+        ip = a[1]
+        ping_all([ip])
+        mac = neigh().get(ip)
+        ids = load()
+        hit = next((al for al, r in ids.items() if mac and mac in r.get("macs", [])), None)
+        if not hit:
+            o = subprocess.run(["ssh-keyscan", "-T", "2", ip], capture_output=True, text=True).stdout
+            keys = {tuple(l.split()[1:3]) for l in o.splitlines() if len(l.split()) >= 3}
+            hit = next((al for al in decks() if keys & {tuple(l.split()[1:3]) for l in known_hostkeys(al)}), None)
+        if hit:
+            print(hit)
+        return 0 if hit else 1
+    if a[0] == "--add-mac":
+        mac = a[2].lower()
+        if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+            print(f"not a MAC: {a[2]}", file=sys.stderr)
+            return 2
+        update(a[1], macs=[mac])
+        print(f"{a[1]}: MACs {', '.join(load()[a[1]]['macs'])}")
+        return 0
+    if a[0] == "--fix":
+        return fix(a[1])
+    ip, how, conf = resolve(a[0])
+    if not ip:
+        print(f"{a[0]}: not found", file=sys.stderr)
+        return 1
+    if how != "name":
+        print(f"{a[0]}: {conf} doesn't resolve, found by {how}", file=sys.stderr)
+    print(ip)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

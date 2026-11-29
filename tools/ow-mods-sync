@@ -47,7 +47,9 @@ MD5=$(md5sum "$G/OuterWilds_Data/Managed/Assembly-CSharp.dll" | cut -d' ' -f1)
 BUILD=$(sed -n 's/.*"buildid"[[:space:]]*"\([0-9]*\)".*/\1/p' "$ACF")
 FVER=$(flatpak info $APP 2>/dev/null | sed -n 's/^ *Version: //p'); FCOMMIT=$(flatpak info $APP 2>/dev/null | sed -n 's/^ *Commit: //p')
 MODS() { for m in "$1"/*/; do printf '%s %s %s\n' "$(basename "$m")" "$(jq -r .version "$m/manifest.json" 2>/dev/null)" "$(jq -r .enabled "$m/config.json" 2>/dev/null)"; done; }
-LMODS=$(MODS "$DATA/OuterWildsModManager/OWML/Mods")
+# the two machines can list folders in a different order (locale / case), so both sides are sorted the same way
+msort() { LC_ALL=C sort; }
+LMODS=$(MODS "$DATA/OuterWildsModManager/OWML/Mods" | msort)
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 "$D")
 if ! "${SSH[@]}" true 2>/dev/null; then say "offline"; queue; exit 1; fi
 say "online; reference: build $BUILD, Assembly-CSharp.dll $MD5, Mod Manager ${FVER:-?} ${FCOMMIT:0:12}"
@@ -68,15 +70,18 @@ elif [ "$RS" != 4 ] || [ "$RB" != "$BUILD" ]; then
   GAMEOK=4
 fi
 RP="--rsync-path=ionice -c3 nice -n19 rsync"
+# rsync_retry = tools/rsync-retry (installed in ~/.local/bin): retries rsync exit 23/24 (files vanished mid-copy,
+# e.g. a mod's temp file .qsb_skins.XXXX while Outer Wilds runs here).
+rsync_retry() { "$HOME/.local/bin/rsync-retry" "$@"; }
 # --- 2. OWML folder + Mod Manager settings (game-independent) ---
 "${SSH[@]}" "mkdir -p '$DATA/OuterWildsModManager' '$DATA/ow-mod-man'" || { loud "ssh mkdir failed"; exit 1; }
-rsync -a --delete "$RP" --exclude Logs "$DATA/OuterWildsModManager/OWML" "$D:$DATA/OuterWildsModManager/" \
+rsync_retry -a --delete "$RP" --exclude Logs "$DATA/OuterWildsModManager/OWML" "$D:$DATA/OuterWildsModManager/" \
   || { loud "rsync of the OWML folder failed"; queue; exit 1; }
-rsync -a "$RP" --exclude logs "$DATA/ow-mod-man/" "$D:$DATA/ow-mod-man/" || { loud "rsync of the Mod Manager settings failed"; queue; exit 1; }
+rsync_retry -a "$RP" --exclude logs "$DATA/ow-mod-man/" "$D:$DATA/ow-mod-man/" || { loud "rsync of the Mod Manager settings failed"; queue; exit 1; }
 say "OWML folder + Mod Manager settings copied"
 # --- 3. the patched game (same as abigail-deck) ---
 if [ $GAMEOK = 1 ]; then
-  n=$(cd "$G" && rsync -acs "$RP" --exclude 'OuterWilds_Data/StreamingAssets' --out-format='%n' ./ "$D:$RG/" | wc -l) \
+  n=$(cd "$G" && rsync_retry -acs "$RP" --exclude 'OuterWilds_Data/StreamingAssets' --out-format='%n' ./ "$D:$RG/" | wc -l) \
     || { loud "rsync of the game folder failed"; queue; exit 1; }
   say "game folder synced to '$RG' ($n files changed)"
 fi
@@ -122,7 +127,7 @@ EOF
 )
 echo "$out" | grep -v '^MOD ' | sed "s/^/  $D: /"
 rc=0
-RMODS=$(echo "$out" | sed -n 's/^MOD //p')
+RMODS=$(echo "$out" | sed -n 's/^MOD //p' | msort)
 if [ "$RMODS" = "$LMODS" ]; then say "verify: mod list matches ($(echo "$LMODS" | wc -l) mods, versions + enabled)"
 else loud "verify FAILED: mod list differs:"; diff <(echo "$LMODS") <(echo "$RMODS") >&2; rc=5; fi
 [ "$(echo "$out" | sed -n 's/^AUTODEPS=//p')" = true ] || { loud "verify FAILED: Mod Manager autoEnableDeps is not true"; rc=5; }

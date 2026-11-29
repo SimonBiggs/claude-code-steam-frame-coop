@@ -1,0 +1,13 @@
+#!/bin/bash
+# rsync-retry ARGS...: rsync, retried (3 tries, 5 s apart) on its transient exit codes 23 (partial transfer: a file
+# vanished or changed between listing and copying, e.g. a mod's temp file .qsb_skins.XXXX) and 24 (source files
+# vanished). Use it whenever the SOURCE can be written while copying (game mod folders, saves, logs). Any other code
+# is returned at once. Same arguments, output and exit codes as rsync.
+for i in 1 2 3; do
+  rsync "$@"; rc=$?
+  case $rc in
+    23|24) [ $i -lt 3 ] && { echo "[$(date +%FT%T)] rsync-retry: rsync exit $rc (files changed/vanished while copying), retry $i/2 in 5 s" >&2; sleep 5; } ;;
+    *) exit $rc ;;
+  esac
+done
+exit $rc

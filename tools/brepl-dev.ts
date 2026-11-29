@@ -618,7 +618,10 @@ export async function debt() {
     // checks-ins under meta.apps[slug]). Receiver names are host names (samuel-steamdeck); play-record's are aliases.
     {
       const now = Date.now() / 1000, ARCADE_PUSH = Date.parse("2026-11-11T12:00:00") / 1000;
-      const alias = (h: string) => h === "steammachine" ? "tv" : h.endsWith("-steamdeck") ? h.slice(0, -10) + "-deck" : h;
+      // Hostnames can be anything a kid types on the Deck ("dino" = nathanael-deck): deck-addr's deck-ids.json maps them.
+      const ids = JSON.parse(await readFile(join(HOME, ".config/duo-arena/deck-ids.json"), "utf8").catch(() => "{}"));
+      const byHost: Record<string, string> = Object.fromEntries(Object.entries(ids).filter(([, r]: any) => r.hostname).map(([a, r]: any) => [r.hostname, a]));
+      const alias = (h: string) => h === "steammachine" ? "tv" : byHost[h] ?? (h.endsWith("-steamdeck") ? h.slice(0, -10) + "-deck" : h);
       const metas: Record<string, any> = {};
       for (const f of await readdir(TELEMETRY_STORE).catch(() => [] as string[])) {
         if (!f.endsWith(".meta.json") || f.startsWith("lan-test-")) continue;
@@ -706,6 +709,14 @@ export async function debt() {
       issues.push({ kind: "device-behind", what: `${dir.endsWith("cmds") ? "one-off job" : "deploy"} ${f} waiting ${Math.floor((now - st.mtimeMs) / DAY)} days (${up ? "device ONLINE: the job keeps failing or waits for its moment" : "device offline"})`,
         fix: up ? `read the job/marker and run it by hand to see why it fails (one-off jobs may wait on purpose, e.g. for Steam to close); journalctl --user -u duo-catch-up` : "switch the device on with Developer Mode (duo-catch-up delivers it within 2 min); delete the marker if the device is gone" });
     }
+  // A Deck renamed on the Deck itself (nathanael-deck -> "dino", 2026-11-29) looked "offline" for two weeks. deck-addr
+  // (every Deck's ssh ProxyCommand) still finds it by MAC / ssh host key; this flags the stale name in ~/.ssh/config.
+  {
+    let dl: any[] = [];
+    try { dl = JSON.parse((await sh(`${HOME}/.local/bin/deck-addr --check --json 2>/dev/null`)).out || "[]"); }
+    catch (e) { dl = [{ kind: "deck-name-drift", what: `deck-addr --check failed: ${e}`, fix: "run deck-addr --check by hand" }]; }
+    for (const i of dl) issues.push({ kind: i.kind, what: i.what, fix: i.fix });
+  }
   // Test leftovers in /tmp (multibot prunes its own runs after 2 days; this catches anything else that piles up).
   const tmpOld = (await sh("find /tmp -maxdepth 1 \\( -name 'multibot-*' -o -name 'leak-*.log' -o -name 'godot-test-*' \\) -mmin +4320 | wc -l")).out;
   if (+tmpOld > 0) issues.push({ kind: "tmp-pileup", what: `${tmpOld} test leftovers older than 3 days in /tmp`, fix: "find /tmp -maxdepth 1 \\( -name 'multibot-*' -o -name 'leak-*.log' \\) -mmin +4320 -exec rm -rf {} +" });
