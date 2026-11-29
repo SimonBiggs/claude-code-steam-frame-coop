@@ -223,16 +223,17 @@ static func rainbow(sp: Dictionary) -> bool:
 
 ## The look of a spark: a little glowing flame with a bright heart (cached).
 static func mesh(kind: int) -> ArrayMesh:
-	return ResCache.get_or_make("dd_spark_%d_v1" % kind, func() -> Resource: return _build(kind)) as ArrayMesh
+	return ResCache.get_or_make("dd_spark_%d_v2" % kind, func() -> Resource: return _build(kind)) as ArrayMesh
 
 
 static func _build(kind: int) -> ArrayMesh:
 	var col: Color = LIST[kind - BASE]["color"]
 	var b := MeshKit.Builder.new()
-	b.sphere(0.17, MeshKit.at(Vector3(0, 0.0, 0)), col, 12, true)
-	b.cone(0.15, 0.34, MeshKit.at(Vector3(0, 0.22, 0)), col, 10, true)
-	b.sphere(0.08, MeshKit.at(Vector3(0, 0.02, 0.1)), col.lightened(0.6), 8, true)
+	var k0 := 1.35  # (big enough to follow from the TV camera across the camp)
+	b.sphere(0.17 * k0, MeshKit.at(Vector3(0, 0.0, 0)), col, 12, true)
+	b.cone(0.15 * k0, 0.34 * k0, MeshKit.at(Vector3(0, 0.22 * k0, 0)), col, 10, true)
+	b.sphere(0.08 * k0, MeshKit.at(Vector3(0, 0.02, 0.1 * k0)), col.lightened(0.6), 8, true)
 	for k in 4:
 		var a := TAU * k / 4.0 + 0.4
-		b.sphere(0.04, MeshKit.at(Vector3(cos(a) * 0.26, 0.1 + 0.08 * (k % 2), sin(a) * 0.26)), col.lightened(0.4), 6, true)
+		b.sphere(0.04 * k0, MeshKit.at(Vector3(cos(a) * 0.26, 0.1 + 0.08 * (k % 2), sin(a) * 0.26) * k0), col.lightened(0.4), 6, true)
 	return b.build()
