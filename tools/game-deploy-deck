@@ -1,0 +1,175 @@
+#!/bin/bash
+# game-deploy-deck PROJECT_DIR "Title" [ALIAS...]: put a standalone Godot game on the family's Steam Decks.
+#   e.g. game-deploy-deck ~/GodotProjects/jump-platformer "Sprout Hop"
+# On each Deck: ~/Games/<Slug>/{game/, run.sh, <slug>.desktop}, a launcher in the app menu + on the Desktop, and a
+# non-Steam shortcut in the Steam library (Gaming Mode). It never starts the game. Godot = the arcade's ~/DuoArena/godot
+# (same 4.7 build); a Deck without the arcade gets its own copy. The game's gdev bridge hot-reloads code on redeploy.
+# Offline Decks: a one-off job in ~/.cache/duo-pending-cmds/ (run by duo-catch-up every 2 min) redoes this once the
+# Deck is back. The Steam shortcut waits while a game is running there (adding it can pop Steam up), same job retries.
+# Steam art: if the game has art/{grid,portrait,hero,logo,icon}.png (e.g. rendered by its tools/cover_art.tscn), they
+# are copied into userdata/<user>/config/grid/ as <appid>.png, <appid>p.png, <appid>_hero.png, <appid>_logo.png and
+# <appid>_icon.png for every Steam user whose shortcuts.vdf has this game's shortcut (Exe = Games/<Slug>/run.sh, or
+# a wrapper script that runs it). The appid is read from shortcuts.vdf (Steam picks it when steamos-add-to-steam
+# adds the shortcut; it is not the old crc32 formula). Only files are written: Steam is never restarted.
+# game-deploy-deck --selftest checks the shortcuts.vdf reader and the art matching on a made-up library.
+# Decks = arguments, or ~/.config/duo-arena/decks.
+set -u
+# Python run ON THE DECK (args: SLUG ART_DIR [STEAM_ROOT]): copy the game's art into each matching Steam user's grid
+# folder. Prints "art <user> <appid> <files written>" per shortcut found, "art-none" when there is no shortcut yet.
+read -r -d '' ART_PY <<'PY'
+import filecmp, glob, os, shutil, struct, sys
+slug, art = sys.argv[1], sys.argv[2]
+root = sys.argv[3] if len(sys.argv) > 3 else os.path.expanduser("~/.local/share/Steam")
+want = "Games/%s/run.sh" % slug
+def parse(b, i):
+    d = {}
+    while True:
+        t = b[i]; i += 1
+        if t == 8: return d, i
+        e = b.index(b"\0", i); k = b[i:e].decode("utf-8", "replace").lower(); i = e + 1
+        if t == 0: d[k], i = parse(b, i)
+        elif t == 1:
+            e = b.index(b"\0", i); d[k] = b[i:e].decode("utf-8", "replace"); i = e + 1
+        elif t == 2: d[k] = struct.unpack("<i", b[i:i + 4])[0]; i += 4
+        elif t == 7: d[k] = struct.unpack("<q", b[i:i + 8])[0]; i += 8
+        else: raise ValueError("vdf type %d" % t)
+def ours(exe):
+    exe = exe.strip().strip('"')
+    if want in exe: return True
+    try:  # a small wrapper script that runs our run.sh counts too
+        return os.path.getsize(exe) < 4096 and want in open(exe, errors="replace").read()
+    except OSError: return False
+names = {"grid.png": "%d.png", "portrait.png": "%dp.png", "hero.png": "%d_hero.png", "logo.png": "%d_logo.png", "icon.png": "%d_icon.png"}
+found = 0
+for f in sorted(glob.glob(os.path.join(root, "userdata/*/config/shortcuts.vdf"))):
+    user = f.split(os.sep)[-3]
+    try: lib, _ = parse(open(f, "rb").read(), 0)
+    except Exception as e: print("art-badvdf", user, e); continue
+    for s in lib.get("shortcuts", {}).values():
+        if not isinstance(s, dict) or not ours(s.get("exe", "")): continue
+        appid = s.get("appid", 0) & 0xffffffff
+        if not appid: print("art-noappid", user); continue
+        found += 1; grid = os.path.join(os.path.dirname(f), "grid"); os.makedirs(grid, exist_ok=True); n = 0
+        for src, pat in names.items():
+            a, b = os.path.join(art, src), os.path.join(grid, pat % appid)
+            if os.path.isfile(a) and not (os.path.isfile(b) and filecmp.cmp(a, b, shallow=False)):
+                shutil.copyfile(a, b + ".tmp"); os.replace(b + ".tmp", b); n += 1
+        print("art", user, appid, n)
+if not found: print("art-none")
+PY
+if [ "${1:-}" = --selftest ]; then  # made-up Steam library: our shortcut, a wrapper shortcut, someone else's game
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  mkdir -p "$t/art" "$t/Steam/userdata/111/config" "$t/Steam/userdata/222/config" "$t/home/Games/TestHop"
+  for n in grid portrait hero logo icon; do echo "$n" > "$t/art/$n.png"; done
+  printf '#!/bin/bash\nexec ~/Games/TestHop/run.sh "$@"\n' > "$t/wrap"
+  python3 - "$t" <<'PY'
+import struct, sys
+t = sys.argv[1]
+def s(k, v): return b"\x01" + k.encode() + b"\0" + v.encode() + b"\0"
+def i(k, v): return b"\x02" + k.encode() + b"\0" + struct.pack("<i", v)
+def lib(*cuts):
+    return b"\0shortcuts\0" + b"".join(b"\0" + str(n).encode() + b"\0" + c + b"\x00tags\0\x08\x08" for n, c in enumerate(cuts)) + b"\x08\x08"
+open(t + "/Steam/userdata/111/config/shortcuts.vdf", "wb").write(lib(
+    i("appid", -1026678587) + s("AppName", "Other Game") + s("Exe", '"/x/Games/Other/run.sh"'),
+    i("appid", -1600000000) + s("AppName", "Test Hop") + s("Exe", '"/home/deck/Games/TestHop/run.sh"')))
+open(t + "/Steam/userdata/222/config/shortcuts.vdf", "wb").write(lib(
+    i("appid", 123456789) + s("AppName", "Hop") + s("Exe", '"%s/wrap"' % t)))
+PY
+  out=$(python3 -c "$ART_PY" TestHop "$t/art" "$t/Steam"); again=$(python3 -c "$ART_PY" TestHop "$t/art" "$t/Steam")
+  ok=1
+  [ "$(cat "$t/Steam/userdata/111/config/grid/2694967296p.png" 2>/dev/null)" = portrait ] || { echo "FAIL: negative appid not read as unsigned / portrait missing"; ok=0; }
+  [ "$(cat "$t/Steam/userdata/222/config/grid/123456789_hero.png" 2>/dev/null)" = hero ] || { echo "FAIL: wrapper shortcut not matched"; ok=0; }
+  [ ! -e "$t/Steam/userdata/111/config/grid/3268288709.png" ] && ! ls "$t/Steam/userdata/111/config/grid/" | grep -q '^3268288709' || { echo "FAIL: art written for another game"; ok=0; }
+  [ "$(ls "$t/Steam/userdata/111/config/grid" | wc -l)" = 5 ] || { echo "FAIL: expected 5 files for user 111"; ok=0; }
+  echo "$out" | grep -q "^art 111 2694967296 5$" || { echo "FAIL: first run output: $out"; ok=0; }
+  echo "$again" | grep -q "^art 111 2694967296 0$" || { echo "FAIL: second run rewrote unchanged files: $again"; ok=0; }
+  rm "$t/Steam/userdata/222/config/shortcuts.vdf"; rm "$t/Steam/userdata/111/config/shortcuts.vdf"
+  [ "$(python3 -c "$ART_PY" TestHop "$t/art" "$t/Steam")" = art-none ] || { echo "FAIL: no shortcut should say art-none"; ok=0; }
+  [ $ok = 1 ] && echo "selftest ok" && exit 0; exit 1
+fi
+# every deploy first checks the art installer on the made-up library (a broken one must never touch a Deck's Steam)
+"$0" --selftest >/dev/null || { echo "⚠ game-deploy-deck --selftest failed: not deploying" >&2; exit 2; }
+P=$(realpath "$1"); TITLE=$2; shift 2
+# Every deployed game reports its play to the Steam Machine (PlayReport, duo-arena/tools/play_report.gd, 2026-11-20:
+# before it the standalone games reported nothing). Install / refresh the shared copy and commit it, loudly.
+PRI=~/.local/bin/play-report-install
+if [ ! -x "$PRI" ]; then echo "⚠ game-deploy-deck: play-report-install missing: $TITLE will NOT report play" >&2
+elif ! "$PRI" --check "$P" >/dev/null 2>&1; then
+  "$PRI" "$P"
+  gid=(); git -C "$P" config user.email >/dev/null || gid=(-c user.name=Claude -c user.email=noreply@anthropic.com)
+  { git -C "$P" add project.godot addons/play_report && git -C "$P" "${gid[@]}" \
+      commit -qm "PlayReport: install/refresh the shared copy (game-deploy-deck)"; } >/dev/null 2>&1 \
+    || echo "⚠ game-deploy-deck: PlayReport installed in $P but NOT committed: commit it" >&2
+fi
+SLUG=$(echo "$TITLE" | tr -cd '[:alnum:]')                       # SproutHop
+DSK=$(echo "$TITLE" | tr '[:upper:] ' '[:lower:]-').desktop       # sprout-hop.desktop
+~/.local/bin/game-art --check "$P" >/dev/null 2>&1 || echo "⚠ $TITLE has no complete Steam library art: run game-art $P \"$TITLE\", commit art/ (a plain text tile looks unloved next to real Steam games)" >&2
+# the TV's Steam libraries too: family-games-sync (duo-catch-up, every 15 min) adds every game listed here
+FGT=~/.config/family-games/games.tsv
+grep -qE "^$TITLE"$'\t' "$FGT" 2>/dev/null || { printf '%s\t%s\n' "$TITLE" "${P/#$HOME/\~}" >> "$FGT"; echo "added $TITLE to $FGT (TV Steam libraries)"; }
+decks=("$@"); [ ${#decks[@]} -eq 0 ] && mapfile -t decks < <(grep -v '^\s*#' ~/.config/duo-arena/decks 2>/dev/null | grep .)
+GODOT=$(readlink -f ~/.local/bin/godot)
+rc=0
+queue() {  # $1 deck: retry this whole deploy later through duo-catch-up
+  local job=~/.cache/duo-pending-cmds/"$1-game-$SLUG.sh"
+  mkdir -p ~/.cache/duo-pending-cmds
+  printf '#!/bin/bash\n# One-off (duo-catch-up): put %s on %s (game-deploy-deck). Exits non-zero until fully done.\n# catch-up-timeout: 600\nexec %q %q %q %q\n' \
+    "$TITLE" "$1" "$HOME/.local/bin/game-deploy-deck" "$P" "$TITLE" "$1" > "$job"
+}
+for d in "${decks[@]}"; do
+  if ! ssh -o ConnectTimeout=4 -o BatchMode=yes "$d" true 2>/dev/null; then
+    echo "$d offline: queued, duo-catch-up installs $TITLE when it's back" >&2; queue "$d"; rc=1; continue
+  fi
+  free=$(ssh -o BatchMode=yes "$d" 'df -Pk ~ | awk "NR==2{print \$4}"')
+  if [ -n "$free" ] && [ "$free" -lt 409600 ]; then echo "⚠ $d: disk nearly full: queued" >&2; queue "$d"; rc=1; continue; fi
+  ssh -o BatchMode=yes "$d" "mkdir -p ~/Games/$SLUG/game"
+  rsync -az --delete --exclude .git --exclude .dev --exclude .claude --exclude .godot/editor --exclude .godot/shader_cache \
+    --exclude tests "$P/" "$d:Games/$SLUG/game/" || { echo "⚠ $d: copy failed: queued" >&2; queue "$d"; rc=1; continue; }
+  # what's on this Deck now (dev.debt "standalone-behind" compares it with the repo's HEAD, 2026-11-20)
+  mkdir -p ~/.cache/game-deployed; printf '%s\n%s\n%s\n' "$(git -C "$P" rev-parse HEAD 2>/dev/null)" "$P" "$TITLE" > ~/.cache/game-deployed/"$SLUG.$d"
+  # the first deploy carrying PlayReport (dev.debt telemetry-device-silent only expects check-ins after it)
+  [ -f "$P/addons/play_report/play_report.gd" ] && [ ! -e ~/.cache/game-deployed/"$SLUG.$d.play-report" ] && touch ~/.cache/game-deployed/"$SLUG.$d.play-report"
+  rsync -az "$HOME/.local/bin/session-env" "$d:Games/$SLUG/session-env" || { echo "⚠ $d: session-env copy failed: queued" >&2; queue "$d"; rc=1; continue; }
+  if ! ssh -o BatchMode=yes "$d" 'test -x ~/DuoArena/godot'; then
+    rsync -az "$GODOT" "$d:Games/$SLUG/godot" || { echo "⚠ $d: Godot copy failed: queued" >&2; queue "$d"; rc=1; continue; }
+  fi
+  out=$(ssh -o BatchMode=yes "$d" "bash -s -- $(printf '%q ' "$SLUG" "$TITLE" "$DSK" "$ART_PY")" <<'EOF'
+SLUG=$1; TITLE=$2; DSK=$3; ART_PY=$4; G=~/Games/$SLUG
+cat > "$G/run.sh" <<RUN
+#!/bin/bash
+# $TITLE launcher (game-deploy-deck): it only starts Godot; everything else is decided in the game's code.
+cd "\$(dirname "\$0")"
+unset LD_PRELOAD  # Steam's 32-bit overlay preload only spams errors into a 64-bit game
+# No display in the calling shell (ssh, a Claude session) = an invisible game: session-env borrows the desktop's env
+# and says so, or refuses loudly when there is no desktop session.
+if [ -r ./session-env ]; then . ./session-env || { echo "⚠⚠ run.sh: NOT starting an invisible game" >&2; exit 3; }; fi
+for p in \$(pgrep -x godot); do [ "\$(readlink /proc/\$p/cwd)" = "\$PWD" ] && kill "\$p"; done; sleep 0.3
+GODOT=./godot; [ -x ~/DuoArena/godot ] && [ ! -x ./godot ] && GODOT=~/DuoArena/godot
+mkdir -p game/.dev; [ -f game/.dev/game.log ] && mv game/.dev/game.log game/.dev/game.log.1
+exec "\$GODOT" --path ./game --fullscreen "\$@" > game/.dev/game.log 2>&1
+RUN
+chmod +x "$G/run.sh"
+ICON=applications-games; [ -f "$G/game/art/icon.png" ] && ICON=$G/game/art/icon.png
+printf '[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nIcon=%s\nTerminal=false\nCategories=Game;\n' \
+  "$TITLE" "$G/run.sh" "$ICON" > "$G/$DSK"
+mkdir -p ~/.local/share/applications ~/Desktop
+cp "$G/$DSK" ~/.local/share/applications/; cp "$G/$DSK" ~/Desktop/; chmod +x ~/Desktop/"$DSK"
+if [ -e "$G/.steam-shortcut-ok" ] || grep -qa "Games/$SLUG/run.sh" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null; then echo steam-ok  # marker: a shortcut made by hand/other name
+elif ! pgrep -x steam >/dev/null; then echo steam-wait-nosteam
+elif pgrep -f 'SteamLaunch|mcpelauncher|wineserver|proton|MINECRAFT' >/dev/null || pgrep -x godot >/dev/null; then echo steam-wait-busy  # any game running (adding can pop Steam up)
+else XDG_SESSION_TYPE=x11 steamos-add-to-steam ~/.local/share/applications/"$DSK" >/dev/null 2>&1; sleep 6
+  grep -qa "Games/$SLUG/run.sh" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null && echo steam-added || echo steam-wait-pending
+fi
+# Steam library art (files only; Steam shows them next time it loads the library)
+[ -d "$G/game/art" ] && python3 -c "$ART_PY" "$SLUG" "$G/game/art"
+EOF
+)
+  art=$(echo "$out" | grep '^art' | tr '\n' ' ')
+  [ -n "$art" ] && echo "$d: Steam art: $art"
+  case "$out" in
+    *art-badvdf*) echo "⚠ $d: could not read shortcuts.vdf for the art: queued" >&2; queue "$d"; rc=1 ;;
+    *steam-ok*|*steam-added*) echo "$d: $TITLE installed (menu, Desktop, Steam library)"; rm -f ~/.cache/duo-pending-cmds/"$d-game-$SLUG.sh" ;;
+    *) echo "$d: $TITLE installed (menu, Desktop); Steam shortcut waits (${out#steam-}): queued" >&2; queue "$d"; rc=1 ;;
+  esac
+done
+exit $rc

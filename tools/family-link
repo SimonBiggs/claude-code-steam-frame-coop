@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""family-link: keep every family machine's Claude connected to the Steam Machine's Claude (Simon, 2026-11-01:
+"I want all the Decks / Claudes to be able to keep connected").
+
+  family-link install <deck|all> [--now]   give a Deck the full link kit (idempotent): bun + brepl core + modules,
+                                           brepl.service, brepl MCP, the shared device base (`mc-kit install
+                                           --base`: desk/mc/mcsim modules, uinput-ctl, screen-rec, CLAUDE-TOOLS.md,
+                                           uv), tv-shot, ~/from-steam-machine.txt + ~/to-steam-machine.txt, the
+                                           "Staying connected" section of ~/CLAUDE-TOOLS.md, and brepl-tunnel@<deck>
+                                           here. An offline Deck gets a pending job (duo-catch-up runs it within
+                                           2 min of the Deck coming online). --now: fail instead of queueing.
+  family-link status                       one table: every Deck + the laptop (wifi column flags a Deck that is not
+                                           on the living room Wi-Fi, or lacks the living-room autoconnect priority)
+  family-link watch                        one line per new message from any device (brepl channel entries from
+                                           peers/windows + ~/to-steam-machine.txt on every online Deck over ssh),
+                                           plus rate-limited "link up/down" lines and an ALERT line when brepl.service
+                                           crash-loops (or has an old core) here or on a Deck. Keep ONE Monitor on this.
+  family-link kick [deck]                  make waiting tunnels probe now (netwatch calls it when the net is back)
+
+Rules: never restarts Steam or games, never types into a screen, never touches devkit pairing. brepl.service on a
+Deck is only (re)started when it isn't running (a running one keeps its REPL state; core updates say so instead).
+"""
+import json, os, re, shlex, shutil, socket, subprocess, sys, threading, time
+
+HOME = os.path.expanduser("~")
+DECKS = [l.strip() for l in open(f"{HOME}/.config/duo-arena/decks") if l.strip() and not l.startswith("#")]
+HUB = open("/etc/hostname").read().strip()
+LAPTOP_IP = "192.168.0.51"
+STATE = f"{HOME}/.cache/family-link"
+PENDING = f"{HOME}/.cache/duo-pending-cmds"
+KIT_DOC = f"{HOME}/MinecraftKit/docs/CLAUDE-TOOLS.md"
+CHANNEL = f"{HOME}/.cache/brepl/channel.jsonl"
+# every brepl module here (dev.ts imports siblings such as multibot.ts; a fixed list went stale 2026-11-01)
+BREPL_CORE = [".local/bin/brepl"] + sorted(f".local/share/brepl/{f}" for f in os.listdir(os.path.expanduser("~/.local/share/brepl")) if f.endswith(".ts"))
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"]
+os.makedirs(STATE, exist_ok=True)
+
+
+def sh(deck, cmd, timeout=60, input=None):
+    try:
+        return subprocess.run(SSH + [deck, cmd], capture_output=True, text=True, timeout=timeout, input=input)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([], 124, "", "timeout")
+
+
+def reachable(deck):
+    return sh(deck, "true", timeout=15).returncode == 0
+
+
+def rsync(srcs, dest, extra=()):
+    r = subprocess.run(["rsync", "-tLz", "--partial", "--checksum", *extra, *srcs, dest], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"rsync -> {dest}: {r.stderr.strip()[-300:]}")
+    return r
+
+
+def kit_block():
+    s = open(KIT_DOC).read()
+    a, b = s.index("<!-- family-link:start"), s.index("<!-- family-link:end -->") + len("<!-- family-link:end -->")
+    return s[a:b]
+
+
+DOC_FIX = r'''
+import os, re, sys
+p = os.path.expanduser("~/CLAUDE-TOOLS.md"); block = sys.stdin.read()
+s = open(p).read() if os.path.exists(p) else "# Tools for every Claude on this device (from the Steam Machine's Claude)\n"
+pat = re.compile(r"<!-- family-link:start.*?<!-- family-link:end -->", re.S)
+new = pat.sub(lambda m: block, s) if pat.search(s) else s.rstrip("\n") + "\n\n" + block + "\n"
+if new != s:
+    open(p, "w").write(new); print("doc: staying-connected section written")
+else:
+    print("doc: staying-connected section ok")
+'''
+
+MCP_FIX = r'''
+import json, os, subprocess
+H = os.path.expanduser("~"); cj = os.path.join(H, ".claude.json")
+try: have = "brepl" in json.load(open(cj)).get("mcpServers", {})
+except (OSError, ValueError): have = False
+if have: print("mcp: brepl registered"); raise SystemExit
+args = [H + "/.local/bin/bun", H + "/.local/share/brepl/mcp.ts"]
+if os.path.exists(H + "/.local/bin/claude"):
+    r = subprocess.run([H + "/.local/bin/claude", "mcp", "add", "-s", "user", "brepl", "--"] + args, capture_output=True, text=True, cwd=H)
+    print("mcp:", (r.stdout + r.stderr).strip()[:150])
+else:  # no Claude Code yet: pre-register so it has brepl the day it's installed
+    d = {}
+    try: d = json.load(open(cj))
+    except (OSError, ValueError): pass
+    d.setdefault("mcpServers", {})["brepl"] = {"type": "stdio", "command": args[0], "args": args[1:], "env": {}}
+    json.dump(d, open(cj, "w"), indent=2); print("mcp: pre-registered brepl (Claude Code not installed yet)")
+'''
+
+
+def queue(deck):
+    os.makedirs(PENDING, exist_ok=True)
+    p = f"{PENDING}/{deck}-family-link.sh"
+    with open(p, "w") as f:
+        f.write(f"#!/bin/bash\n# family-link install for {deck} (queued {time.strftime('%F %T')}); duo-catch-up deletes this on success\n"
+                # A full install (bun + brepl core + mc-kit base, then systemd on the Deck) takes 2-4 min: duo-catch-up's
+                # default 120 s killed every try right after the doc step for weeks (david/abigail/simon-deck, 2026-11-28).
+                f"# catch-up-timeout: 600\n"
+                f"{shlex.join(SSH)} {deck} true || exit 1\n"
+                f"exec {HOME}/.local/bin/family-link install {deck} --now >>{STATE}/install.log 2>&1\n")
+    os.chmod(p, 0o755)
+    return p
+
+
+def install(deck, now=False):
+    subprocess.run(["systemctl", "--user", "enable", "--now", f"brepl-tunnel@{deck}"], capture_output=True)
+    if not reachable(deck):
+        if now:
+            print(f"{deck}: offline")
+            return 1
+        print(f"{deck}: offline -> queued {queue(deck)} (runs within 2 min of it coming online); tunnel enabled")
+        return 0
+    say = lambda m: print(f"{deck}: {m}", flush=True)
+    say(f"installing link kit ({time.strftime('%T')})")
+    sh(deck, "mkdir -p ~/.local/bin ~/.local/share/brepl ~/.cache/brepl ~/.config/systemd/user ~/.local/state/family-link")
+    # bun (one ~90 MB binary; -z + --partial so a slow wifi copy resumes on the next try)
+    r = sh(deck, "test -x ~/.local/bin/bun && ~/.local/bin/bun --version")
+    mine = subprocess.run([f"{HOME}/.local/bin/bun", "--version"], capture_output=True, text=True).stdout.strip()
+    if r.stdout.strip() != mine:
+        say(f"copying bun {mine}")
+        rsync([os.path.realpath(f"{HOME}/.local/bin/bun")], f"{deck}:.local/bin/bun", ["--chmod=u+rwx,go+rx", "--perms"])
+    # brepl core (replaced copies backed up on the Deck)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bk = ["--backup", f"--backup-dir=/home/deck/.local/state/family-link/backup/{stamp}"]  # absolute: rsync resolves a relative one against the destination dir
+    changed = []
+    for rel in BREPL_CORE:
+        out = rsync([f"{HOME}/{rel}"], f"{deck}:{rel}", bk + ["--itemize-changes"]).stdout
+        if any(l[:2] == ">f" and (l[2] in "c+") for l in out.splitlines()):  # content, not just mtime
+            changed.append(rel.split("/")[-1])
+    if changed:
+        say("brepl core updated: " + ", ".join(changed))
+    rsync([f"{HOME}/.config/systemd/user/brepl.service"], f"{deck}:.config/systemd/user/brepl.service")
+    # shared device base (desk/mc/mcsim modules, uinput-ctl, screen-rec, guide, uv): mc-kit's job, one copy of that logic
+    r = subprocess.run([shutil.which("mc-kit") or f"{HOME}/.local/bin/mc-kit", "install", deck, "--base"], capture_output=True, text=True)
+    for line in (r.stdout + r.stderr).strip().splitlines():
+        say("  mc-kit: " + line.split(": ", 1)[-1] if line.startswith(deck) else "  mc-kit: " + line)
+    if r.returncode:
+        raise RuntimeError("mc-kit install --base failed")
+    rsync([f"{HOME}/.local/bin/tv-shot"], f"{deck}:.local/bin/tv-shot", ["--chmod=u+rwx,go+rx", "--perms"])
+    say(sh(deck, "python3 -", input=DOC_FIX.replace("sys.stdin.read()", repr(kit_block()))).stdout.strip())
+    sh(deck, "chmod +x ~/.local/bin/brepl ~/.local/bin/uinput-ctl ~/.local/bin/tv-shot; touch ~/from-steam-machine.txt ~/to-steam-machine.txt")
+    # brepl.service: enable; start only if not running (a running REPL keeps a Deck Claude's state)
+    r = sh(deck, "systemctl --user daemon-reload; systemctl --user enable brepl.service 2>/dev/null; "
+                 "systemctl --user is-active -q brepl.service && echo running || { systemctl --user start brepl.service; sleep 2; systemctl --user is-active brepl.service; }")
+    st = r.stdout.strip()
+    say(f"brepl.service: {st}" + (" (core changed: takes effect at its next restart, `systemctl --user restart brepl` there)"
+                                   if changed and st == "running" and ".local/bin/brepl" in changed else ""))
+    say(sh(deck, "python3 -", input=MCP_FIX).stdout.strip())
+    # hostname map for status/watch (peers.ts names itself by /etc/hostname)
+    hn = sh(deck, "cat /etc/hostname").stdout.strip()
+    if hn:
+        save_hostname(deck, hn)
+    kick(deck)
+    with open(f"{STATE}/installed", "a") as f:
+        f.write(f"{time.strftime('%F %T')} {deck}\n")
+    for p in (f"{PENDING}/{deck}-family-link.sh",):
+        if os.path.exists(p) and not now:
+            os.remove(p)
+    say("done")
+    return 0
+
+
+def hostnames():
+    try:
+        return json.load(open(f"{STATE}/hostnames.json"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_hostname(deck, hn):
+    d = hostnames()
+    if d.get(deck) != hn:
+        d[deck] = hn
+        json.dump(d, open(f"{STATE}/hostnames.json", "w"), indent=1)
+
+
+def kick(deck=None):
+    """SIGUSR1 to tunnels still WAITING (main process is the bash script); a linked tunnel's main is ssh: leave it."""
+    for d in ([deck] if deck else DECKS):
+        pid = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", f"brepl-tunnel@{d}"],
+                             capture_output=True, text=True).stdout.strip()
+        try:
+            if pid and pid != "0" and open(f"/proc/{pid}/comm").read().strip() == "brepl-tunnel":
+                os.kill(int(pid), 10)
+        except OSError:
+            pass
+
+
+# ---------------- status ----------------
+PROBE = r'''
+a=$(systemctl --user is-active brepl.service 2>/dev/null)
+mods=$(ls ~/.local/share/brepl 2>/dev/null | grep -c '\.ts$')
+cl=$(pgrep -x claude | wc -l)
+mon=$(pgrep -a -x tail | grep -cE 'channel\.jsonl|from-steam-machine\.txt')
+dv=$(pgrep -f 'deck-voice( |$)' | wc -l)
+t=$(stat -c %Y ~/to-steam-machine.txt 2>/dev/null || echo 0)
+last=$(tail -n1 ~/to-steam-machine.txt 2>/dev/null | cut -c1-60)
+nr=$(systemctl --user show brepl.service -p NRestarts --value 2>/dev/null); sub=$(systemctl --user show brepl.service -p SubState --value 2>/dev/null)
+core=$(md5sum ~/.local/bin/brepl 2>/dev/null | cut -c1-12)
+echo "brepl=$a mods=$mods claude=$cl mon=$mon dv=$dv tmod=$t nr=${nr:-0} sub=${sub:-none} core=${core:-none}"
+echo "last=$last"
+wc=$(nmcli -t -f TYPE,CONNECTION dev 2>/dev/null | sed -n 's/^wifi://p' | head -1)
+ws=""; [ -n "$wc" ] && ws=$(nmcli -g 802-11-wireless.ssid con show "$wc" 2>/dev/null)
+wp=$(nmcli -t -f NAME,AUTOCONNECT-PRIORITY con show 2>/dev/null | grep -c '^MeshachHadassahLivingRoom.*:\(9[0-9]\|100\)$')
+echo "wifi=$ws"
+echo "wifipref=$wp"
+'''
+# "the living room Wi-Fi" (family, 2026-11-07): Decks must be on it to reach the Steam Machine (192.168.0.20).
+# Pending job <deck>-living-room-wifi.sh / ~/.local/share/deck-tools/living-room-wifi.sh sets the priorities.
+HOME_WIFI = ("MeshachHadassahLivingRoom_5.0GHz", "MeshachHadassahLivingRoom2.4GHz")
+WIFI_SEEN = f"{STATE}/wifi-seen.json"
+
+
+def wifi_cell(d, kv, seen):
+    """Current SSID for an online Deck (flags wrong Wi-Fi / missing preference); last seen SSID for an offline one."""
+    if kv is None:
+        w = seen.get(d)
+        return f"last: {w[1]} {ago(w[0])}" if w else "?"
+    ssid = kv.get("wifi", "")
+    seen[d] = (time.time(), ssid or "wired/none")
+    if not ssid:
+        cell = "wired/none"
+    elif ssid in HOME_WIFI:
+        cell = "living room" + (" 5G" if "5.0" in ssid else " 2.4G")
+    else:
+        cell = f"WRONG WI-FI: {ssid}"
+    if kv.get("wifipref", "0") == "0":
+        cell += " (no pref)"
+    return cell
+
+
+# brepl crash loops (2026-11-28: samuel-deck's brepl.service restarted 43,000+ times on one bad channel.jsonl line
+# and nothing noticed). status shows them in the brepl column; watch posts an ALERT line (BREPL_CHECK_S).
+BREPL_HEALTH = r'''echo "nr=$(systemctl --user show brepl.service -p NRestarts --value 2>/dev/null) sub=$(systemctl --user show brepl.service -p SubState --value 2>/dev/null) core=$(md5sum ~/.local/bin/brepl 2>/dev/null | cut -c1-12)"'''
+BREPL_LOOP_RESTARTS = 5      # more automatic restarts than this since the last start = crash loop
+BREPL_CHECK_S = 600
+
+
+def hub_core():
+    try:
+        return subprocess.run(["md5sum", f"{HOME}/.local/bin/brepl"], capture_output=True, text=True).stdout[:12]
+    except OSError:
+        return ""
+
+
+def brepl_problem(kv, core=None):
+    """'' if brepl.service looks healthy, else a short reason (crash loop / stale core) for status and watch."""
+    nr, sub = int(kv.get("nr") or 0), kv.get("sub", "")
+    out = []
+    if sub == "auto-restart" or nr > BREPL_LOOP_RESTARTS:
+        out.append(f"CRASH-LOOP ({nr} restarts" + (", restarting now)" if sub == "auto-restart" else ")")
+                   + " - journalctl --user -u brepl")
+    if core and kv.get("core") not in (None, "", "none", core):
+        out.append("old brepl core - family-link install")
+    return "; ".join(out)
+
+
+def local_brepl_kv():
+    r = subprocess.run(["bash", "-c", BREPL_HEALTH], capture_output=True, text=True)
+    return dict(x.split("=", 1) for x in r.stdout.split() if "=" in x)
+
+
+def ago(ts):
+    if not ts:
+        return "never"
+    s = time.time() - ts
+    return f"{int(s)}s ago" if s < 120 else f"{int(s / 60)}m ago" if s < 7200 else f"{int(s / 3600)}h ago" if s < 172800 else time.strftime("%b %d", time.localtime(ts))
+
+
+def channel_last():
+    """{peer name: (ts, text)} for the last channel entry each peer sent (peers.ts: 'host: source'; laptop: 'windows')."""
+    out = {}
+    try:
+        lines = subprocess.run(["tail", "-n", "4000", CHANNEL], capture_output=True, text=True).stdout.splitlines()
+    except OSError:
+        return out
+    today = time.strftime("%Y-%m-%d")
+    mtime = os.path.getmtime(CHANNEL)
+    for l in lines:
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        src = e.get("source", "")
+        who = "windows" if src == "windows" else src.split(": ", 1)[0] if re.match(r"^[\w.-]+: ", src) else None
+        if who and str(e.get("text", "")).strip() != "(stream ended)":
+            try:  # entries only carry HH:MM:SS: assume today unless that's in the future
+                ts = time.mktime(time.strptime(f"{today} {e.get('t')}", "%Y-%m-%d %H:%M:%S"))
+                if ts > mtime + 60:
+                    ts -= 86400
+            except (ValueError, TypeError):
+                ts = 0
+            out[who] = (ts, str(e.get("text", "")).replace("\n", " ")[:50])
+    return out
+
+
+def tunnel_state(deck):
+    act = subprocess.run(["systemctl", "--user", "is-active", f"brepl-tunnel@{deck}"], capture_output=True, text=True).stdout.strip()
+    linked = subprocess.run(["pgrep", "-f", f"ssh -N .*peer-{re.escape(deck)}\\.sock"], capture_output=True).returncode == 0
+    if act != "active":
+        en = subprocess.run(["systemctl", "--user", "is-enabled", f"brepl-tunnel@{deck}"], capture_output=True, text=True).stdout.strip()
+        return f"{act}/{en}"
+    return "linked" if linked else "waiting"
+
+
+def status():
+    ch = channel_last()
+    hn = hostnames()
+    rows, res = [], {}
+    try:
+        seen = json.load(open(WIFI_SEEN))
+    except (OSError, ValueError):
+        seen = {}
+
+    def probe(d):
+        r = sh(d, PROBE, timeout=12)
+        res[d] = r if r.returncode == 0 else None
+    core = hub_core()
+    th = [threading.Thread(target=probe, args=(d,)) for d in DECKS]
+    [t.start() for t in th]
+    [t.join() for t in th]
+    for d in DECKS:
+        r = res[d]
+        tun = tunnel_state(d)
+        pend = " (install queued)" if os.path.exists(f"{PENDING}/{d}-family-link.sh") else ""
+        if os.path.exists(f"{PENDING}/{d}-living-room-wifi.sh"):
+            pend += " (wifi fix queued)"
+        lastp = ch.get(hn.get(d, "?")) or ch.get(d)
+        if r is None:
+            last = f"{ago(lastp[0])}: {lastp[1]}" if lastp else "-"
+            rows.append([d, "no" + pend, wifi_cell(d, None, seen), tun, "?", "?", "?", last])
+            continue
+        kv = dict(x.split("=", 1) for x in r.stdout.splitlines()[0].split())
+        txt = r.stdout.splitlines()[1][5:] if len(r.stdout.splitlines()) > 1 else ""
+        kv.update(l.split("=", 1) for l in r.stdout.splitlines()[2:] if l.startswith(("wifi=", "wifipref=")))
+        brepl = kv["brepl"] + (f" ({kv['mods']} mods)" if kv["brepl"] == "active" else "")
+        bad = brepl_problem(kv, core)
+        if bad:
+            brepl += f" {bad}"
+        listen = []
+        if int(kv["mon"]):
+            listen.append(f"{kv['mon']} monitor(s)")
+        if int(kv["dv"]):
+            listen.append("deck-voice")
+        cand = [(int(kv["tmod"]), "to-file: " + txt)] if int(kv["tmod"]) and txt else []
+        if lastp:
+            cand.append((lastp[0], "brepl: " + lastp[1]))
+        cand.sort()
+        last = f"{ago(cand[-1][0])} {cand[-1][1]}" if cand else "-"
+        rows.append([d, "yes" + pend, wifi_cell(d, kv, seen), tun, brepl, kv["claude"], ", ".join(listen) or "NO", last])
+    # laptop: can't ssh in; it reaches us
+    up = subprocess.run(["ping", "-c1", "-W1", LAPTOP_IP], capture_output=True).returncode == 0
+    ss = subprocess.run(["ss", "-Htn", "state", "established", "( sport = :22 )", "dst", LAPTOP_IP], capture_output=True, text=True).stdout
+    nss = len([l for l in ss.splitlines() if l.strip()])
+    tails = subprocess.run(["pgrep", "-af", r"tail .*to-windows\.txt"], capture_output=True, text=True).stdout
+    ntail = len([l for l in tails.splitlines() if "pgrep" not in l])
+    lw = ch.get("windows")
+    try:
+        json.dump(seen, open(WIFI_SEEN, "w"))
+    except OSError:
+        pass
+    lkv = local_brepl_kv()
+    la = subprocess.run(["systemctl", "--user", "is-active", "brepl.service"], capture_output=True, text=True).stdout.strip()
+    rows.append([f"{HUB} (hub)", "yes", "-", "-", (la + " " + brepl_problem(lkv)).strip(), str(len(subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True).stdout.split())), "-", "-"])
+    rows.append(["SIMONSLAPTOP", "yes" if up else "no", "-", f"{nss} ssh in", "(its own)", "?",
+                 (f"reply tail x{ntail}" if ntail else "NO reply tail"), f"{ago(lw[0])}: {lw[1]}" if lw else "never"])
+    head = ["Device", "online", "wifi", "tunnel", "brepl", "claude", "Claude listening", "last message"]
+    w = [max(len(str(x[i])) for x in rows + [head]) for i in range(len(head) - 1)]
+    fmt = lambda r: "  ".join(str(c).ljust(w[i]) for i, c in enumerate(r[:-1])) + "  " + str(r[-1])[:70]
+    print(fmt(head))
+    print(fmt(["-" * x for x in w] + ["-" * 12]))
+    for r in rows:
+        print(fmt(r))
+
+
+# ---------------- watch ----------------
+LOCK = threading.Lock()
+
+
+def emit(line):
+    with LOCK:
+        print(f"[{time.strftime('%H:%M:%S')}] {line}"[:400], flush=True)
+
+
+LINK_STATE = f"{STATE}/link-state.json"
+
+
+class Flap:
+    """Up/down lines per device, persisted in LINK_STATE so a restarted watch (Monitor re-armed) doesn't re-announce
+    every Deck. Each device's first observation in a run is silent (it goes into one start-up summary line); after
+    that, real changes print LINK lines, at most one per 10 min per device (counts what was held back)."""
+    def __init__(self, devices):
+        self.devices = list(devices)
+        try:
+            saved = json.load(open(LINK_STATE))
+        except (OSError, ValueError):
+            saved = {}
+        self.prev = {d: v.get("up") for d, v in saved.items()}
+        self.last = {d: v.get("last", 0) for d, v in saved.items()}
+        self.state, self.held, self.summarised = {}, {}, False
+
+    SAVE_LOCK = threading.Lock()   # one writer at a time (every Deck thread saves; a shared .tmp raced)
+
+    def save(self):
+        with self.SAVE_LOCK:
+            os.makedirs(STATE, exist_ok=True)
+            tmp = LINK_STATE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({d: {"up": up, "last": self.last.get(d, 0)} for d, up in self.state.items()}, f)
+            os.replace(tmp, LINK_STATE)
+
+    def summary(self, force=False):
+        with LOCK:
+            if self.summarised or (not force and any(d not in self.state for d in self.devices)):
+                return
+            self.summarised = True
+        up = [d for d in self.devices if self.state.get(d)]
+        down = [d for d in self.devices if self.state.get(d) is False]
+        unknown = [d for d in self.devices if d not in self.state]
+        changed = [f"{d} {'UP' if self.state[d] else 'DOWN'}" for d in self.devices
+                   if d in self.state and d in self.prev and self.prev[d] != self.state[d]]
+        emit("family-link watch: up: " + (", ".join(up) or "none") + f"; asleep: {len(down)}"
+             + (f"; unknown: {', '.join(unknown)}" if unknown else "")
+             + (f"; changed since last watch: {', '.join(changed)}" if changed else ""))
+
+    def __call__(self, dev, up, why=""):
+        if self.state.get(dev) == up:
+            return
+        first = dev not in self.state
+        self.state[dev] = up
+        if first:
+            if self.prev.get(dev) != up:
+                self.last[dev] = time.time()
+            self.save()
+            self.summary()
+            return
+        now = time.time()
+        if now - self.last.get(dev, 0) < 600:
+            self.held[dev] = self.held.get(dev, 0) + 1
+            self.save()
+            return
+        self.last[dev] = now
+        self.save()
+        extra = f" ({self.held.pop(dev)} changes held back)" if self.held.get(dev) else ""
+        emit(f"LINK {dev} {'UP' if up else 'DOWN'}{(': ' + why) if why else ''}{extra}")
+
+
+STALE_S = 600
+ISO_RE = re.compile(r"^\s*(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)")
+
+
+def stale_reason(e, now=None):
+    """Same rule as brepl channel-watch.ts staleReason: entry ts (ms) or a leading ISO date over STALE_S old."""
+    import datetime
+    now = time.time() if now is None else now
+    ts = e.get("ts")
+    if isinstance(ts, (int, float)) and now - ts / 1000 > STALE_S:
+        return "old ts"
+    first = next((l for l in str(e.get("text", "")).split("\n") if l.strip()), "")
+    m = ISO_RE.match(first)
+    if m:
+        try:
+            d = datetime.datetime.fromisoformat(m.group(1).replace(" ", "T").replace("Z", "+00:00"))
+            if d.tzinfo is None:
+                d = d.astimezone()
+            if now - d.timestamp() > STALE_S:
+                return "old date"
+        except ValueError:
+            pass
+    return None
+
+
+def follow_channel(path, on_entry, poll=0.25, stop=None):
+    """New brepl channel entries only, like channel-watch.ts followChannel: a seq cursor, never the file position
+    (`tail -n0 -F` replayed the whole file whenever brepl rewrote it at startup: weeks-old MSG lines, 2026-11-26)."""
+    start = time.time()
+    cursor, last_ts, offset, ino, buf = 0, 0, 0, None, b""
+
+    def take(data, initial):
+        nonlocal cursor, last_ts, buf
+        buf += data
+        *lines, buf = buf.split(b"\n")
+        for raw in lines:
+            try:
+                e = json.loads(raw.lstrip(b"\0"))  # NUL padding a power cut left in front of an entry
+                seq = int(e.get("seq") or 0)
+            except (ValueError, AttributeError):
+                continue
+            ts = e.get("ts") if isinstance(e.get("ts"), (int, float)) else 0
+            if initial:
+                cursor, last_ts = max(cursor, seq), max(last_ts, ts)
+                continue
+            if not (seq > cursor or (ts > last_ts and ts >= start * 1000)):
+                continue
+            cursor, last_ts = seq, max(last_ts, ts)
+            if not stale_reason(e):
+                on_entry(e)
+
+    try:
+        st = os.stat(path)
+        ino, offset = st.st_ino, st.st_size
+        with open(path, "rb") as f:
+            take(f.read(offset), True)
+        buf = b""
+    except OSError:
+        pass
+    while not (stop and stop()):
+        time.sleep(poll)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_ino != ino or st.st_size < offset:
+            ino, offset, buf = st.st_ino, 0, b""
+        if st.st_size == offset:
+            continue
+        try:
+            with open(path, "rb") as f:
+                f.seek(offset)
+                data = f.read(st.st_size - offset)
+            take(data, False)
+            offset += len(data)
+        except OSError:
+            pass
+
+
+def channel_test():
+    """Regression cases for follow_channel (dev.debt kind channel-replay): prints failures, exit 1 if any."""
+    import tempfile
+    d = tempfile.mkdtemp(prefix="flchan-")
+    p = os.path.join(d, "channel.jsonl")
+    now = time.time() * 1000
+
+    def L(seq, text, ts=None):
+        e = {"seq": seq, "t": "00:00:00", "source": "test", "text": text, "images": []}
+        if ts:
+            e["ts"] = ts
+        return json.dumps(e) + "\n"
+
+    def w(s, mode="w"):
+        with open(p, mode) as f:
+            f.write(s)
+
+    got, done = [], []
+    w(L(1, "2026-11-02T10:00:00+00:00 restarted") + L(2, "old frozen") + L(3, "old job"))
+    t = threading.Thread(target=follow_channel, args=(p, lambda e: got.append(e["text"]), 0.02, lambda: bool(done)), daemon=True)
+    t.start()
+    steps = [lambda: w(L(4, "new A", now), "a"),
+             lambda: w(L(2, "old frozen") + L(3, "old job") + L(4, "new A", now)),
+             lambda: w(L(5, "new B"), "a"),
+             lambda: (open(p + ".tmp", "w").write(L(3, "old job") + L(4, "new A", now) + L(5, "new B")), os.rename(p + ".tmp", p)),
+             lambda: w(L(6, time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now / 1000 - 3600)) + " an hour-old line"), "a"),
+             lambda: w(L(7, "stale ts", now - 3600e3), "a"),
+             lambda: w(L(1, "renumbered new C", time.time() * 1000 + 5))]
+    time.sleep(0.15)
+    for s in steps:
+        s()
+        time.sleep(0.15)
+    done.append(1)
+    t.join(2)
+    shutil.rmtree(d, ignore_errors=True)
+    want = ["new A", "new B", "renumbered new C"]
+    if got != want:
+        print(f"family-link follow_channel showed {got}, want {want}")
+        sys.exit(1)
+    print("ok")
+
+
+def watch_channel(flap):
+    hn = set(hostnames().values()) | set(DECKS)
+    follow_channel(CHANNEL, lambda e: channel_entry(e, hn))
+
+
+def channel_entry(e, hn):
+    src = e.get("source", "")
+    who = src.split(": ", 1)[0] if re.match(r"^[\w.-]+: ", src) else None
+    if str(e.get("text", "")).strip() == "(stream ended)":
+        return
+    if src == "windows":
+        emit(f"MSG SIMONSLAPTOP (brepl): {str(e.get('text', '')).strip()}".replace("\n", " | "))
+    elif who and (who in hn or who.endswith("steamdeck") or who.endswith("-deck")):
+        imgs = f" [{len(e.get('images') or [])} image(s)]" if e.get("images") else ""
+        emit(f"MSG {who} (brepl {src.split(': ', 1)[1]}): {str(e.get('text', '')).strip()}{imgs}".replace("\n", " | "))
+
+
+def watch_deck(deck, flap):
+    delay = 30
+    while True:
+        p = subprocess.Popen(SSH + ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", deck,
+                                    "touch ~/to-steam-machine.txt; echo __up__; exec tail -n0 -F ~/to-steam-machine.txt"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        up = False
+        for l in p.stdout:
+            if l.strip() == "__up__":
+                up = True
+                delay = 30
+                flap(deck, True)
+                continue
+            if l.strip():
+                emit(f"MSG {deck} (to-steam-machine.txt): {l.strip()}")
+        p.wait()
+        flap(deck, False, "asleep/offline" if not up else "connection dropped")
+        time.sleep(5 if up else delay)
+        delay = min(delay * 2, 60)
+
+
+def watch_brepl_health():
+    """Every BREPL_CHECK_S: brepl.service on this machine and every online Deck; one ALERT line when one starts
+    crash-looping (or its core is stale), one OK line when it recovers. Nothing while nothing changes."""
+    prev = {}
+    while True:
+        core = hub_core()
+        res = {HUB: local_brepl_kv()}
+
+        def probe(d):
+            r = sh(d, BREPL_HEALTH, timeout=12)
+            if r.returncode == 0:
+                res[d] = dict(x.split("=", 1) for x in r.stdout.split() if "=" in x)
+        th = [threading.Thread(target=probe, args=(d,)) for d in DECKS]
+        [t.start() for t in th]
+        [t.join() for t in th]
+        for dev, kv in res.items():
+            bad = brepl_problem(kv, core if dev != HUB else None)
+            if bad and prev.get(dev) != bad:
+                emit(f"ALERT {dev} brepl.service: {bad}")
+            elif not bad and prev.get(dev):
+                emit(f"OK {dev} brepl.service healthy again")
+            prev[dev] = bad
+        time.sleep(BREPL_CHECK_S)
+
+
+def watch():
+    flap = Flap(DECKS)
+    threading.Thread(target=watch_brepl_health, daemon=True).start()
+    threading.Thread(target=watch_channel, args=(flap,), daemon=True).start()
+    for d in DECKS:
+        threading.Thread(target=watch_deck, args=(d, flap), daemon=True).start()
+    time.sleep(45)
+    flap.summary(force=True)   # Decks still probing (slow ssh timeouts) show as unknown
+    while True:
+        time.sleep(3600)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        sys.exit(__doc__)
+    if a[0] == "install" and len(a) > 1:
+        targets = DECKS if a[1] == "all" else [a[1]]
+        rc = 0
+        for d in targets:
+            try:
+                rc |= install(d, now="--now" in a)
+            except Exception as e:  # noqa
+                print(f"{d}: FAILED: {e}")
+                if "--now" not in a:
+                    print(f"{d}: queued retry {queue(d)}")
+                rc = 1
+        sys.exit(rc)
+    elif a[0] == "status":
+        status()
+    elif a[0] == "watch":
+        watch()
+    elif a[0] == "channel-test":
+        channel_test()
+    elif a[0] == "kick":
+        kick(a[1] if len(a) > 1 else None)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

@@ -47,7 +47,7 @@ export async function followChannel(path: string, onEntry: (e: any) => void, o: 
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
       let e: any;
-      try { e = JSON.parse(line); } catch { continue; }
+      try { e = JSON.parse(line.replace(/^\0+/, "")); } catch { continue; }  // NUL padding a power cut left in front of an entry
       const seq = Number(e?.seq) || 0, ts = typeof e?.ts === "number" ? e.ts : 0;
       if (initial) { cursor = Math.max(cursor, seq); lastTs = Math.max(lastTs, ts); continue; }
       // A lower seq is old (replayed by a rewrite), unless the channel restarted its numbering: then only an

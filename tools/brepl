@@ -134,18 +134,32 @@ if (args[0] === "--serve") {
   // Rewrite the file only when it needs trimming, and then atomically (tmp + rename). It used to be rewritten on
   // EVERY start, and `tail -F` followers saw the shrunk file as new and replayed weeks-old alerts (2026-11-26).
   // Followers must still never trust the file position: channel-watch.ts followChannel() keeps a seq cursor.
-  let channel = [];
+  // A bad line must never stop the service (2026-11-28: samuel-deck's brepl.service crash-looped 43,000+ times on
+  // a line of NUL bytes that a power cut left at the end of channel.jsonl; the old loader JSON.parse'd every line).
+  // Bad lines are skipped, appended to channel.bad.jsonl (with when/why), logged to the journal and, once send()
+  // exists, posted to the channel; the file is then rewritten without them so they are reported only once.
+  // NUL padding in front of a good entry (the append after the cut) is stripped and the entry kept.
+  let channel = [], badLines = [];
   if (ex(CH)) {
     const raw = rf(CH, "utf8").trim().split("\n").filter(Boolean);
-    for (const l of raw.slice(-3000)) { try { channel.push(JSON.parse(l)); } catch {} }
-    if (raw.length > 3000) {
+    for (const l of raw.slice(-3000)) {
+      const s = l.replace(/^\0+/, "").trim();
+      let e, why = "";
+      try { e = s ? JSON.parse(s) : undefined; why = !s ? "only NUL bytes / blank" : (!e || typeof e !== "object" || typeof e.seq !== "number") ? "not a channel entry (no numeric seq)" : ""; } catch (err) { why = String(err?.message ?? err); }
+      if (why) badLines.push({ why, line: l }); else channel.push(e);
+    }
+    if (badLines.length) {
+      appendFileSync(`${CH.replace(/jsonl$/, "bad.jsonl")}`, badLines.map((b) => JSON.stringify({ at: new Date().toISOString(), ...b }) + "\n").join(""));  // sync-ok: startup only
+      real.error(`brepl: skipped ${badLines.length} bad line(s) in ${CH} (backed up to channel.bad.jsonl): ${badLines.map((b) => b.why).join("; ")}`);
+    }
+    if (raw.length > 3000 || badLines.length) {
       channel = channel.slice(-2000);
       wf(CH + ".tmp", channel.map((e) => JSON.stringify(e) + "\n").join(""));
       (await import("node:fs")).renameSync(CH + ".tmp", CH);  // sync-ok: startup only
     }
   }
   let seen = ex(CH_SEEN) ? Number(rf(CH_SEEN, "utf8")) || 0 : 0;
-  let chSeq = channel.length ? channel[channel.length - 1].seq : 0;
+  let chSeq = channel.reduce((m, e) => Math.max(m, e.seq), 0);
   globalThis.send = (source, text = "", images = []) => {
     const e = { seq: ++chSeq, ts: Date.now() /* ms: lets followers drop stale entries (channel-watch staleReason) */, t: new Date().toTimeString().slice(0, 8), source: String(source), text: typeof text === "string" ? text : inspect(text, { depth: 4, colors: false }), images: [images].flat().filter(Boolean) };
     channel.push(e);
@@ -153,6 +167,7 @@ if (args[0] === "--serve") {
     appendFileSync(CH, JSON.stringify(e) + "\n");  // sync-ok: one small line, keeps the channel in order
     return e.seq;
   };
+  if (badLines.length) send("brepl", `⚠ brepl: skipped ${badLines.length} bad line(s) in channel.jsonl at startup (${badLines.map((b) => b.why).join("; ")}); backed up to ~/.cache/brepl/channel.bad.jsonl`);
   // pipe(source, readable): stream lines into the channel as they come (a ReadableStream, Bun.spawn(...).stdout,
   // or an async iterable of strings). Lines arriving together are batched into one entry.
   globalThis.pipe = (source, readable) => {

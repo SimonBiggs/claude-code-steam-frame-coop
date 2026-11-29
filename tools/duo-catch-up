@@ -10,10 +10,25 @@ for m in ~/.cache/duo-deploy-pending/*; do
 done
 # One-off jobs for a device that was offline (e.g. installing tools on a Deck): ~/.cache/duo-pending-cmds/*.sh, each
 # exits non-zero while its device is unreachable and is deleted once it succeeds.
+# A job that needs more than 120 s says so with a "# catch-up-timeout: SECONDS" line (family-link install: 2-4 min;
+# the fixed 120 s killed every try for weeks and nothing said so, 2026-11-28). Each try's output and exit code go to
+# ~/.cache/duo-pending-status/<job>.log / .status, and a time-out is logged loudly: dev.debt reports it (kind
+# job-timeout) instead of calling the device "offline".
+st=~/.cache/duo-pending-status; mkdir -p "$st"
 for s in ~/.cache/duo-pending-cmds/*.sh; do
   [ -e "$s" ] || continue
-  timeout 120 bash "$s" >/dev/null 2>&1 && rm -f "$s" && echo "ran: $(basename "$s")"
+  n=$(basename "$s")
+  t=$(sed -n 's/^# catch-up-timeout: *\([0-9][0-9]*\).*/\1/p' "$s" | head -1); t=${t:-120}
+  timeout "$t" bash "$s" >"$st/$n.log" 2>&1; rc=$?
+  if [ $rc -eq 0 ]; then rm -f "$s" "$st/$n".*; echo "ran: $n"
+  else
+    echo "rc=$rc timeout=$t at=$(date +%FT%T)" >"$st/$n.status"
+    [ $rc -eq 124 ] && { date +"timed out after ${t}s at %FT%T; output:"; cat "$st/$n.log"; } >"$st/$n.timedout" && echo "TIMED OUT after ${t}s: $n (give it a longer '# catch-up-timeout:' line; output in $st/$n.timedout)"
+  fi
 done
+# status files of jobs that are gone (deleted by hand); .timedout stays until the job succeeds (later offline tries
+# overwrite .status with rc=1, which must not hide that it times out whenever the device IS online)
+for f in "$st"/*; do [ -e "$f" ] || continue; b=$(basename "$f"); b=${b%.*}; [ -e ~/.cache/duo-pending-cmds/"$b" ] || rm -f "$f"; done
 # Who plays what (~/GodotProjects/play-record, dev.favourites()): read-only Steam sessions + playtime from the TV and
 # whichever Decks are reachable, arcade telemetry, voice comments -> favourites.md. It limits itself to every 15 min.
 pr=~/GodotProjects/play-record/play-record

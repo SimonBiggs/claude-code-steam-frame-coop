@@ -3,7 +3,8 @@ Description=Nightly full test sweep of duo-arena (03:30)
 
 [Timer]
 OnCalendar=*-*-* 03:30
-Persistent=true
+Persistent=false
+# 2026-11-27: was true; machine was off at 03:30 so it ran at 12:08 during play and Nathanael asked to stop it (lag). Missed nights are skipped now.
 
 [Install]
 WantedBy=timers.target

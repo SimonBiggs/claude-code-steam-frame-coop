@@ -1,0 +1,79 @@
+#!/bin/bash
+# stardew-mod-sync [mod-folder...]: ship Stardew mod updates from the Windows laptop to every device.
+# The laptop scp's mod folders into ~/incoming/stardew-from-laptop/ and that's all: stardew-mod-sync.path (systemd
+# user unit) sees it and stardew-mod-sync-auto runs this once the folder has been unchanged for 20 s
+# (log: ~/.cache/stardew-mod-sync.log). Running it by hand still works.
+# 1. Each mod folder (default: every folder in the incoming dir with a manifest.json) that differs from the Steam
+#    Machine's copy is backed up to ~/.cache/stardew-mod-backups/<name>-<oldversion> and rsync --delete'd in
+#    (the Steam Machine's own config.json is kept). New mods are added to ~/.config/stardew-mods.list.
+# 2. Every Deck in ~/.config/duo-arena/decks gets a ~/.cache/duo-pending-cmds/<deck>-stardew-smapi.sh job (offline
+#    Decks catch up through duo-catch-up) and online Decks run stardew-smapi-deck now, in parallel. A mod-only
+#    change copies files only: Steam is restarted only if a Deck's launch options are missing, and a Deck with
+#    Stardew running is skipped and retried later.
+# DECKS="a b" limits step 2 to those Decks.
+IN=~/incoming/stardew-from-laptop
+LG="$HOME/.local/share/Steam/steamapps/common/Stardew Valley"
+LIST=~/.config/stardew-mods.list
+BK=~/.cache/stardew-mod-backups
+PEND=~/.cache/duo-pending-cmds
+mkdir -p "$BK" "$PEND"
+touch "$LIST"
+ver() { grep -m1 '"Version"' "$1/manifest.json" 2>/dev/null | sed 's/.*"Version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/'; }
+
+SRCS=()
+if [ $# -gt 0 ]; then
+  for a in "$@"; do a="${a%/}"; [ -d "$a" ] || a="$IN/$a"; SRCS+=("$a"); done
+else
+  for d in "$IN"/*/; do [ -f "$d/manifest.json" ] && SRCS+=("${d%/}"); done
+fi
+[ ${#SRCS[@]} -gt 0 ] || { echo "no mod folders (with manifest.json) in $IN"; exit 1; }
+
+echo "== Steam Machine"
+for s in "${SRCS[@]}"; do
+  n=$(basename "$s")
+  [ -f "$s/manifest.json" ] || { echo "!!! $n: no manifest.json in $s - skipped"; continue; }
+  dst="$LG/Mods/$n"; new=$(ver "$s")
+  if [ -d "$dst" ] && [ -z "$(rsync -rcni --delete --exclude=/config.json "$s/" "$dst/")" ]; then
+    echo "$n $new: unchanged"
+  else
+    old=$(ver "$dst")
+    if [ -d "$dst" ]; then
+      b="$BK/$n-${old:-unknown}"; [ -e "$b" ] && b="$b-$(date +%Y%m%d-%H%M%S)"
+      cp -a "$dst" "$b" || { echo "!!! $n: backup to $b failed - not updated"; continue; }
+    fi
+    mkdir -p "$dst"
+    rsync -a --delete --exclude=/config.json "$s/" "$dst/" || { echo "!!! $n: copy failed"; continue; }
+    if [ -n "$old" ]; then echo "$n: $old -> $new (old copy in $b)"; else echo "$n: new mod $new"; fi
+  fi
+  grep -qxF "$n" "$LIST" || { echo "$n" >> "$LIST"; echo "  added '$n' to $LIST"; }
+done
+~/.local/bin/stardew-mod-deps "$LG/Mods" "$LIST"
+
+echo "== Decks"
+if [ -n "$DECKS" ]; then read -ra DL <<< "$DECKS"; else mapfile -t DL < <(grep -v '^\s*\(#\|$\)' ~/.config/duo-arena/decks); fi
+OUT=$(mktemp -d)
+for d in "${DL[@]}"; do
+  cat > "$PEND/$d-stardew-smapi.sh" <<EOF
+#!/bin/bash
+# One-off (duo-catch-up): SMAPI 4.5.2 + the mods in ~/.config/stardew-mods.list on $d, like the Steam Machine (queued by stardew-mod-sync $(date '+%F %T')). Idempotent.
+# catch-up-timeout: 300
+exec ~/.local/bin/stardew-smapi-deck $d
+EOF
+  ( if timeout 6 ssh -o BatchMode=yes -o ConnectTimeout=5 "$d" true 2>/dev/null; then
+      timeout 280 ~/.local/bin/stardew-smapi-deck "$d" > "$OUT/$d" 2>&1; rc=$?
+      [ $rc = 0 ] && rm -f "$PEND/$d-stardew-smapi.sh"
+      echo $rc > "$OUT/$d.rc"
+    else echo offline > "$OUT/$d.rc"; fi ) &
+done
+wait
+for d in "${DL[@]}"; do
+  rc=$(cat "$OUT/$d.rc" 2>/dev/null)
+  msg=$(grep -v '^\(cleared execstack\|launcher patched\|Steam is running - not editing\|!!! WARNING\)' "$OUT/$d" 2>/dev/null | tail -1 | sed "s/^[0-9-]* [0-9:]* $d: //; s/^$d: //")
+  case "$rc" in
+    offline) echo "$d: offline - queued, duo-catch-up installs it when it's back" ;;
+    0) echo "$d: $msg" ;;
+    124) echo "$d: timed out after 280 s - queued, will retry" ;;
+    *) echo "$d: ${msg:-failed (exit $rc)} - queued, will retry" ;;
+  esac
+done
+rm -rf "$OUT"

@@ -2,18 +2,40 @@
 # claude-say "text": speak through the TV speakers in the living room (Simon, 2026-10-17: "you'll need
 # to be able to talk to me"). Logged in said.log so voice-inject ignores the mic hearing it back.
 printf '%s\t%s\n' "$(date +%s)" "$(printf '%s' "$*" | tr '\t\n' '  ')" >> ~/.claude/said.log
-# Also show it in Minecraft chat when the game is connected to the mc bridge (Simon, 15:28).
-python3 - "$*" <<'PY' >/dev/null 2>&1 &
+# In-game subtitles (kids 2026-11-28: "subtitles whenever Claude talks"; Gaming Mode has no desktop captions).
+# Background, ~1 s probes, so speech is never delayed. Only games that are UP get the line: wl say and the mc bridge
+# both QUEUE text while the game is away, which would replay stale lines later. Says on stderr which targets got it;
+# none -> the old "no subtitles" note (no silent fallbacks).
+(
+	text="$(printf '%s' "$*" | tr '\t\n' '  ')"; got=()
+	# Wobbly Life: ClaudeBridge answers /ping; claudechat shows to_game.txt lines (a leading "!" is a buddy command).
+	if curl -s -m 1 127.0.0.1:7777/ping 2>/dev/null | grep -q '^pong'; then
+		~/WobblyMods/wl say "${text#!}" >/dev/null 2>&1 && got+=("Wobbly Life")
+	fi
+	# Minecraft: mc bridge GET /status says whether the game is connected (cheap); only then send the tellraw.
+	if curl -s -m 1 127.0.0.1:3001/status 2>/dev/null | grep -q '"connected": *true'; then
+		python3 - "$text" <<'PY2' >/dev/null 2>&1 && got+=("Minecraft")
 import json, sys, urllib.request
 cmd = "tellraw @a " + json.dumps({"rawtext": [{"text": "\u00a7bClaude: \u00a7f" + sys.argv[1]}]})
-try: urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:3001/cmd", data=cmd.encode()), timeout=5)
-except OSError: pass
-PY
+urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:3001/cmd", data=cmd.encode()), timeout=1)
+PY2
+	fi
+	# Arcade (duo-arena, addons/gdev/caption.gd: TV line + VR caption) when it runs.
+	arcade_pid=$(cat ~/GodotProjects/duo-arena/.dev/pid 2>/dev/null)
+	if [ -n "$arcade_pid" ] && kill -0 "$arcade_pid" 2>/dev/null; then
+		printf '%s' "$text" > ~/GodotProjects/duo-arena/.dev/caption.txt && got+=("Arcade")
+	fi
+	desktop=; systemctl --user show-environment 2>/dev/null | grep -q '^DISPLAY=' && desktop=1
+	if [ ${#got[@]} -gt 0 ]; then
+		echo "claude-say: in-game subtitles: $(IFS=,; echo "${got[*]}" | sed 's/,/, /g')" >&2
+	elif [ -n "$CLAUDE_SAY_AUDIO" ] && [ -z "$desktop" ]; then
+		echo "claude-say: no subtitles (no desktop display, e.g. Gaming Mode) - speech only" >&2
+	elif [ -z "$CLAUDE_SAY_AUDIO" ]; then
+		echo "claude-say: no in-game subtitle target (Wobbly Life / Minecraft / Arcade not running)" >&2
+	fi
+) </dev/null >/dev/null &
 # Simon (15:28): "I don't think we need audio anymore. Just use the text." CLAUDE_SAY_AUDIO=1 speaks too.
 [ -z "$CLAUDE_SAY_AUDIO" ] && exit 0
-# No silent fallbacks: captions need a desktop display; in Gaming Mode the user manager has none.
-systemctl --user show-environment 2>/dev/null | grep -q '^DISPLAY=' \
-	|| echo "claude-say: no subtitles (no desktop display, e.g. Gaming Mode) - speech only" >&2
 # Where to play (2026-11-20): while the Steam Frame streams, SteamVR makes vrlink-sink the default sink, so a plain
 # pw-play spoke only in the headset and the room never heard the answer. say-sinks names the TV/room speakers AND the
 # headset (when streaming); CLAUDE_SAY_TO=room|headset|all (default all). It warns (log + channel) when the room
@@ -23,10 +45,6 @@ if [ -z "$sinks" ]; then
 	echo "claude-say: no TV speakers or headset found: playing on the default sink ($(pactl get-default-sink 2>/dev/null))" >&2
 	printf '%s claude-say: no TV speakers or headset: default sink\n' "$(date '+%F %T')" >> ~/.claude/say-audio.log
 fi
-# The words also show in the arcade when it runs (addons/gdev/caption.gd: TV line + VR caption): Gaming Mode has no
-# desktop subtitles, and the VR player can't see the TV.
-arcade_pid=$(cat ~/GodotProjects/duo-arena/.dev/pid 2>/dev/null)
-[ -n "$arcade_pid" ] && kill -0 "$arcade_pid" 2>/dev/null && printf '%s' "$*" > ~/GodotProjects/duo-arena/.dev/caption.txt
 (
 	# One line at a time (David 19:08: "your voice is overlapping"). Streaming sentence by sentence
 	# (~/.local/share/kokoro/say-stream.py) sounded weird to Simon (19:09), so the whole line is rendered first.

@@ -690,7 +690,13 @@ export async function debt() {
   for (const dir of [join(HOME, ".cache/duo-deploy-pending"), join(HOME, ".cache/duo-pending-cmds")])
     for (const f of await readdir(dir).catch(() => [] as string[])) {
       const st = await stat(join(dir, f)).catch(() => null);
-      if (!st || now - st.mtimeMs < 3 * DAY) continue;
+      if (!st) continue;
+      // A one-off job that duo-catch-up had to kill (its timeout) ran while the device WAS online: not "device offline"
+      // (2026-11-28: family-link installs on david/abigail/simon-deck were killed at 120 s every try for weeks).
+      const tout = dir.endsWith("cmds") ? await readFile(join(HOME, ".cache/duo-pending-status", f + ".timedout"), "utf8").catch(() => "") : "";
+      if (tout) { issues.push({ kind: "job-timeout", what: `one-off job ${f}: ${tout.split("\n")[0]} (the device was online; ${Math.floor((now - st.mtimeMs) / DAY)} days queued)`,
+        fix: `read ~/.cache/duo-pending-status/${f}.timedout; give the job a longer '# catch-up-timeout: SECONDS' line (or make it faster), delete the .timedout file, then let duo-catch-up retry` }); continue; }
+      if (now - st.mtimeMs < 3 * DAY) continue;
       const up = linkUp[aliasOf(f) ?? ""]?.up === true;
       issues.push({ kind: "device-behind", what: `${dir.endsWith("cmds") ? "one-off job" : "deploy"} ${f} waiting ${Math.floor((now - st.mtimeMs) / DAY)} days (${up ? "device ONLINE: the job keeps failing or waits for its moment" : "device offline"})`,
         fix: up ? `read the job/marker and run it by hand to see why it fails (one-off jobs may wait on purpose, e.g. for Steam to close); journalctl --user -u duo-catch-up` : "switch the device on with Developer Mode (duo-catch-up delivers it within 2 min); delete the marker if the device is gone" });

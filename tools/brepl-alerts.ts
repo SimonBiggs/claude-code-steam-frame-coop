@@ -352,6 +352,23 @@ export function startAll() {
   tail("oom", "journalctl -k -f -n0 -o cat", /Out of memory|oom-kill|Killed process/i);
   tail("watchdog", `tail -n0 -F ${HOME}/.claude/watchdog.log`, /./);
 
+  // Tech debt nobody acted on (2026-11-29: dev.debt listed 13 items for days; agents saw the list and moved on). Every
+  // 6 h (checked hourly, so a fresh brepl whose dev module isn't loaded yet still runs it soon) dev.debt() runs and the
+  // kinds a Claude can fix from here are posted; it posts again only when that list changes (digits masked). Devices
+  // that are simply offline need a person to switch them on, so they're left out.
+  let debtAt = 0, debtLast: string | null = null;
+  add("tech-debt", 3600, async () => {
+    const dev = (globalThis as any).dev;
+    if (!dev?.debt || !(await stat(join(HOME, "GodotProjects/duo-arena")).catch(() => null))) return debtLast;  // a Deck, or not loaded yet
+    if (Date.now() - debtAt < 6 * 3600_000) return debtLast;
+    debtAt = Date.now();
+    const r = await dev.debt().catch((e: any) => ({ issues: [{ kind: "debt-scan-failed", what: String(e).slice(0, 200) }] }));
+    const todo = (r?.issues ?? []).filter((i: any) => !(i.kind === "device-behind" && /device offline/.test(i.what)));
+    const kinds = [...new Set(todo.map((i: any) => i.kind))].sort();
+    debtLast = todo.length ? `tech debt: ${todo.length} item(s) to fix now (${kinds.join(", ")}): run dev.debt() and fix them at once (skill fix-tech-debt)` : null;
+    return debtLast;
+  }, { recovered: "tech debt: dev.debt() is clean (apart from offline devices)" });
+
   // Errors in the live game (gdev) and in offscreen test runs.
   add("game-errors", 3, async () => {
     const logs: string[] = [];
