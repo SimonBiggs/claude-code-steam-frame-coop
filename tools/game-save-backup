@@ -1,0 +1,363 @@
+#!/bin/bash
+# game-save-backup: rolling backups of the saves of every game the family plays most (play-record's measured top
+# list + each person's top games) and of our own Godot games, from the Steam Machine and every Deck, kept on the
+# Steam Machine. One data-driven tool: the GAME TABLE below holds AppId, title and save folders per game. Stardew and
+# RetroArch have their own tools (save health / battery-save checks) that share save-backup-lib.sh with this one.
+#
+#   game-save-backup [--if-due MIN] [MACHINE...]     snapshot (default: tv + every Deck in ~/.config/duo-arena/decks)
+#   game-save-backup --list [MACHINE] [GAME]         snapshots + the files in the newest one (GAME = table id)
+#   game-save-backup --coverage                      every most-played game: which tool backs it up, or why not
+#   game-save-backup --probe [MACHINE]               what it would back up there (loc, folder, excludes), RUNNING, WARN
+#   game-save-backup restore MACHINE GAME PATH [SNAPSHOT|latest] [LOC] [TARGET_LOC]
+#                     put one save file/folder back on a machine from the Steam Machine (nobody touches the device).
+#                     PATH = its path in the snapshot, its name, or a unique part of it. Refuses while that game
+#                     runs there, snapshots that machine first, moves the current copy aside to
+#                     ~/.cache/game-restore-aside/ on it (never deletes). From a cloud-<id> snapshot: ac/... files go
+#                     to the live folder (TARGET_LOC if several); remote/... (Steam Cloud API games) only with
+#                     TARGET_LOC = that cloud loc, said out loud.
+#   game-save-backup --ack                           blanking warnings seen: hide the current ones from dev.debt
+#   game-save-backup --debt                          dev.debt lines "kind|what|fix" (exit 0)
+#   game-save-backup --self-test                     fixtures: table, snapshot, excludes, running game, blanking,
+#                                                    restore, play-record coverage
+#
+# Where: ~/Backups/game-saves/<machine>/<game>.<loc>/<YYYY-MM-DD_HHMMSS>/ (save-backup-lib.sh: hard-linked, read-only,
+# only when something changed, newest KEEP=30). locs per game, whatever exists on that machine:
+#   native[-N]        a home: folder (Linux build), e.g. ~/.config/unity3d/<company>/<game>
+#   proton[-N]        a pfx: folder inside steamapps/compatdata/<appid>/pfx/drive_c/users/steamuser (every library)
+#   cloud-<account>   Steam's own per-account folder userdata/<account>/<appid> (always, when it has files): ac/ =
+#                     Steam Cloud's copy of the save folder, which on a machine with several Steam accounts is the ONLY
+#                     copy of the other accounts' saves (Steam empties the live folder on a switch); remote/ = the
+#                     save itself for games using the Steam Cloud API (Tiny and Big, Crash 4, Spyro, Toki Tori 2)
+#   godot-<game>.native   our Godot games' user:// (~/.local/share/godot/app_userdata/<name>; caches/logs excluded)
+# The table updates itself from play-record: a game that becomes one of the most played without a table line is
+# backed up as "?" (its Steam Cloud folder only) and flagged in dev.debt with the folders that look like its saves.
+# Running: a game is skipped while its Steam AppId runs (reaper "SteamLaunch AppId=N" or a process under
+# steamapps/common/<installdir>/), Godot games while a real (non-test) Godot runs - the rest of that machine is still
+# backed up. It only READS saves; it never changes saves, games or Steam settings; `restore` writes only when asked.
+# History: 2026-11-30, two-ants after stardew-save-backup + retroarch-save-backup: the other most-played games
+# (Dungeon Clawler 25 h, FF Resonance 21 h, Sable 16 h ...) and our own games had no backup off the device.
+BK=${GAME_BK:-$HOME/Backups/game-saves}
+KEEP=${KEEP:-30}
+LOG=${LOG:-$HOME/.cache/game-save-backup.log}
+SB_NAME=game-save-backup SB_WHAT=games
+PLAYREC=${PLAYREC:-$HOME/GodotProjects/play-record/data}
+FAMILY_GAMES=${FAMILY_GAMES:-$HOME/.config/family-games/games.tsv}
+. "$(dirname "$(realpath "$0")")/save-backup-lib.sh" || { echo "game-save-backup: save-backup-lib.sh missing next to it"; exit 1; }
+WARN_DAYS=14
+
+# Files that are never saves (not copied, not compared): engine caches, logs, analytics, screenshots.
+DEFAULT_EXCL='Unity/|*.log|Player-prev.log|log.txt|shader_cache/|vulkan/|logs/|Crashes/|Screenshots/|dxvk/'
+GODOT_EXCL='gdev/|objectdb_snapshots/|test_saves/|telemetry_test.jsonl|telemetry_outbox.json|boot/'
+
+# THE GAME TABLE. id <TAB> appid <TAB> title (exactly as play-record names it) <TAB> save folders <TAB> flags
+# save folders, "|"-separated:  home:REL (from ~)  pfx:REL (from the Proton prefix's drive_c/users/steamuser)
+#   cloud = its saves ARE Steam's userdata folder (Steam Cloud API; that folder is backed up for every game anyway)
+#   ?     = not found yet (flagged in dev.debt; the probe lists likely folders on machines where it is installed)
+#   tool:NAME = backed up by that tool;  ignore = not a game (reason in flags)
+# flags: may-be-empty = no save files is normal (nothing to keep but settings), so no warning when none are found.
+# Every folder here was seen on a real machine (TV / samuel-deck, 2026-11-30); a pfx: twin of a home: folder (or the
+# other way round) comes from Steam Cloud's own root mapping (ac/WinAppDataLocalLow/<same path>) on that machine.
+TABLE='
+stardew	413150	Stardew Valley	tool:stardew-save-backup
+retroarch	1118310	RetroArch	tool:retroarch-save-backup
+dungeon-clawler	2356780	Dungeon Clawler	home:.config/unity3d/Stray Fawn Studio/Dungeon Clawler|pfx:AppData/LocalLow/Stray Fawn Studio/Dungeon Clawler
+ff-resonance	3259780	FINAL FANTASY RESONANCE	pfx:AppData/Local/FFRS|pfx:AppData/Local/FFRS_DEMO
+sable	757310	Sable	pfx:AppData/LocalLow/Shedworks/Sable
+superliminal	1049410	Superliminal	home:.config/unity3d/PillowCastle/SuperliminalSteam|pfx:AppData/LocalLow/PillowCastle/SuperliminalSteam
+stick-fight	674940	Stick Fight: The Game	pfx:AppData/LocalLow/Landfall West/Stick Fight_ The Game	may-be-empty
+planet-crafter	1284190	The Planet Crafter	pfx:AppData/LocalLow/MijuGames/Planet Crafter
+tiny-and-big	205910	Tiny and Big: Grandpa'"'"'s Leftovers	cloud
+ratchet-clank	1895880	Ratchet & Clank: Rift Apart	pfx:Documents/Ratchet & Clank - Rift Apart|pfx:AppData/Roaming/Insomniac Games/Ratchet & Clank - Rift Apart
+wobbly-life	1211020	Wobbly Life	pfx:AppData/LocalLow/RubberBandGames/Wobbly Life
+outer-wilds	753640	Outer Wilds	pfx:AppData/LocalLow/Mobius Digital/Outer Wilds
+hollow-knight	367520	Hollow Knight	home:.config/unity3d/Team Cherry/Hollow Knight|pfx:AppData/LocalLow/Team Cherry/Hollow Knight
+silksong	1030300	Hollow Knight: Silksong	home:.config/unity3d/Team Cherry/Hollow Knight Silksong|pfx:AppData/LocalLow/Team Cherry/Hollow Knight Silksong
+crash-4	1378990	Crash Bandicoot™ 4: It’s About Time	cloud
+spyro	996580	Spyro™ Reignited Trilogy	cloud|pfx:AppData/Local/Falcon/Saved
+dominion	1131620	Dominion	pfx:AppData/Roaming/TempleGates/Dominion
+igtap	4364730	IGTAP: an Incremental Game That'"'"'s Also a Platformer	home:.config/unity3d/Pepper tango games/IGTAPfullGame|pfx:AppData/LocalLow/Pepper tango games/IGTAPfullGame
+toki-tori-2	201420	Toki Tori 2+	cloud|home:.local/share/twotribes/toki_tori_2+
+architect-life	1296400	Architect Life: A House Design Simulator	pfx:AppData/Local/Architect/Saved
+dino-haven	3463510	Dino Haven	?
+stick-a-fork	5345040	Stick A Fork	?
+to-the-core	1988550	To The Core	?
+wielders	3546610	Wielders of the Essence	?
+spacewar	480	App 480	ignore	Steamworks test app (Spacewar) that some LAN/non-Steam games borrow; no saves of its own
+'
+
+# table: the static rows, then one godot-<slug> row per game in ~/.config/family-games/games.tsv (+ the arcade),
+# then a "?" row per most-played game that has no row yet (auto, from play-record).
+slug() { tr 'A-Z' 'a-z' <<< "$1" | sed 's/[^a-z0-9]\+/-/g; s/^-//; s/-$//'; }
+godot_rows() {
+  local t
+  { echo "Duo Arena"; grep -v '^\s*\(#\|$\)' "$FAMILY_GAMES" 2>/dev/null | cut -f1; } | sort -u | while read -r t; do
+    [ -n "$t" ] && printf 'godot-%s\t-\t%s\thome:.local/share/godot/app_userdata/%s\n' "$(slug "$t")" "$t" "$t"
+  done
+}
+# popular: "title<TAB>appid" for every game in play-record's measured lists (all machines + each person)
+popular() {
+  python3 - "$PLAYREC" <<'PY' 2>/dev/null
+import json, os, sys
+d = sys.argv[1]
+s = json.load(open(os.path.join(d, "summary.json"))); n = json.load(open(os.path.join(d, "names.json")))
+inv = {}
+for k, v in n.items():
+    if k.isdigit() and int(k) < 10**8: inv.setdefault(v, k)
+titles = [t for t, _ in s.get("measured_30d", {}).get("all", [])]
+for p in s.get("people", {}).values():
+    for key in ("top30", "top7", "steam_2wks"): titles += [t for t, _ in p.get(key, [])]
+seen = set()
+for t in titles:
+    a = inv.get(t, "")
+    if not a and t.startswith("App ") and t[4:].isdigit() and int(t[4:]) < 10**8: a = t[4:]   # unnamed Steam app
+    if t not in seen: seen.add(t); print(f"{t}\t{a}")
+PY
+}
+table() {
+  local rows t a
+  rows=$(printf '%s\n' "$TABLE" | grep -v '^\s*$'; godot_rows)
+  printf '%s\n' "$rows"
+  popular | while IFS=$'\t' read -r t a; do
+    [ -n "$a" ] || continue                                        # "App 1207..." = a non-Steam shortcut: ours
+    printf '%s\n' "$rows" | awk -F'\t' -v a="$a" -v t="$t" '$2 == a || $3 == t {f=1} END {exit !f}' && continue
+    printf 'auto-%s\t%s\t%s\t?\tauto\n' "$a" "$a" "$t"
+  done
+}
+
+probe() {
+  [ -n "$GSB_FAKE_PROBE" ] && { cat "$GSB_FAKE_PROBE"; return; }   # self-test only
+  { gamecheck_src
+    printf 'TABLE=%q\nDEFAULT_EXCL=%q\nGODOT_EXCL=%q\n' "$(table)" "$DEFAULT_EXCL" "$GODOT_EXCL"
+    cat <<'EOF'
+S=~/.local/share/Steam
+libs=""; lseen=""
+for l in $S $(grep -o '"path"[[:space:]]*"[^"]*"' $S/steamapps/libraryfolders.vdf 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/'); do
+  [ -d "$l/steamapps" ] || continue; r=$(realpath "$l"); case " $lseen " in *" $r "*) continue ;; esac; lseen="$lseen $r"; libs="$libs
+$l"
+done
+psall=$(ps -eo pid=,args=)
+# a real Godot game (not a test/tool Godot: deck-game-check's rule, SAVE_TEST=1 = godot-test)
+godot_run=""
+while read -r pid rest; do
+  case "$rest" in *[Gg]odot*) ;; *) continue ;; esac
+  tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx 'SAVE_TEST=1' && continue
+  type deck_game_filter >/dev/null 2>&1 && [ -n "$(printf '%s %s\n' "$pid" "$rest" | deck_game_filter)" ] && godot_run=1
+done <<< "$psall"
+seen=""
+emit() { [ -d "$2" ] || return 1; local r; r=$(realpath "$2"); case " $seen " in *" $r "*) return 0 ;; esac; seen="$seen $r"; printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+while IFS=$'\t' read -r id appid title paths flags; do
+  [ -n "$id" ] || continue
+  case "$paths" in tool:*|ignore) continue ;; esac
+  excl=$DEFAULT_EXCL; [ "$appid" = - ] && excl="$DEFAULT_EXCL|$GODOT_EXCL"
+  run=0; launched=0
+  if [ "$appid" = - ]; then [ -n "$godot_run" ] && run=1
+  else
+    grep -qE "SteamLaunch AppId=$appid( |\$)" <<< "$psall" && run=1
+    while read -r lib; do [ -n "$lib" ] || continue
+      m="$lib/steamapps/appmanifest_$appid.acf"
+      if [ -f "$m" ]; then dir=$(sed -n 's/.*"installdir"[[:space:]]*"\(.*\)".*/\1/p' "$m" | head -1)
+        [ -n "$dir" ] && grep -qF "/steamapps/common/$dir/" <<< "$psall" && run=1; fi
+      [ -d "$lib/steamapps/compatdata/$appid/pfx" ] && launched=1
+    done <<< "$libs"
+  fi
+  [ $run = 1 ] && printf 'RUNNING\t%s\n' "$id"
+  found=0; nn=0; np=0
+  IFS='|' read -ra parts <<< "$paths"
+  for p in "${parts[@]}"; do
+    case "$p" in
+      home:*) nn=$((nn + 1)); emit "$id.native$([ $nn -gt 1 ] && echo "-$nn")" "$HOME/${p#home:}" "$excl" && found=1 ;;
+      pfx:*) while read -r lib; do [ -n "$lib" ] || continue
+          d="$lib/steamapps/compatdata/$appid/pfx/drive_c/users/steamuser/${p#pfx:}"; [ -d "$d" ] || continue
+          np=$((np + 1)); emit "$id.proton$([ $np -gt 1 ] && echo "-$np")" "$d" "$excl" && found=1
+        done <<< "$libs" ;;
+    esac
+  done
+  if [ "$appid" != - ]; then
+    for a in $S/userdata/*/$appid; do
+      [ -n "$(find "$a" -type f ! -name remotecache.vdf -print -quit 2>/dev/null)" ] || continue
+      acct=${a%/"$appid"}; emit "$id.cloud-${acct##*/}" "$a" "" && found=1
+    done
+  fi
+  if [ "$paths" = "?" ]; then
+    inst=$launched; while read -r lib; do [ -n "$lib" ] && [ -f "$lib/steamapps/appmanifest_$appid.acf" ] && inst=1; done <<< "$libs"
+    [ $inst = 1 ] || [ $found = 1 ] || continue
+    c=""
+    while read -r lib; do [ -n "$lib" ] || continue
+      u="$lib/steamapps/compatdata/$appid/pfx/drive_c/users/steamuser"; [ -d "$u" ] || continue
+      c="$c $(find "$u/AppData/Local" "$u/AppData/LocalLow" "$u/AppData/Roaming" "$u/Documents" "$u/Saved Games" -mindepth 1 -maxdepth 2 -type d 2>/dev/null \
+        | grep -v -i -E '/(Microsoft|Temp|dxvk|openvr|UnrealEngine|vkd3d|NVIDIA|D3DSCache|CEF|Unity|mesa_shader_cache|My Music|My Pictures|My Videos|Downloads|Templates|Steam)(/|$)' \
+        | while read -r d; do [ -n "$(find "$d" -maxdepth 1 -type f -print -quit)" ] && printf '"pfx:%s" ' "${d#"$u"/}"; done)"
+    done <<< "$libs"
+    w=$(printf '%s' "$title" | awk '{print $1}')
+    for d in ~/.config/unity3d/*/* ~/.local/share/* ~/.config/*; do case "${d,,}" in *"${w,,}"*) [ -d "$d" ] && c="$c \"home:${d#"$HOME"/}\"" ;; esac; done
+    printf 'WARN\t%s (%s): save folder not in the table - only %s backed up. Likely folders here:%s\n' "$title" "$appid" \
+      "$([ $found = 1 ] && echo "its Steam cloud folder is" || echo "nothing is")" "${c:- none found}"
+  elif [ $found = 0 ] && [ $launched = 1 ] && [ "$flags" != may-be-empty ] && [ "$paths" != cloud ]; then
+    printf 'WARN\t%s (%s) was started here (Proton prefix exists) but none of its save folders exist: %s\n' "$title" "$appid" "$paths"
+  fi
+done <<< "$TABLE"
+echo RUNNING=0
+EOF
+  } | on "$1"
+}
+
+# blank_check PREV NEW: a save file that is now 0 bytes / all zeros; for cloud-<id> and godot locs also the whole
+# folder losing over half its bytes or all its files (a live folder emptying is usually Steam switching accounts:
+# that account's saves stay in its cloud-<id> folder, so that alone is no warning).
+blank_check() {
+  local prev="$1" new="$2" loc f rel n ps ns pt nt pc nc
+  [ -d "$prev" ] && [ -d "$new" ] || return 0
+  loc=$(basename "$(dirname "$new")")
+  while IFS= read -r -d '' f; do
+    rel=${f#"$prev"/}; case "$rel" in *.vdf|*.png|*.jpg|*.ini|*.cfg|*.json.bak) continue ;; esac
+    n="$new/$rel"; [ -f "$n" ] || continue
+    [ "$(stat -c %i "$f")" = "$(stat -c %i "$n")" ] && continue          # hard link = unchanged
+    ps=$(stat -c %s "$f"); ns=$(stat -c %s "$n")
+    if [ "$ns" = 0 ]; then [ "$ps" -gt 0 ] && printf '%s\tnow 0 bytes (was %s)\n' "$rel" "$ps"
+    elif [ "$(meaningful "$n")" = 0 ] && [ "$(meaningful "$f")" -gt 0 ]; then printf '%s\tnow all zeros (%s bytes)\n' "$rel" "$ns"; fi
+  done < <(find "$prev" -type f -print0)
+  case "$loc" in *.cloud-*|godot-*) ;; *) return 0 ;; esac
+  pt=$(find "$prev" -type f ! -name '*.vdf' -printf '%s\n' | awk '{s+=$1} END {print s+0}'); nt=$(find "$new" -type f ! -name '*.vdf' -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+  pc=$(find "$prev" -type f ! -name '*.vdf' | wc -l); nc=$(find "$new" -type f ! -name '*.vdf' | wc -l)
+  if [ "$pc" -gt 0 ] && [ "$nc" = 0 ]; then printf '(whole folder)\tall %s save files gone\n' "$pc"
+  elif [ "$pt" -ge 4096 ] && [ $((nt * 2)) -lt "$pt" ]; then printf '(whole folder)\tshrank from %s to %s bytes\n' "$pt" "$nt"; fi
+}
+sb_after_snapshot() { blank_record "$@"; }
+sb_summary() { echo "$(find "$1" -type f ! -name '*.vdf' | wc -l) files"; }
+sb_list_items() { find "$1/" -type f ! -name '*.vdf' -printf '%P  (%s bytes)\n' 2>/dev/null | sort | head -${LIST_MAX:-15}; }
+
+# coverage: "status<TAB>title<TAB>detail" for every most-played game and every Godot game of ours
+coverage() {
+  local tb t a row
+  tb=$(table)
+  popular | while IFS=$'\t' read -r t a; do
+    if [ -z "$a" ]; then printf 'not-steam\t%s\tno Steam AppId (a non-Steam shortcut: our Godot games are covered by their godot-* rows)\n' "$t"; continue; fi
+    row=$(printf '%s\n' "$tb" | awk -F'\t' -v a="$a" '$2 == a' | head -1)
+    case "$(cut -f4 <<< "$row")" in
+      tool:*) printf 'covered\t%s\tby %s\n' "$t" "$(cut -f4 <<< "$row" | cut -d: -f2)" ;;
+      ignore) printf 'ignored\t%s\t%s\n' "$t" "$(cut -f5 <<< "$row")" ;;
+      "?") if [ "$(cut -f5 <<< "$row")" = auto ]; then printf 'NO-ENTRY\t%s\tappid %s: most played but not in the table (backed up as "?": its Steam Cloud folder only)\n' "$t" "$a"
+           else printf 'UNKNOWN\t%s\tappid %s: save folder not found yet (its Steam Cloud folder only)\n' "$t" "$a"; fi ;;
+      *) printf 'covered\t%s\t%s\n' "$t" "$(cut -f1 <<< "$row")" ;;
+    esac
+  done
+  printf '%s\n' "$tb" | awk -F'\t' '$2 == "-" {print "covered\t" $3 "\t" $1 " (our game)"}'
+}
+
+case "$1" in
+--self-test)
+  T=$(mktemp -d); trap 'chmod -R u+w "$T"; rm -rf "$T"' EXIT; fail=0
+  ok() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+  tb=$(printf '%s\n' "$TABLE" | grep -v '^\s*$')
+  ok "table: 4-5 tab-separated fields per row" '[ -z "$(awk -F"\t" "NF < 4 || NF > 5" <<< "$tb")" ]'
+  ok "table: ids and appids unique" '[ -z "$(cut -f1 <<< "$tb" | sort | uniq -d)$(cut -f2 <<< "$tb" | sort | uniq -d)" ]'
+  ok "table: every save folder is home:/pfx:/cloud/?/tool:/ignore" '[ -z "$(cut -f4 <<< "$tb" | tr "|" "\n" | grep -v -E "^(home:.+|pfx:.+|cloud|\?|tool:[a-z-]+|ignore)$")" ]'
+  BK="$T/bk"; S="$T/src"; mkdir -p "$S/Saves" "$S/Unity/Analytics" "$S/shader_cache"
+  head -c 4096 /dev/urandom > "$S/Saves/Slot_1.save"; echo prog > "$S/Progress.json"; echo junk > "$S/Unity/Analytics/e"; echo c > "$S/shader_cache/x"; echo l > "$S/Player.log"
+  snapshot_one tv dc.native "$S" "$DEFAULT_EXCL|$GODOT_EXCL" >/dev/null; s1=$(readlink "$T/bk/tv/dc.native/latest")
+  ok "first snapshot" '[ -n "$s1" ] && cmp -s "$S/Saves/Slot_1.save" "$T/bk/tv/dc.native/$s1/Saves/Slot_1.save"'
+  ok "snapshot files are read-only" '[ ! -w "$T/bk/tv/dc.native/$s1/Saves/Slot_1.save" ]'
+  ok "caches / logs / analytics excluded" '[ ! -e "$T/bk/tv/dc.native/$s1/Unity" ] && [ ! -e "$T/bk/tv/dc.native/$s1/shader_cache" ] && [ ! -e "$T/bk/tv/dc.native/$s1/Player.log" ]'
+  echo more > "$S/Unity/Analytics/e"; echo l2 >> "$S/Player.log"
+  ok "a changed cache alone -> no new snapshot" 'snapshot_one tv dc.native "$S" "$DEFAULT_EXCL" | grep -q unchanged'
+  sleep 1.1; head -c 4096 /dev/zero > "$S/Saves/Slot_1.save"; out=$(snapshot_one tv dc.native "$S" "$DEFAULT_EXCL"); s2=$(readlink "$T/bk/tv/dc.native/latest")
+  ok "change -> new snapshot, unchanged files hard-linked" '[ "$s2" != "$s1" ] && [ "$(stat -c %i "$T/bk/tv/dc.native/$s1/Progress.json")" = "$(stat -c %i "$T/bk/tv/dc.native/$s2/Progress.json")" ]'
+  ok "all-zero save is warned" 'grep -q "dc.native|Saves/Slot_1.save|$s1|$s2|now all zeros" "$T/bk/tv/.blank-warnings" && echo "$out" | grep -q "looks BLANKED"'
+  ok "live folder: files vanishing (account switch) is not warned" 'sleep 1.1; rm "$S/Progress.json"; snapshot_one tv dc.native "$S" "$DEFAULT_EXCL" >/dev/null; [ $(wc -l < "$T/bk/tv/.blank-warnings") = 1 ]'
+  C="$T/cloud"; mkdir -p "$C/remote"; head -c 8192 /dev/urandom > "$C/remote/default.save"; snapshot_one tv tb.cloud-42 "$C" >/dev/null
+  sleep 1.1; rm "$C/remote/default.save"; echo x > "$C/remotecache.vdf"; snapshot_one tv tb.cloud-42 "$C" >/dev/null
+  ok "cloud folder losing all its saves is warned" 'grep -q "tb.cloud-42|(whole folder)|.*all 1 save files gone" "$T/bk/tv/.blank-warnings"'
+  ok "--debt shows the warnings" '[ $(GAME_BK="$T/bk" DECKS_FILE=/dev/null PLAYREC=/nonexistent "$0" --debt | grep -c "^game-save|") = 2 ]'
+  GAME_BK="$T/bk" "$0" --ack >/dev/null
+  ok "--ack hides them" '! GAME_BK="$T/bk" DECKS_FILE=/dev/null PLAYREC=/nonexistent "$0" --debt | grep -q "^game-save|"'
+  for i in 1 2 3; do sleep 1.1; echo $i >> "$S/Saves/Slot_1.save"; KEEP=2 snapshot_one tv dc.native "$S" >/dev/null; done
+  ok "prune keeps the newest KEEP" '[ $(ls -d "$T"/bk/tv/dc.native/20* | wc -l) = 2 ]'
+  # one game running: only its locs wait, the other game is backed up
+  A="$T/a"; B="$T/b"; mkdir -p "$A" "$B"; echo a > "$A/s"; echo b > "$B/s"
+  printf 'ga.native\t%s\t\ngb.native\t%s\t\nRUNNING\tga\nRUNNING=0\n' "$A" "$B" > "$T/probe"
+  out=$(GSB_FAKE_PROBE="$T/probe" BK="$T/bk3" backup_machine tv games)
+  ok "running game skipped, the other backed up" '[ ! -d "$T/bk3/tv/ga.native" ] && [ -d "$T/bk3/tv/gb.native/latest" ] && echo "$out" | grep -q "ga is running"'
+  # restore: from a live loc (aside kept), refusal while running, from a cloud ac/ copy into the live folder
+  L="$T/live/Dungeon Clawler"; CL="$T/ud"; mkdir -p "$L/Saves" "$CL/ac/WinAppDataLocalLow/Stray Fawn Studio/Dungeon Clawler/Saves"
+  echo broken > "$L/Saves/Slot_1.save"; head -c 999 /dev/urandom > "$CL/ac/WinAppDataLocalLow/Stray Fawn Studio/Dungeon Clawler/Saves/Slot_1.save"
+  printf 'dungeon-clawler.native\t%s\t\ndungeon-clawler.cloud-42\t%s\t\nRUNNING=0\n' "$L" "$CL" > "$T/probe"
+  GSB_FAKE_PROBE="$T/probe" BK="$T/bk2" backup_machine tv >/dev/null
+  E="HOME=$T GSB_FAKE_PROBE=$T/probe GAME_BK=$T/bk2 LOG=$T/log"
+  ok "ambiguous PATH -> asks for LOC" '! env $E "$0" restore tv dungeon-clawler Slot_1.save >/dev/null 2>&1'
+  env $E "$0" restore tv dungeon-clawler Slot_1.save latest dungeon-clawler.cloud-42 >"$T/r.out" 2>&1
+  ok "restore cloud ac/ copy -> live folder" 'cmp -s "$L/Saves/Slot_1.save" "$CL/ac/WinAppDataLocalLow/Stray Fawn Studio/Dungeon Clawler/Saves/Slot_1.save" && [ -w "$L/Saves/Slot_1.save" ]'
+  ok "restore keeps the replaced file aside" 'grep -q broken "$T"/.cache/game-restore-aside/Slot_1.save-*'
+  ok "restore snapshots first" 'grep -rlq broken "$T/bk2/tv/dungeon-clawler.native/"'
+  ok "cloud folder untouched" '[ $(find "$CL" -type f | wc -l) = 1 ]'
+  printf 'dungeon-clawler.native\t%s\t\nRUNNING\tdungeon-clawler\nRUNNING=0\n' "$L" > "$T/probe"
+  ok "restore refuses while that game runs" '! env $E "$0" restore tv dungeon-clawler Saves/Slot_1.save latest dungeon-clawler.native >/dev/null 2>&1'
+  # play-record coverage: a most-played game without a row is flagged; known rows / tools / non-Steam are not
+  P="$T/pr"; mkdir -p "$P"
+  printf '{"measured_30d":{"all":[["Sable",9],["Brand New Game",8],["Stardew Valley",7],["App 1207852026638106624",5]]},"people":{"X":{"top30":[["Dino Haven",3]]}}}' > "$P/summary.json"
+  printf '{"757310":"Sable","999999":"Brand New Game","413150":"Stardew Valley","3463510":"Dino Haven"}' > "$P/names.json"
+  cv=$(PLAYREC="$P" FAMILY_GAMES=/dev/null coverage)
+  ok "coverage: new popular game -> NO-ENTRY" 'grep -q "^NO-ENTRY	Brand New Game" <<< "$cv"'
+  ok "coverage: table / tool / unknown rows" 'grep -q "^covered	Sable	sable" <<< "$cv" && grep -q "^covered	Stardew Valley	by stardew-save-backup" <<< "$cv" && grep -q "^UNKNOWN	Dino Haven" <<< "$cv"'
+  ok "coverage: our Godot arcade always has a row" 'grep -q "^covered	Duo Arena	godot-duo-arena" <<< "$cv"'
+  ok "debt flags the new popular game" 'PLAYREC="$P" GAME_BK="$T/bk" DECKS_FILE=/dev/null "$0" --debt | grep -q "^game-backup|Brand New Game"'
+  ok "auto row gets backed up as ?" 'PLAYREC="$P" FAMILY_GAMES=/dev/null table | grep -q "^auto-999999	999999	Brand New Game	?	auto$"'
+  pr=$(probe tv)
+  ok "probe on this machine: RUNNING=0/1 line, every loc is <game>.<kind>" 'echo "$pr" | grep -q "^RUNNING=[01]$" && [ -z "$(echo "$pr" | grep -v -e "^RUNNING" -e "^WARN" | cut -f1 | grep -v -E "^[a-z0-9-]+\.(native|proton|cloud-[0-9]+)(-[0-9]+)?$")" ]'
+  [ $fail = 0 ] && echo "game-save-backup self-test: PASS" || echo "game-save-backup self-test: FAIL"
+  exit $fail ;;
+--list) [ -n "$3" ] && export SB_LOC_GLOB="$3.*"; list_snapshots ${2:+"$2"}; exit 0 ;;
+--coverage) coverage | column -t -s $'\t'; exit 0 ;;
+--probe) probe "${2:-tv}"; exit ;;
+--ack) blank_ack; exit 0 ;;
+--debt)
+  last_check_debt game-backup game-save-backup game
+  for m in $(machines); do
+    [ -s "$BK/$m/.probe-warnings" ] && while read -r w; do echo "game-backup|$m: $w|find its save folder (pfx/home paths above, PCGamingWiki), check it exists on a machine, add it to the table in tools/game-save-backup"; done < "$BK/$m/.probe-warnings"
+  done
+  coverage | while IFS=$'\t' read -r st t d; do
+    case "$st" in
+      NO-ENTRY) echo "game-backup|$t is among the most played but has no backup entry ($d)|add a line to the table in tools/game-save-backup (find its save folders on a machine first)" ;;
+      UNKNOWN) echo "game-backup|$t: $d|find its save folder on a machine where it is installed (game-save-backup prints likely folders there), add it to the table" ;;
+    esac
+  done
+  [ -f "$PLAYREC/summary.json" ] || echo "game-backup|play-record summary missing ($PLAYREC/summary.json): newly popular games can't be checked for a backup entry|is play-record running from duo-catch-up?"
+  blank_debt game-save game-save-backup
+  [ -x ~/.local/bin/game-save-backup ] && grep -q game-save-backup ~/.local/bin/duo-catch-up || echo "game-backup|game-save-backup is not run by duo-catch-up|install tools/game-save-backup + tools/save-backup-lib.sh + tools/duo-catch-up to ~/.local/bin"
+  exit 0 ;;
+restore)
+  m="$2"; game="$3"; want="$4"; snap="${5:-latest}"; want_loc="$6"; target="$7"
+  [ -n "$m" ] && [ -n "$game" ] && [ -n "$want" ] || { echo "usage: $0 restore MACHINE GAME PATH [SNAPSHOT|latest] [LOC] [TARGET_LOC]   (GAME = table id, see --coverage / --list)"; exit 2; }
+  hits=()
+  for d in "$BK/$m/$game".*/; do d=${d%/}; [ -d "$d" ] || continue; l=$(basename "$d"); [ -z "$want_loc" ] || [ "$l" = "$want_loc" ] || continue
+    [ -d "$d/$snap" ] || continue; base=$(readlink -f "$d/$snap")
+    if [ -e "$base/$want" ]; then hits+=("$l|$want"); continue; fi
+    while IFS= read -r -d '' f; do r=${f#"$base"/}
+      if [ "$(basename "$r")" = "$want" ] || [[ "${r,,}" == *"${want,,}"* ]]; then hits+=("$l|$r"); fi
+    done < <(find "$base" -mindepth 1 -print0)
+  done
+  [ ${#hits[@]} = 1 ] || { echo "'$want' in snapshot $snap of $m/$game: ${#hits[@]} matches - name the LOC or a longer PATH:"; printf '  %s\n' "${hits[@]/|/  }"; exit 2; }
+  loc=${hits[0]%%|*}; rel=${hits[0]#*|}; from="$(readlink -f "$BK/$m/$loc/$snap")/$rel"
+  p=$(probe "$m") || { echo "$m offline"; exit 1; }
+  echo "$p" | grep -qx "RUNNING	$game" && { echo "$game is running on $m - not restoring now (never close a running game)"; exit 1; }
+  trel=$rel
+  if [ "${loc#*.cloud-}" = "$loc" ]; then tl=${target:-$loc}
+  elif [ "$target" = "$loc" ]; then
+    case "$rel" in remote/*) tl=$loc; echo "writing into Steam's own userdata folder (remote/ = this game's Steam Cloud save) as asked" ;;
+      *) echo "only remote/ files go back into Steam's userdata folder; ac/ files go to the live folder (TARGET_LOC)"; exit 2 ;; esac
+  else
+    case "$rel" in ac/*) ;; *) echo "$rel is a Steam Cloud API file: restore it with TARGET_LOC=$loc (into Steam's own folder) only if Simon says so"; exit 2 ;; esac
+    if [ -n "$target" ]; then tl=$target; else
+      tls=$(echo "$p" | cut -f1 | grep -E "^$game\.(native|proton)"); [ "$(echo "$tls" | grep -c .)" = 1 ] || { echo "$m has live folders: $(echo $tls) - name TARGET_LOC"; exit 2; }; tl=$tls; fi
+    # ac/<root>/<...>/<live folder name>/<file> -> <file> inside the live folder
+    lb=$(basename "$(echo "$p" | awk -F'\t' -v l="$tl" '$1 == l {print $2}')")
+    case "$rel" in */"$lb"/*) trel=${rel#*/"$lb"/} ;; *) echo "can't place $rel inside $tl (no '$lb/' in its path) - restore by hand"; exit 2 ;; esac
+  fi
+  path=$(echo "$p" | awk -F'\t' -v l="$tl" '$1 == l {print $2}')
+  [ -n "$path" ] || { echo "$m has no $tl folder"; exit 1; }
+  say "restore: snapshotting $m first"; backup_machine "$m" games | tee -a "$LOG"
+  put_back "$m" "$from" "$path/$trel" .cache/game-restore-aside || exit 1
+  say "restored $trel on $m ($tl) from $from"
+  echo "If Steam asks about a cloud conflict for this game on $m, pick the LOCAL copy. On a machine with several Steam accounts, the save's owner must be the one logged in."; exit 0 ;;
+esac
+
+run_backups "$@"

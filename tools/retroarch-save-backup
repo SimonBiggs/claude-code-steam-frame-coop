@@ -95,7 +95,6 @@ EOF
 
 is_save() { case "$1" in *.png|*.vdf) return 1 ;; *.srm|*.sav|*.state|*.state[0-9]*|*.state.auto) return 0 ;; esac; return 1; }
 is_battery() { case "$1" in *.srm|*.sav) return 0 ;; esac; return 1; }
-meaningful() { tr -d '\000\377' < "$1" | wc -c; }   # bytes that are not 0x00 / 0xFF
 
 # blank_check PREV NEW: "rel<TAB>reason" per save file that looks blanked in NEW compared with PREV
 blank_check() {
@@ -113,15 +112,7 @@ blank_check() {
   done < <(find "$prev" -type f -print0)
 }
 
-sb_after_snapshot() {   # MACHINE LOC PREV NEW
-  local rel why
-  [ -n "$3" ] || return 0
-  while IFS=$'\t' read -r rel why; do
-    [ -n "$rel" ] || continue
-    printf '%s|%s|%s|%s|%s|%s\n' "$(date +%s)" "$2" "$rel" "$(basename "$3")" "$(basename "$4")" "$why" >> "$BK/$1/.blank-warnings"
-    echo "$1/$2: WARNING $rel looks BLANKED: $why - the good copy is snapshot $(basename "$3") (not restored by itself)"
-  done < <(blank_check "$3" "$4")
-}
+sb_after_snapshot() { blank_record "$@"; }   # MACHINE LOC PREV NEW (save-backup-lib.sh)
 sb_summary() { echo "$(find "$1" -type f -name '*.srm' | wc -l) .srm, $(find "$1" -type f -name '*.state*' ! -name '*.png' | wc -l) states"; }
 sb_list_items() { find "$1/" -type f \( -name '*.srm' -o -name '*.sav' -o -name '*.state*' \) ! -name '*.png' -printf '%P  (%s bytes)\n' 2>/dev/null | sort | head -40; }
 
@@ -181,18 +172,13 @@ case "$1" in
   [ $fail = 0 ] && echo "retroarch-save-backup self-test: PASS" || echo "retroarch-save-backup self-test: FAIL"
   exit $fail ;;
 --list) list_snapshots "${@:2}"; exit 0 ;;
---ack) date +%s > "$BK/.ack"; echo "blanking warnings up to now hidden from dev.debt (they stay in $BK/*/.blank-warnings)"; exit 0 ;;
+--ack) blank_ack; exit 0 ;;
 --debt)
   last_check_debt retroarch-backup retroarch-save-backup RetroArch
-  now=$(date +%s); ack=$(cat "$BK/.ack" 2>/dev/null || echo 0)
   for m in $(machines; ls "$BK" 2>/dev/null); do echo "$m"; done | sort -u | while read -r m; do
-    [ -d "$BK/$m" ] || continue
     [ -s "$BK/$m/.probe-warnings" ] && while read -r w; do echo "retroarch-backup|$m: $w|ask Simon (never change RetroArch settings by yourself)"; done < "$BK/$m/.probe-warnings"
-    [ -f "$BK/$m/.blank-warnings" ] && while IFS='|' read -r t loc rel prev new why; do
-      [ "$t" -gt "$ack" ] && [ $(( (now - t) / 86400 )) -lt $WARN_DAYS ] || continue
-      echo "retroarch-save|$m/$loc: $rel looks BLANKED in snapshot $new: $why (good copy: snapshot $prev)|never auto-restore: tell Simon; if he wants it back: retroarch-save-backup restore $m '$rel' $prev $loc ; seen and fine: retroarch-save-backup --ack"
-    done < "$BK/$m/.blank-warnings"
   done
+  blank_debt retroarch-save retroarch-save-backup
   [ -x ~/.local/bin/retroarch-save-backup ] && grep -q retroarch-save-backup ~/.local/bin/duo-catch-up || echo "retroarch-backup|retroarch-save-backup is not run by duo-catch-up|install tools/retroarch-save-backup + tools/save-backup-lib.sh + tools/duo-catch-up to ~/.local/bin"
   exit 0 ;;
 restore)
