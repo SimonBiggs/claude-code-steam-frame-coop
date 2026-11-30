@@ -4,6 +4,7 @@
 #
 #   deck-game-check            check this machine (exit 0 = a game, 1 = none)
 #   deck-game-check --filter   classify "PID ARGS" lines from stdin (ps -eo pid=,args= format; tests use it)
+#   tests: family-link autofix-test (fixture ps lines: sandboxes, idle SteamVR, test Godots, real games)
 #   in a remote script:        ssh deck bash -s <<EOF
 #                              $(cat ~/.local/bin/deck-game-check)
 #                              g=\$(deck_game)
@@ -14,28 +15,44 @@
 # a program under steamapps/common/<game>/ (not the Proton/runtime folders, not crash handlers); a Windows .exe
 # outside C:\windows and Proton; a known game binary (godot, mcpelauncher-client, OuterWilds.exe, Stardew/SMAPI);
 # Java Minecraft. NOT a game: bare bwrap/srt-bwrap/pv-adverb sandboxes, xdg-dbus-proxy, flatpak helpers, the
-# Minecraft launcher UI (mcpelauncher-ui-qt), obs, browsers, the Steam client, wineserver/system .exes, shells.
+# Minecraft launcher UI (mcpelauncher-ui-qt), obs, browsers, the Steam client and its runtime helpers
+# (steam_monitor, srt-*, steam-runtime-*), gamescope session bits, wineserver/system .exes, shells, node/npm
+# (godot-mcp), and SteamVR itself (AppId 250820, anything under steamapps/common/SteamVR: vrserver, vrcompositor,
+# vrmonitor, vrwebhelper, vrstartup.sh) - a VR game is its own reaper AppId / Godot / .exe and still counts.
+# NOT a game either: Claude's test/tool Godots - --headless, --display-driver headless, --audio-driver Dummy
+# (offscreen runner), -s/--script, --editor/-e, --doctool, --export*, --import, --check-only, a godot-test log
+# file, or (live check only) a Godot whose environment has SAVE_TEST=1 (godot-test sets it for every run).
 # History: the old pgrep regex matched "mcpelauncher" in a 2-day-old flatpak `bwrap -- mcpelauncher-ui-qt` and
-# blocked samuel-deck's auto-fix for hours ("waiting - bwrap is running", 2026-11-29).
+# blocked samuel-deck's auto-fix for hours ("waiting - bwrap is running", 2026-11-29). Then an idle SteamVR
+# (reaper AppId=250820 -> vrstartup.sh) held off every Steam Machine auto-fix from 03:49 on 2026-11-30.
 
 deck_game_filter() {
   awk '
   BEGIN {
     # Steam tool apps, never games: 0, Steamworks Common, Steam Linux Runtime 1-4, Proton 7/9/10/11/Exp/Hotfix
     n = split("0 228980 1070560 1391110 1628350 4183110 1493710 1887720 2180100 2348590 2805730 3658110 4628710 " \
-              "858280 930400 961940 1054830 1113280 1245040 1420170 1580130 1826330 1161040", t, " ")
+              "858280 930400 961940 1054830 1113280 1245040 1420170 1580130 1826330 1161040 " \
+              "250820", t, " ")                               # 250820 = SteamVR (the runtime, not a VR game)
     for (i = 1; i <= n; i++) toolapp[t[i]] = 1
     n = split("bwrap srt-bwrap pv-bwrap pv-adverb xdg-dbus-proxy flatpak flatpak-portal flatpak-session-helper " \
               "steam steamwebhelper steam-runtime-launch-client steam-runtime-supervisor steam-runtime-launcher-service " \
               "steam-launch-wrapper steam.exe obs obs-ffmpeg-mux firefox firefox-bin chrome chromium chromium-browser " \
               "google-chrome brave msedge mcpelauncher-ui-qt wineserver xalia.exe sh bash dash awk gawk mawk ps grep " \
-              "pgrep ssh sshd python3 python", t, " ")
+              "pgrep ssh sshd python3 python node npm npx bun steam.sh steam_monitor srt-logger srt-client-container " \
+              "x86_64-linux-gnu-srt-launcher-service gamescope gamescope-wl gamescopereaper gamescope-session " \
+              "gamescope-session-plus vrserver vrcompositor vrmonitor vrwebhelper vrstartup.sh vrstartup vrdashboard " \
+              "vrpathreg vrcmd vrurlhandler", t, " ")
     for (i = 1; i <= n; i++) never[t[i]] = 1
     n = split("godot mcpelauncher-client outerwilds.exe stardewvalley stardewmoddingapi stardewmoddingapi.exe", t, " ")
     for (i = 1; i <= n; i++) known[t[i]] = 1
     known["stardew valley"] = 1; known["stardew valley.exe"] = 1
   }
-  function tooldir(x) { return tolower(x) ~ /^(proton|steamlinuxruntime|steam linux runtime|steamworks)/ }
+  function tooldir(x) { return tolower(x) ~ /^(proton|steamlinuxruntime|steam linux runtime|steamworks|steamvr$)/ }
+  # a Godot started by Claude for a test or a tool (godot-test, gdev offscreen runner, scripts, editor) - not play
+  function godot_tool(a,   g) {
+    g = " " a " "; sub(/ -- .*/, " ", g)                    # game args after -- belong to the game
+    return g ~ / --headless | --display-driver[ =]headless | --audio-driver[ =]dummy | -s | --script | -e | --editor | --doctool | --export[a-z-]* | --import | --check-only | --dump-[a-z-]* /
+  }
   {
     line = $0; sub(/^[ \t]+/, "", line)
     if (line !~ /^[0-9]+[ \t]/) next
@@ -63,7 +80,11 @@ deck_game_filter() {
     }
     if (lbase ~ /^unitycrashhandler|^crashhandler|^crashreport|crashpad/) next
     if (sc != "") { if (!tooldir(sc)) { print line; exit } ; next }
-    if (lbase in known || lbase ~ /^godot_v[0-9]/) { print line; exit }
+    if (lbase == "godot" || lbase ~ /^godot_v[0-9]/) {
+      if (low ~ /godot-test-logs\// || godot_tool(low)) next
+      print line; exit
+    }
+    if (lbase in known) { print line; exit }
     if (lbase ~ /\.exe$/ && tolower(a0) !~ /^(\\\\\?\\)?c:\\windows\\/ && low !~ /steamapps[\/\\]common[\/\\](proton|steamlinuxruntime|steamworks)/) {
       print line; exit
     }
@@ -74,9 +95,13 @@ deck_game_filter() {
 
 deck_game() {
   # ps first, then classify: the awk program text never shows up in the process list it reads
-  local p
+  # Godots run by godot-test (SAVE_TEST=1 in their environment) are tests, whatever their arguments.
+  local p pid rest drop=" "
   p=$(ps -eo pid=,args=)
-  printf '%s\n' "$p" | deck_game_filter
+  while read -r pid rest; do
+    case "$rest" in *[Gg]odot*) tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx 'SAVE_TEST=1' && drop+="$pid " ;; esac
+  done <<< "$p"
+  printf '%s\n' "$p" | awk -v drop="$drop" '{ if (index(drop, " " $1 " ") == 0) print }' | deck_game_filter
 }
 
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then

@@ -452,7 +452,10 @@ AUTOFIX_EVERY_S = 3600          # at most one attempt per Deck per fix kind per 
 # before classifying, so it never sees itself. It counts real games only: the old pgrep regex counted a 2-day-old
 # flatpak `bwrap -- mcpelauncher-ui-qt` (the launcher UI) and kept samuel-deck's auto-fix waiting for hours.
 GAME_CHECK_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "deck-game-check")
-GAME_CHECK = open(GAME_CHECK_FILE).read() + '\necho "game=$(deck_game)"\n'
+def game_check_script():
+    """Read fresh every time: a long-running `family-link watch` picks up a reinstalled deck-game-check at once
+    (2026-11-30: the SteamVR fix would otherwise wait for a watch restart)."""
+    return open(GAME_CHECK_FILE).read() + '\necho "game=$(deck_game)"\n'
 
 
 def game_name(line):
@@ -474,7 +477,7 @@ def game_name(line):
 
 def game_running(deck):
     """Name of the game running on deck, '' when none, None when it couldn't be checked (treated as busy)."""
-    r = sh(deck, "bash -s", timeout=15, input=GAME_CHECK)
+    r = sh(deck, "bash -s", timeout=15, input=game_check_script())
     if r.returncode != 0:
         return None
     line = next((l for l in r.stdout.splitlines() if l.startswith("game=")), None)
@@ -751,6 +754,45 @@ def autofix_test():
         f"3123 steam-runtime-launch-client --alongside-steam -- /bin/sh -c {S}/steamrt64/reaper SteamLaunch AppId=3546610 -- x",
         "71 [oom_reaper]",
         "4000 bash -s",
+        # idle SteamVR on the Steam Machine (real lines, 2026-11-30: held off its auto-fixes from 03:49)
+        f"1887786 steam-runtime-launch-client --alongside-steam --forward-fd=124 -- {S}/steamrt64/pv-runtime/steam-runtime-steamrt/bin/steam-runtime-supervisor "
+        f"--terminate-when-signaled --edit-env-fd=124 -- /bin/sh -c {S}/steamrt64/steam-launch-wrapper --oom-score-adjust 900 -- {S}/steamrt64/reaper SteamLaunch AppId=250820",
+        f"1887789 {S}/steamrt64/pv-runtime/steam-runtime-steamrt/bin/steam-runtime-supervisor --terminate-when-signaled --edit-env-fd=124 -- /bin/sh -c "
+        f"{S}/steamrt64/steam-launch-wrapper --oom-score-adjust 900 -- {S}/steamrt64/reaper SteamLaunch AppId=250820",
+        f"1887790 {S}/steamrt64/reaper SteamLaunch AppId=250820 -- {S}/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point "
+        f"--verb=waitforexitandrun -- {S}/steamapps/common/SteamVR/bin/vrstartup.sh",
+        "1887939 /usr/bin/srt-logger --exec-fallback --filename=vrstartup-linux.txt",
+        f"1888254 {S}/steamapps/common/SteamVR/bin/linux64/vrserver -waitformonitor -ipccontrolfilepath /tmp/SteamVR-IPCControlFile-1887930",
+        f"1888260 {S}/steamapps/common/SteamVR/bin/linux64/vrcompositor",
+        "1888279 ./vrwebhelper -lang=\"en_us\" -forceOnPaint=cpu",
+        f"1888286 {S}/steamapps/common/SteamVR/bin/linux64/vrmonitor -nokillprocess -startupappid 250820 -startupreason steamvr_vrstartup -startupapptype 7",
+        f"1888320 {S}/steamapps/common/SteamVR/bin/vrwebhelper/linux64/vrwebhelper --type=zygote --no-zygote-sandbox --no-sandbox",
+        "1888466 /proc/self/exe --type=utility --utility-sub-type=network.mojom.NetworkService --user-agent-product=SteamVR HTML",
+        # Steam client helpers, gamescope, flatpak apps, godot-mcp (Steam Machine, 2026-11-30)
+        f"5137 bash {S}/steam.sh -srt-logger-opened -steamdeck -pipewire -silent",
+        f"1243139 {S}/steamrt64/steam_monitor 5599 {S}/steamrt64/../steam.sh -srt-logger-opened -steamdeck",
+        f"5476 {S}/steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/libexec/steam-runtime-tools-0/srt-client-container --pv-option=--terminate-idle-timeout=120",
+        f"5487 {S}/steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/libexec/steam-runtime-tools-0/x86_64-linux-gnu-srt-launcher-service --alongside-steam",
+        "5667 ./steamwebhelper -nocrashdialog -lang=en_US",
+        "6000 gamescope --generate-drm-mode fixed --xwayland-count 2 -w 1280 -h 800 --default-touch-mode 4 --hide-cursor-delay 3000 --steam -- steam",
+        "6001 /usr/bin/gamescope-wl --steam",
+        "6002 gamescopereaper -- steam -steamdeck",
+        "17806 npm exec @coding-solo/godot-mcp@0.1.1",
+        "17863 node /home/deck/.npm/_npx/1ea220a8d2e433ed/node_modules/.bin/godot-mcp",
+        "1213443 bwrap --args 75 -- owmods_gui",
+        "1213444 owmods_gui",
+        "1237454 /app/extra/chrome_crashpad_handler --monitor-self --monitor-self-annotation=ptype=crashpad-handler",
+        "1237523 /app/extra/chrome --type=gpu-process --gpu-recent-crash-count=0",
+        # Claude's test / tool Godots (godot-test, gdev offscreen runner, scripts, the editor) - never someone playing
+        "7000 bwrap --dev-bind / / --tmpfs /dev/input --die-with-parent godot --log-file /run/user/1000/godot-test-logs/031500-77.log --path /h/x",
+        "7001 godot --log-file /run/user/1000/godot-test-logs/031500-77.log --path /h/GodotProjects/duo-arena",
+        "7002 godot --headless --path /h/GodotProjects/duo-arena -s res://tests/run.gd",
+        "7003 /home/deck/.local/bin/godot --path . --display-driver headless --quit-after 300",
+        "7004 godot --path /h/GodotProjects/sprout-hop --audio-driver Dummy --resolution 1280x800",
+        "7005 godot --path /h/GodotProjects/duo-arena --script res://tools/map_sheet.gd",
+        "7006 /home/deck/.local/opt/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 -e --path /h/GodotProjects/duo-arena",
+        "7007 godot --path . --export-release Linux build/game.x86_64",
+        "7008 godot --headless --import --path .",
     ]
     games = [  # (line, game_name)
         (f"3123 {S}/steamrt64/reaper SteamLaunch AppId=3546610 -- {S}/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point "
@@ -762,6 +804,10 @@ def autofix_test():
         (f"5000 {S}/steamapps/common/Stardew Valley/StardewModdingAPI --mods-path Mods", "Stardew Valley"),
         ("5001 /home/deck/DuoArena/godot --main-pack x", "godot"),
         ("5002 ./godot --path ./game --fullscreen", "godot"),
+        ("5005 godot --path /home/deck/GodotProjects/duo-arena --xr-mode on -- --vr-host", "godot"),   # the VR host under SteamVR
+        ("5006 /home/deck/.local/opt/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --path /h/GodotProjects/duo-arena -- --headless", "Godot_v4.7.2-stable_linux.x86_64"),
+        (f"5007 {S}/steamrt64/reaper SteamLaunch AppId=753640 -- {S}/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point --verb=waitforexitandrun -- "
+         f"{S}/steamapps/common/Proton 11.0/proton waitforexitandrun {S}/steamapps/common/Outer Wilds/OuterWilds.exe", "Outer Wilds"),  # NomaiVR via SteamVR
         ("5003 mcpelauncher-client -dg /home/deck/.var/app/io.mrarm.mcpelauncher/data/mcpelauncher/versions/1.21", "mcpelauncher-client"),
         ("5004 /home/deck/.local/share/Steam/steamrt64/reaper SteamLaunch AppId=3141592653 -- /home/deck/Games/sprout-hop/run.sh", "Steam app 3141592653"),
     ]
@@ -776,15 +822,31 @@ def autofix_test():
     allps = "\n".join(not_games)
     check(filt(allps) == "", "the whole samuel-deck sandbox list counted as a game")
     check(filt(allps + "\n" + games[0][0]) == games[0][0], "a game among the sandboxes must be found")
+    vr_idle = "\n".join(l for l in not_games if "SteamVR" in l or "vr" in l.split()[1].lower() or "250820" in l)
+    check(filt(vr_idle) == "", "idle SteamVR alone counted as a game")
+    vr_host = next(l for l, _ in games if l.startswith("5005 "))
+    nomai = next(l for l, _ in games if l.startswith("5007 "))
+    check(filt(vr_idle + "\n" + vr_host) == vr_host, "SteamVR + the Godot VR host must count as playing")
+    check(filt(vr_idle + "\n" + nomai) == nomai, "SteamVR + Outer Wilds (NomaiVR) must count as playing")
+    check(filt("\n".join(l for l in not_games if l.split()[0].startswith("700"))) == "", "godot-test / tool Godots counted as a game")
+    # live: a Godot started with godot-test's SAVE_TEST=1 is a test whatever its arguments; without it, a game
+    probe = "source " + shlex.quote(GAME_CHECK_FILE) + "; (exec -a godot sleep 20) & p=$!; sleep 0.3; deck_game | grep -c \"^$p \"; kill $p"
+    for env_extra, want in [({"SAVE_TEST": "1"}, "0"), ({}, "1")]:
+        env = {k: v for k, v in os.environ.items() if k != "SAVE_TEST"} | env_extra
+        got = subprocess.run(["bash", "-c", probe], env=env, capture_output=True, text=True, timeout=10).stdout.strip()
+        check(got == want, f"live SAVE_TEST={env_extra.get('SAVE_TEST', '')!r} fake godot: counted {got!r}, want {want!r}")
     # the game check must not see itself: run it here the way it runs on a Deck (stdin), with no game -> our own
     # shell must not match. If a real game runs here (Outer Wilds on the TV), it must be found.
-    r = subprocess.run(["bash", "-s"], input=GAME_CHECK, capture_output=True, text=True, timeout=10)
+    r = subprocess.run(["bash", "-s"], input=game_check_script(), capture_output=True, text=True, timeout=10)
     here = game_name(next((l for l in r.stdout.splitlines() if l.startswith("game=")), "game="))
-    real = subprocess.run(["bash", "-c", "pgrep -x OuterWilds.exe || pgrep -x godot || pgrep -f -i SteamLaunch"], capture_output=True).returncode == 0
-    if not real:
+    line = next((l for l in r.stdout.splitlines() if l.startswith("game=")), "game=")
+    check("deck_game" not in line and "bash -s" not in line, f"GAME_CHECK matched itself: {line[:120]!r}")
+    # a crude "maybe a game" probe: only when it finds nothing must GAME_CHECK find nothing too (it can't say more:
+    # SteamVR's reaper and test Godots match it but are not games)
+    maybe = subprocess.run(["bash", "-c", "pgrep -x OuterWilds.exe || pgrep -f -i '[g]odot|[S]teamLaunch AppId=|[s]teamapps/common/|[.]exe'"],
+                           capture_output=True).returncode == 0
+    if not maybe:
         check(here == "", f"GAME_CHECK with no game running reports {here!r} (matches itself?)")
-    else:
-        check(here != "", "a game is running here but GAME_CHECK found none")
     # the AutoFix rules, with a fake clock, fake fixers and a fake game state
     d = tempfile.mkdtemp(prefix="flfix-")
     global AUTOFIX_SAID, ALERT_STATE, AUTOFIX_STATE, AUTOFIX_LOG, LINK_STATE   # nothing in this test may touch the real
