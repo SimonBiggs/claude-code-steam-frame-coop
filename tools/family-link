@@ -18,12 +18,17 @@
                                            plus rate-limited "link up/down" lines and an ALERT line when brepl.service
                                            crash-loops (or has an old core) here or on a Deck. Keep ONE Monitor on this.
                                            Drift it knows how to fix is fixed by itself (AUTOFIX lines under the ALERT):
-                                           old brepl core/modules or brepl.service stopped -> `install`; no living-room
+                                           old brepl core or brepl.service stopped -> `install`; no living-room
                                            Wi-Fi priority -> living-room-wifi.sh; Deck renamed -> `deck-addr --fix`. At
                                            most once per Deck per fix per hour, never while a game runs on that Deck
                                            (deck-game-check: real games only, not sandboxes/launchers; retried every check). Log: ~/.cache/family-link/autofix.log.
+                                           A fix that worked re-checks the Deck and clears its ALERT (OK line) at once.
+                                           Old brepl modules (.ts): copied quietly to every idle Deck ~1 min after they
+                                           change here (ModuleSync, MODSYNC lines in the log); ALERT only if a sync fails
+                                           or an idle Deck stays behind 15+ min. Never while a game runs.
                                            Restart-safe: alerts already shown (alerts.json, autofix-said.json) aren't re-printed
-                                           when the Monitor is re-armed; changes/OK/AUTOFIX results are; REMINDER every 4 h.
+                                           when the Monitor is re-armed; changes/OK/AUTOFIX results are; REMINDER every 4 h
+                                           (never of an alert under 15 min old or whose fix is running).
   family-link autofix-test                 self-test of the auto-fix rules (no ssh; dev.debt runs it)
   family-link kick [deck]                  make waiting tunnels probe now (netwatch calls it when the net is back)
 
@@ -42,7 +47,14 @@ PENDING = f"{HOME}/.cache/duo-pending-cmds"
 KIT_DOC = f"{HOME}/MinecraftKit/docs/CLAUDE-TOOLS.md"
 CHANNEL = f"{HOME}/.cache/brepl/channel.jsonl"
 # every brepl module here (dev.ts imports siblings such as multibot.ts; a fixed list went stale 2026-11-01)
-BREPL_CORE = [".local/bin/brepl"] + sorted(f".local/share/brepl/{f}" for f in os.listdir(os.path.expanduser("~/.local/share/brepl")) if f.endswith(".ts"))
+# Listed fresh on every call: a long-running watch must see a module added after it started (2026-11-30: the list was
+# read once at load, so a new .ts module would never have been checked or synced until the watch restarted).
+def brepl_modules():
+    return sorted(f".local/share/brepl/{f}" for f in os.listdir(os.path.expanduser("~/.local/share/brepl")) if f.endswith(".ts"))
+
+
+def brepl_core():
+    return [".local/bin/brepl"] + brepl_modules()
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"]
 os.makedirs(STATE, exist_ok=True)
 
@@ -58,11 +70,18 @@ def reachable(deck):
     return sh(deck, "true", timeout=15).returncode == 0
 
 
-def rsync(srcs, dest, extra=()):
-    r = subprocess.run(["rsync", "-tLz", "--partial", "--checksum", *extra, *srcs, dest], capture_output=True, text=True)
+def rsync(srcs, dest, extra=(), timeout=None):
+    r = subprocess.run(["rsync", "-tLz", "--partial", "--checksum", *extra, *srcs, dest], capture_output=True, text=True, timeout=timeout)
     if r.returncode:
         raise RuntimeError(f"rsync -> {dest}: {r.stderr.strip()[-300:]}")
     return r
+
+
+def rsync_changed(out):
+    """File names whose CONTENT rsync --itemize-changes copied. A push to a Deck itemizes as '<fc...' (sent), a pull
+    as '>fc...' (2026-11-30: install looked for '>f' only, so 'brepl core updated' never showed for a Deck)."""
+    return [l.split(None, 1)[1].strip().split("/")[-1] for l in out.splitlines()
+            if len(l) > 3 and l[0] in "<>" and l[1] == "f" and l[2] in "c+" and " " in l]
 
 
 def kit_block():
@@ -137,9 +156,9 @@ def install(deck, now=False):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     bk = ["--backup", f"--backup-dir=/home/deck/.local/state/family-link/backup/{stamp}"]  # absolute: rsync resolves a relative one against the destination dir
     changed = []
-    for rel in BREPL_CORE:
+    for rel in brepl_core():
         out = rsync([f"{HOME}/{rel}"], f"{deck}:{rel}", bk + ["--itemize-changes"]).stdout
-        if any(l[:2] == ">f" and (l[2] in "c+") for l in out.splitlines()):  # content, not just mtime
+        if rsync_changed(out):  # content, not just mtime
             changed.append(rel.split("/")[-1])
     if changed:
         say("brepl core updated: " + ", ".join(changed))
@@ -250,9 +269,10 @@ def wifi_cell(d, kv, seen):
 BREPL_HEALTH = r'''echo "nr=$(systemctl --user show brepl.service -p NRestarts --value 2>/dev/null) sub=$(systemctl --user show brepl.service -p SubState --value 2>/dev/null) core=$(md5sum ~/.local/bin/brepl 2>/dev/null | cut -c1-12)"'''
 # Decks (watch): plus the service state, every brepl core file's md5 (a stale module is drift too, not only the CLI)
 # and the living-room Wi-Fi preference count, so watch can fix what `install` / living-room-wifi.sh would fix.
-DECK_HEALTH = (BREPL_HEALTH.replace('"nr=', '"act=$(systemctl --user is-active brepl.service 2>/dev/null) nr=')
-               + "\ncd ~ && md5sum " + " ".join(BREPL_CORE) + " 2>/dev/null | sed 's/^/md5 /'\n"
-               + "echo \"wifipref=$(nmcli -t -f NAME,AUTOCONNECT-PRIORITY con show 2>/dev/null | grep -c '^MeshachHadassahLivingRoom.*:\\(9[0-9]\\|100\\)$')\"\n")
+def deck_health():
+    return (BREPL_HEALTH.replace('"nr=', '"act=$(systemctl --user is-active brepl.service 2>/dev/null) nr=')
+            + "\ncd ~ && md5sum " + " ".join(brepl_core()) + " 2>/dev/null | sed 's/^/md5 /'\n"
+            + "echo \"wifipref=$(nmcli -t -f NAME,AUTOCONNECT-PRIORITY con show 2>/dev/null | grep -c '^MeshachHadassahLivingRoom.*:\\(9[0-9]\\|100\\)$')\"\n")
 BREPL_LOOP_RESTARTS = 5      # more automatic restarts than this since the last start = crash loop
 BREPL_CHECK_S = 600
 
@@ -265,7 +285,7 @@ def hub_core():
 
 
 def hub_md5s():
-    r = subprocess.run(["md5sum", *BREPL_CORE], capture_output=True, text=True, cwd=HOME)
+    r = subprocess.run(["md5sum", *brepl_core()], capture_output=True, text=True, cwd=HOME)
     return dict(reversed(l.split(None, 1)) for l in r.stdout.splitlines() if " " in l)
 
 
@@ -285,7 +305,8 @@ def parse_health(out):
 
 def drifts(kv, core=None, md5s=None, deck=True):
     """[(fix kind, text)] for brepl.service / Wi-Fi drift. Kinds: 'crash' (needs a person or Claude to read the
-    journal: never auto-fixed), 'install' (`family-link install` fixes it), 'wifi' (living-room-wifi.sh fixes it).
+    journal: never auto-fixed), 'install' (`family-link install` fixes it), 'modules' (stale brepl .ts modules:
+    ModuleSync copies them), 'wifi' (living-room-wifi.sh fixes it).
     core: the hub's brepl md5 (status); md5s: the hub's {file: md5} for every core file (watch)."""
     nr, sub = int(kv.get("nr") or 0), kv.get("sub", "")
     out = []
@@ -299,7 +320,8 @@ def drifts(kv, core=None, md5s=None, deck=True):
     if md5s and kv.get("md5") is not None:
         old = [f.split("/")[-1] for f, m in md5s.items() if kv["md5"].get(f) != m and f != ".local/bin/brepl"]
         if old:
-            out.append(("install", f"old brepl modules ({', '.join(old[:4])}{'...' if len(old) > 4 else ''}) - family-link install"))
+            # 'modules': ModuleSync copies them quietly on an idle Deck (no ALERT unless the sync fails / stays behind)
+            out.append(("modules", f"old brepl modules ({', '.join(old[:4])}{'...' if len(old) > 4 else ''}) - family-link install"))
     if deck and kv.get("wifipref", "1") == "0":
         out.append(("wifi", "no living-room Wi-Fi priority - living-room-wifi.sh"))
     return out
@@ -446,6 +468,7 @@ AUTOFIX_LOG = f"{STATE}/autofix.log"
 AUTOFIX_SAID = f"{STATE}/autofix-said.json"   # last line shown per key, so a restarted watch doesn't repeat it
 ALERT_STATE = f"{STATE}/alerts.json"          # standing ALERTs already shown (same reason)
 REMIND_S = 4 * 3600                           # one REMINDER line of standing alerts at most this often
+REMIND_MIN_AGE_S = 15 * 60                    # never remind of an alert this fresh (it was just announced)
 AUTOFIX_EVERY_S = 3600          # at most one attempt per Deck per fix kind per hour
 # One rule for "a game is running": deck-game-check (next to this script; game-deploy-deck / ow-mods-sync /
 # stardew-smapi-deck use the same file). It is sent on stdin (bash -s), never in the ssh command line, and runs ps
@@ -493,9 +516,9 @@ def fix_install(deck):
         tail = [l for l in (r.stdout + r.stderr).strip().splitlines() if l.strip()]
         return False, (tail[-1] if tail else f"install exit {r.returncode}")[:160]
     # verify: the drift is gone
-    v = sh(deck, DECK_HEALTH, timeout=20)
+    v = sh(deck, deck_health(), timeout=20)
     if v.returncode == 0:
-        left = [t for k, t in drifts(parse_health(v.stdout), hub_core(), hub_md5s()) if k == "install"]
+        left = [t for k, t in drifts(parse_health(v.stdout), hub_core(), hub_md5s()) if k in ("install", "modules")]
         if left:
             return False, "install ran but still: " + "; ".join(left)
     return True, "family-link install"
@@ -522,6 +545,193 @@ def fix_addr(deck):
 
 # kind -> (fixer, needs the Deck idle). deck-addr --fix only edits ssh config here, so a game doesn't matter.
 FIXERS = {"install": (fix_install, True), "wifi": (fix_wifi, True), "addr": (fix_addr, False)}
+
+
+def alert_key(deck, kind):
+    """The AlertState key a drift kind's ALERT stands under (install + crash share the brepl.service line)."""
+    return deck if kind in ("install", "crash") else f"{deck}:{kind}"
+
+
+# ---------------- brepl module sync ----------------
+MOD_POLL_S = 30                # how often watch looks at this machine's brepl modules (local md5sum, no ssh)
+MOD_SETTLE_S = 45              # ...which must stay unchanged this long before a sync (an agent writes several files)
+MOD_BEHIND_ALERT_S = 15 * 60   # ALERT when an idle Deck is still behind after this long (or when a sync fails)
+MOD_OFFLINE_RETRY_S = 300      # asleep Decks: look again this often (the 10-min health check also reports them)
+MOD_FAIL_RETRY_S = 300
+
+
+def hub_module_md5s():
+    return {f: m for f, m in hub_md5s().items() if f.startswith(".local/share/brepl/")}
+
+
+def deck_module_md5s(deck, mods=None):
+    """{rel: md5} of the brepl modules on deck (a missing file is just absent); None when ssh failed."""
+    mods = mods or brepl_modules()
+    r = sh(deck, "cd ~ && md5sum " + " ".join(shlex.quote(m) for m in mods) + " 2>/dev/null; exit 0", timeout=20)
+    if r.returncode != 0:
+        return None
+    return dict(reversed(l.split(None, 1)) for l in r.stdout.splitlines() if " " in l)
+
+
+def stale_modules(hub, have):
+    return [f.split("/")[-1] for f, m in sorted(hub.items()) if (have or {}).get(f) != m]
+
+
+def fix_modules(deck):
+    """Copy this machine's brepl modules to deck (replaced copies backed up there) and reload the changed REPL
+    modules (its file watcher normally does that within a second; this makes sure). Verified by md5."""
+    mods = brepl_modules()
+    bk = ["--backup", f"--backup-dir=/home/deck/.local/state/family-link/backup/{time.strftime('%Y%m%d-%H%M%S')}"]
+    out = rsync([f"{HOME}/{m}" for m in mods], f"{deck}:.local/share/brepl/", bk + ["--itemize-changes"], timeout=300).stdout
+    changed = rsync_changed(out)
+    names = [c[:-3] for c in changed if c[:-3] in ("dev", "alerts", "peers")]   # brepl's MODULES (godot is gdev's)
+    note = ""
+    if names:
+        code = "reload(" + ", ".join(json.dumps(n) for n in names) + ")"
+        r = sh(deck, "systemctl --user is-active -q brepl.service || { echo 'brepl.service not running'; exit 0; }; "
+                     f"timeout 60 ~/.local/bin/bun ~/.local/bin/brepl {shlex.quote(code)}", timeout=90)
+        note = (r.stdout + r.stderr).strip().replace("\n", "; ")[:160]
+        if "failed" in note:
+            return False, f"copied {', '.join(changed)} but reload: {note}"
+    left = stale_modules(hub_module_md5s(), deck_module_md5s(deck, mods))
+    if left:
+        return False, f"copied but still old: {', '.join(left)}"
+    return True, (", ".join(changed) or "nothing to copy") + (f"; reload: {note}" if note else "")
+
+
+class ModuleSync:
+    """Stale brepl modules on a Deck (an agent installed a new dev.ts / alerts.ts on this machine) are copied over
+    quietly once this machine's files have settled (MOD_SETTLE_S) and the Deck is idle (deck-game-check), never
+    mid-game. Only files + a brepl reload, so no hourly limit. ALERT only when a sync fails or an idle Deck is still
+    behind after MOD_BEHIND_ALERT_S. 2026-11-30: every module install meant an ALERT plus an hourly-limited
+    `install` auto-fix for samuel-deck (05:32, 07:02, 08:02, 08:13). Lines go to the auto-fix log, not to watch."""
+
+    def __init__(self, alerts, decks=None, busy=None, syncer=None, probe=None, hub=None, clock=time.time,
+                 log=None, threaded=True):
+        self.alerts = alerts
+        self.decks = list(decks if decks is not None else DECKS)
+        self.busy, self.syncer = busy or game_running, syncer or fix_modules
+        self.probe, self.hub = probe or deck_module_md5s, hub or hub_module_md5s
+        self.clock, self.threaded, self.log_path = clock, threaded, log or AUTOFIX_LOG
+        self.sig, self.sig_at = None, 0
+        self.need = set(self.decks)   # Decks to look at: all at start (modules may have changed while no watch ran)
+        self.next_try, self.idle_behind_since, self.started, self.running = {}, {}, {}, set()
+        self.lock = threading.Lock()
+
+    def _log(self, line):
+        try:
+            with open(self.log_path, "a") as f:
+                f.write(f"{time.strftime('%F %T')} MODSYNC {line}\n")
+        except OSError:
+            pass
+
+    def _in_sync(self, deck):
+        with self.lock:
+            self.need.discard(deck)
+            self.next_try.pop(deck, None)
+            self.idle_behind_since.pop(deck, None)
+        self.alerts.clear(alert_key(deck, "modules"), f"OK {deck} brepl modules in sync again")
+
+    def report(self, deck, behind, md5s=None):
+        """From the 10-min health check. md5s: the hub md5s it compared with (an in-sync report against files
+        that changed since is ignored)."""
+        if behind:
+            with self.lock:
+                self.need.add(deck)
+        elif md5s is None or tuple(sorted((f, m) for f, m in md5s.items() if f.startswith(".local/share/brepl/"))) == self.sig:
+            self._in_sync(deck)
+
+    def tick(self):
+        now, hub = self.clock(), self.hub()
+        sig = tuple(sorted(hub.items()))
+        with self.lock:
+            stuck = [d for d in self.running if now - self.started.get(d, now) >= MOD_BEHIND_ALERT_S]
+        for d in stuck:   # a hung copy must not keep a Deck behind silently
+            self._behind(d, now - self.started[d], "a sync has been running since "
+                         + time.strftime("%H:%M", time.localtime(self.started[d])))
+        if sig != self.sig:
+            with self.lock:
+                if self.sig is not None:
+                    self.need |= set(self.decks)
+                    self.next_try.clear()
+                self.sig, self.sig_at = sig, now
+            return
+        if now - self.sig_at < MOD_SETTLE_S:
+            return
+        for d in sorted(self.need):
+            with self.lock:
+                if self.next_try.get(d, 0) > now or d in self.running:
+                    continue
+                self.running.add(d)
+                self.started[d] = now
+            if self.threaded:
+                threading.Thread(target=self._attempt, args=(d, hub), daemon=True).start()
+            else:
+                self._attempt(d, hub)
+
+    def _attempt(self, deck, hub):
+        try:
+            self._try(deck, hub)
+        except Exception as e:  # noqa
+            self._failed(deck, f"{type(e).__name__}: {e}")
+        finally:
+            with self.lock:
+                self.running.discard(deck)
+                self.started.pop(deck, None)
+
+    def _failed(self, deck, detail):
+        self._log(f"{deck}: sync failed: {detail}")
+        with self.lock:
+            self.next_try[deck] = self.clock() + MOD_FAIL_RETRY_S
+        self.alerts.set(alert_key(deck, "modules"), f"sync failed: {detail}",
+                        f"ALERT {deck} brepl modules: sync failed ({detail}) - family-link install {deck}")
+
+    def _behind(self, deck, secs, why):
+        self.alerts.set(alert_key(deck, "modules"), f"behind while idle: {why}",
+                        f"ALERT {deck} brepl modules: still old after {int(secs // 60)} min idle ({why}) - family-link install {deck}")
+
+    def _try(self, deck, hub):
+        now = self.clock()
+        have = self.probe(deck)
+        if have is None:   # asleep / ssh failed: not "idle and behind"
+            with self.lock:
+                self.idle_behind_since.pop(deck, None)
+                self.next_try[deck] = now + MOD_OFFLINE_RETRY_S
+            return
+        old = stale_modules(hub, have)
+        if not old:
+            return self._in_sync(deck)
+        g = self.busy(deck)
+        if g:   # never mid-game; playing doesn't count toward "behind while idle"
+            self._log(f"{deck}: {', '.join(old)} behind; waiting - {g} is running")
+            with self.lock:
+                self.idle_behind_since.pop(deck, None)
+                self.next_try[deck] = now + MOD_POLL_S
+            return
+        with self.lock:
+            since = self.idle_behind_since.setdefault(deck, now)
+        if g is None:   # can't tell if a game runs: don't sync, but don't stay quiet forever either
+            self._log(f"{deck}: {', '.join(old)} behind; waiting - couldn't check for a running game")
+            with self.lock:
+                self.next_try[deck] = now + MOD_POLL_S
+            if now - since >= MOD_BEHIND_ALERT_S:
+                self._behind(deck, now - since, f"{', '.join(old[:4])}; couldn't check for a running game")
+            return
+        ok, detail = self.syncer(deck)
+        if ok:
+            self._log(f"{deck}: synced ({detail})")
+            return self._in_sync(deck)
+        self._failed(deck, detail)
+        # (idle_behind_since stays: still behind; the fail ALERT above already says so)
+
+
+def watch_modules(msync):
+    while True:
+        try:
+            msync.tick()
+        except Exception as e:  # noqa
+            msync._log(f"tick failed: {type(e).__name__}: {e}")
+        time.sleep(MOD_POLL_S)
 
 
 SAVE_JSON_LOCK = threading.Lock()
@@ -555,6 +765,7 @@ class AlertState:
     def __init__(self, out=None, path=None, clock=time.time):
         self.out = out or (lambda line: emit(line))
         self.path, self.clock = path or ALERT_STATE, clock
+        self.lock = threading.RLock()   # auto-fix threads clear alerts too (recheck after a fix)
         d = load_json(self.path)
         self.alerts = d.get("alerts") if isinstance(d.get("alerts"), dict) else {}
         self.reminded = d.get("reminded") or clock()   # first run: no instant reminder of what it just announced
@@ -567,31 +778,41 @@ class AlertState:
         return (self.alerts.get(key) or {}).get("text", "")
 
     def set(self, key, text, line):
-        if self.get(key) == text:
-            return False
-        self.alerts[key] = {"text": text, "line": line, "since": self.clock()}
-        self._save()
+        with self.lock:
+            if self.get(key) == text:
+                return False
+            self.alerts[key] = {"text": text, "line": line, "since": self.clock()}
+            self._save()
         self.out(line)
         return True
 
     def clear(self, key, line):
-        if key not in self.alerts:
-            return False
-        del self.alerts[key]
-        self._save()
+        with self.lock:
+            if key not in self.alerts:
+                return False
+            del self.alerts[key]
+            self._save()
         self.out(line)
         return True
 
-    def remind(self):
-        now = self.clock()
-        if now - self.reminded < REMIND_S:
-            return False
-        self.reminded = now
-        self._save()
-        if not self.alerts:
-            return False
-        items = [f"{v.get('line', k).removeprefix('ALERT ')} (since {time.strftime('%a %H:%M', time.localtime(v.get('since', now)))})"
-                 for k, v in sorted(self.alerts.items())]
+    def remind(self, skip=()):
+        """skip: alert keys whose auto-fix is running right now. An alert younger than REMIND_MIN_AGE_S was only just
+        announced (and its auto-fix may still be on the way). 2026-11-30: 'auto-fixed' at 08:02:52, then a REMINDER of
+        that very alert 'since Mon 08:02' at 08:02:54 (the fix never cleared it; remind() ran before the next check)."""
+        with self.lock:
+            now = self.clock()
+            if now - self.reminded < REMIND_S:
+                return False
+            due = {k: v for k, v in self.alerts.items()
+                   if k not in skip and now - v.get("since", now) >= REMIND_MIN_AGE_S}
+            if self.alerts and not due:
+                return False   # only fresh / being-fixed alerts: look again at the next check, not in 4 h
+            self.reminded = now
+            self._save()
+            if not due:
+                return False
+            items = [f"{v.get('line', k).removeprefix('ALERT ')} (since {time.strftime('%a %H:%M', time.localtime(v.get('since', now)))})"
+                     for k, v in sorted(due.items())]
         self.out(f"REMINDER {len(items)} standing alert(s): " + " | ".join(items))
         return True
 
@@ -614,6 +835,13 @@ class AutoFix:
         self.running = set()
         self.lock = threading.Lock()
         self.last, self.said = load_json(self.state_path), load_json(self.said_path)
+        # on_fixed(deck, kind): called after a fix succeeds; watch re-checks the Deck there and clears its ALERT at once
+        self.on_fixed = None
+
+    def fixing_alert_keys(self):
+        """ALERT keys (alert_key) whose fix is running now: remind() leaves them out."""
+        with self.lock:
+            return {alert_key(*k.split(":", 1)) for k in self.running}
 
     def _save_said(self):
         save_json(self.said_path, self.said)
@@ -670,6 +898,13 @@ class AutoFix:
         self._say(key, f"AUTOFIX {deck} {kind}: fixing ({why or kind}) with {fixer.__name__.replace('fix_', '')}", once=False)
 
         def run():
+            try:
+                fix_and_recheck()
+            finally:   # only now: until the re-check has cleared the ALERT, remind() must still treat it as being fixed
+                with self.lock:
+                    self.running.discard(key)
+
+        def fix_and_recheck():
             changed = True   # a fixer may return (ok, detail, changed); changed=False -> "no change needed"
             try:
                 res = fixer(deck)
@@ -677,9 +912,6 @@ class AutoFix:
                 changed = res[2] if len(res) > 2 else True
             except Exception as e:  # noqa
                 ok, detail = False, f"{type(e).__name__}: {e}"
-            finally:
-                with self.lock:
-                    self.running.discard(key)
             if ok:
                 if self.said.pop(key + ":fail", None) is not None:
                     self._save_said()
@@ -687,6 +919,11 @@ class AutoFix:
                     self._say(key, f"AUTOFIX {deck} {kind}: auto-fixed ({detail})", once=False)
                 else:
                     self._say(key, f"AUTOFIX {deck} {kind}: no change needed ({detail})")
+                if self.on_fixed:
+                    try:
+                        self.on_fixed(deck, kind)
+                    except Exception as e:  # noqa
+                        self._log(f"AUTOFIX {deck} {kind}: re-check after the fix failed: {type(e).__name__}: {e}")
             else:   # the same failure every hour (e.g. no living-room Wi-Fi saved) is said once, then only logged
                 self._say(key + ":fail", f"AUTOFIX {deck} {kind}: auto-fix failed: {detail}")
         if self.threaded:
@@ -707,7 +944,7 @@ def autofix_test():
     check(drifts(kv, "aaa", md5s) == [], f"healthy Deck shows drift {drifts(kv, 'aaa', md5s)}")
     kv2 = parse_health(out.replace("core=aaa", "core=zzz").replace("md5 bbb", "md5 old").replace("wifipref=2", "wifipref=0"))
     kinds = [k for k, _ in drifts(kv2, "aaa", md5s)]
-    check(kinds == ["install", "install", "wifi"], f"old core + old dev.ts + no wifi pref -> {kinds}")
+    check(kinds == ["install", "modules", "wifi"], f"old core + old dev.ts + no wifi pref -> {kinds}")
     check("old brepl core - family-link install" in brepl_problem(kv2, "aaa"), "ALERT text for an old core changed")
     kv3 = parse_health(out.replace("act=active", "act=inactive").replace("sub=running", "sub=dead"))
     check([k for k, _ in drifts(kv3, "aaa", md5s)] == ["install"], "stopped brepl.service is not an install drift")
@@ -946,10 +1183,142 @@ def autofix_test():
     a.clear("david-deck:wifi", "OK david-deck wifi healthy again")
     a.remind()
     check(len(lines) == 6, f"reminder with nothing standing: {lines[-1:]}")
-    # every ALERT/OK in watch_brepl_health goes through AlertState (a bare emit("ALERT ...") would repeat on restart)
+    # 2026-11-30 08:02:52 "AUTOFIX samuel-deck install: auto-fixed", 08:02:54 "REMINDER ... old brepl modules ... (since
+    # Mon 08:02)": a fix that worked must clear its ALERT (re-check) before any reminder, for EVERY auto-fixed kind.
+    hc_md5s = {".local/bin/brepl": "aaa", ".local/share/brepl/dev.ts": "bbb"}
+    healthy = "act=active nr=0 sub=running core=aaa\nmd5 aaa  .local/bin/brepl\nmd5 bbb  .local/share/brepl/dev.ts\nwifipref=2\n"
+    drifted = {"install": healthy.replace("core=aaa", "core=zzz"), "wifi": healthy.replace("wifipref=2", "wifipref=0")}
+    for kind in ("install", "wifi", "addr"):
+        lines.clear()
+        t[0] = 3_000_000.0
+        fixed = [False]
+        def fake_fix(dk):
+            fixed[0] = True
+            return True, f"fake {kind} fix"
+        al = AlertState(out=lines.append, path=f"{d}/hc-{kind}.json", clock=lambda: t[0])
+        t[0] += REMIND_S + 1   # a reminder is due: it must still not name the alert that was just fixed
+        hf = AutoFix(out=lines.append, fixers={k: (fake_fix, k != "addr") for k in ("install", "wifi", "addr")},
+                     busy=lambda dk: "", clock=lambda: t[0], state=f"{d}/hc-s-{kind}.json", log=f"{d}/l.log",
+                     threaded=False, said=f"{d}/hc-said-{kind}.json")
+        hf.on_fixed = lambda dk, kd: recheck(dk, kd, al, probe=lambda x: parse_health(healthy if fixed[0] else drifted.get(kd, healthy)),
+                                             addr_check=lambda: [] if fixed[0] else None, core="aaa", md5s=hc_md5s)
+        res = {"samuel-deck": parse_health(drifted.get(kind, healthy))}
+        addr = [{"kind": "deck-name-drift", "deck": "samuel-deck", "what": "renamed to steamdeck"}] if kind == "addr" else False
+        health_cycle(res, "aaa", hc_md5s, al, hf, None, addr)
+        check(any(l.startswith("ALERT samuel-deck") for l in lines), f"{kind}: no ALERT for the drift: {lines}")
+        check(any("auto-fixed" in l for l in lines), f"{kind}: fake fix didn't run: {lines}")
+        check(any(l.startswith("OK samuel-deck") for l in lines), f"{kind}: ALERT not cleared after its auto-fix worked: {lines}")
+        check(not any(l.startswith("REMINDER") for l in lines), f"{kind}: REMINDER fired for an alert that was just auto-fixed: {lines}")
+        check(al.alerts == {}, f"{kind}: alert still standing after a successful fix + re-check: {al.alerts}")
+    # a fix still RUNNING when remind() comes (threaded, like watch): its alert is left out of the reminder
+    lines.clear()
+    t[0] = 4_000_000.0
+    gate, started = threading.Event(), threading.Event()
+    def slow_fix(dk):
+        started.set()
+        gate.wait(10)
+        return True, "slow fix"
+    al = AlertState(out=lines.append, path=f"{d}/hc-slow.json", clock=lambda: t[0])
+    al.set("samuel-deck", "old brepl core - family-link install", "ALERT samuel-deck brepl.service: old brepl core - family-link install")
+    al.set("david-deck", "CRASH-LOOP (9 restarts)", "ALERT david-deck brepl.service: CRASH-LOOP (9 restarts)")
+    t[0] += REMIND_S + 1
+    hf = AutoFix(out=lines.append, fixers={"install": (slow_fix, True), "wifi": (slow_fix, True)}, busy=lambda dk: "",
+                 clock=lambda: t[0], state=f"{d}/hc-slow-s.json", log=f"{d}/l.log", threaded=True, said=f"{d}/hc-slow-said.json")
+    hf.on_fixed = lambda dk, kd: recheck(dk, kd, al, probe=lambda x: parse_health(healthy), core="aaa", md5s=hc_md5s)
+    health_cycle({"samuel-deck": parse_health(drifted["install"])}, "aaa", hc_md5s, al, hf)
+    started.wait(5)
+    rem = [l for l in lines if l.startswith("REMINDER")]
+    check(len(rem) == 1 and "david-deck" in rem[0] and "samuel-deck" not in rem[0],
+          f"reminder while samuel-deck's fix runs must name only david-deck's crash loop: {rem}")
+    gate.set()
+    for _ in range(100):
+        if not hf.running:
+            break
+        time.sleep(0.05)
+    check(lines[-1].startswith("OK samuel-deck"), f"slow fix: no OK after it finished: {lines[-2:]}")
+    # a just-announced alert is not reminded in the same breath (no fix involved, e.g. a crash loop)
+    lines.clear()
+    al = AlertState(out=lines.append, path=f"{d}/hc-fresh.json", clock=lambda: t[0])
+    t[0] += REMIND_S + 1
+    health_cycle({"x-deck": parse_health(healthy.replace("nr=0", "nr=40"))}, "aaa", hc_md5s, al, hf)
+    check([l[:5] for l in lines] == ["ALERT"], f"fresh alert reminded at once: {lines}")
+    t[0] += REMIND_MIN_AGE_S
+    al.remind()
+    check(len(lines) == 2 and lines[-1].startswith("REMINDER 1"), f"a standing crash loop must still be reminded: {lines}")
+
+    # brepl modules: synced quietly on an idle Deck, never mid-game; ALERT only on failure / behind 15+ min idle
+    lines.clear()
+    t[0] = 5_000_000.0
+    hubm = {".local/share/brepl/dev.ts": "d1", ".local/share/brepl/alerts.ts": "a1"}
+    decks_m = {"samuel-deck": dict(hubm), "simon-deck": dict(hubm), "esther-deck": None}   # esther asleep
+    games, synced, sync_ok = {"samuel-deck": "", "simon-deck": "Outer Wilds", "esther-deck": ""}, [], [True]
+    def fake_sync(dk):
+        synced.append(dk)
+        if not sync_ok[0]:
+            return False, "rsync: connection reset"
+        decks_m[dk] = dict(hubm)
+        return True, "dev.ts"
+    al = AlertState(out=lines.append, path=f"{d}/ms-alerts.json", clock=lambda: t[0])
+    ms = ModuleSync(al, decks=list(decks_m), busy=lambda dk: games[dk], syncer=fake_sync,
+                    probe=lambda dk: None if decks_m[dk] is None else dict(decks_m[dk]), hub=lambda: dict(hubm),
+                    clock=lambda: t[0], log=f"{d}/l.log", threaded=False)
+    step = lambda secs=MOD_POLL_S: (t.__setitem__(0, t[0] + secs), ms.tick())
+    ms.tick(); step(); step()
+    check(synced == [] and ms.need == {"esther-deck"}, f"in-sync Decks synced, or asleep esther dropped: {synced} {ms.need}")
+    hubm[".local/share/brepl/dev.ts"] = "d2"   # an agent installs a new dev.ts here
+    ms.tick()
+    check(synced == [], "synced before the hub's files settled")
+    step(MOD_SETTLE_S)
+    check(synced == ["samuel-deck"], f"idle samuel-deck not synced promptly / busy simon-deck synced: {synced}")
+    check(decks_m["simon-deck"][".local/share/brepl/dev.ts"] == "d1", "synced while Outer Wilds was running")
+    check(lines == [], f"module sync must be quiet (no ALERT/OK lines): {lines}")
+    for _ in range(int(MOD_BEHIND_ALERT_S // MOD_POLL_S) + 2):   # simon plays for 15+ min: waiting, no ALERT
+        step()
+    check(lines == [] and synced == ["samuel-deck"], f"busy Deck: want no sync and no ALERT: {synced} {lines}")
+    games["simon-deck"] = ""
+    step()
+    check(synced == ["samuel-deck", "simon-deck"] and lines == [], f"simon-deck not synced once the game ended: {synced} {lines}")
+    # health check reports drift on a Deck that just woke (esther) -> synced, no ALERT line from health_cycle either
+    decks_m["esther-deck"] = {".local/share/brepl/dev.ts": "d1", ".local/share/brepl/alerts.ts": "a1"}
+    hm = dict(hubm) | {".local/bin/brepl": "aaa"}
+    eh = "act=active nr=0 sub=running core=aaa\nmd5 aaa  .local/bin/brepl\nmd5 d1  .local/share/brepl/dev.ts\nmd5 a1  .local/share/brepl/alerts.ts\nwifipref=2\n"
+    hf = AutoFix(out=lines.append, fixers={}, busy=lambda dk: "", clock=lambda: t[0], state=f"{d}/ms-s.json",
+                 log=f"{d}/l.log", threaded=False, said=f"{d}/ms-said.json")
+    health_cycle({"esther-deck": parse_health(eh)}, "aaa", hm, al, hf, ms)
+    check(lines == [], f"stale modules on a Deck must not ALERT from the health check: {lines}")
+    t[0] += MOD_OFFLINE_RETRY_S
+    ms.tick()
+    check(synced[-1] == "esther-deck", f"woken Deck not synced after the health check reported it: {synced}")
+    # a failing sync ALERTs (once), a later success clears it
+    hubm[".local/share/brepl/alerts.ts"] = "a2"
+    sync_ok[0] = False
+    ms.tick(); step(MOD_SETTLE_S)
+    fails_l = [l for l in lines if l.startswith("ALERT")]
+    check(len(fails_l) == 3 and all("sync failed" in l for l in fails_l), f"failed sync must ALERT once per Deck: {lines}")
+    step(MOD_FAIL_RETRY_S)
+    check(len([l for l in lines if l.startswith("ALERT")]) == 3, f"same failure re-alerted: {lines}")
+    sync_ok[0] = True
+    step(MOD_FAIL_RETRY_S)
+    check(len([l for l in lines if l.startswith("OK ")]) == 3 and not al.alerts, f"success must clear the sync ALERTs: {lines[-3:]}")
+    # can't tell if a game runs for 15+ min: no sync, but an ALERT
+    lines.clear()
+    hubm[".local/share/brepl/dev.ts"] = "d3"
+    games["samuel-deck"] = None
+    n_sync = len(synced)
+    ms.tick(); step(MOD_SETTLE_S)
+    for _ in range(int(MOD_BEHIND_ALERT_S // MOD_POLL_S) + 2):
+        step()
+    check(len(synced) == n_sync + 2, f"synced although the game check failed (or the others weren't): {synced[n_sync:]}")
+    check(len(lines) == 1 and "samuel-deck" in lines[0] and "still old" in lines[0], f"behind 15+ min idle-or-unknown: {lines}")
+    # rsync itemize: a push says "<f", a pull ">f"; a time-only change is not a content change
+    check(rsync_changed("<fcs....... dev.ts\n>f+++++++++ alerts.ts\n<f..t...... peers.ts\ncd+++++++++ x/\n") == ["dev.ts", "alerts.ts"],
+          f"rsync_changed: {rsync_changed('<fcs....... dev.ts')}")
+    check(not re.search(r"l\[:2\] == .>" + "f", open(os.path.realpath(__file__)).read()), "an rsync itemize check looks for '>f' only (pushes say '<f'): use rsync_changed")
+    # a re-armed watch re-reads the module list (a module added later is checked) and the game check
     src = open(os.path.realpath(__file__)).read()
-    body = src.split("\ndef watch_brepl_health(", 1)[1].split("\ndef ", 1)[0]
-    check(not re.search(r'emit\(f?"(ALERT|OK) ', body), "watch_brepl_health emits ALERT/OK directly, not via AlertState")
+    check("\nBREPL_CORE =" not in src and "\nDECK_HEALTH =" not in src, "module list frozen at load again (BREPL_CORE / DECK_HEALTH)")
+    # every ALERT/OK goes through AlertState (a bare emit of an ALERT line would repeat on restart)
+    check(not re.search(r'emit\(f?"(ALERT|OK) ', src), "something emits ALERT/OK directly, not via AlertState")
     # DEFAULT paths: `watch` builds AlertState() and AutoFix() with no path arguments, and that is the path that
     # crashed twice on 2026-11-30 (load_json(None)) while every call above passed temp paths. Build every stateful
     # class the way watch does, with the module globals (pointed at d above) as the only source of its paths.
@@ -1232,59 +1601,102 @@ def watch_deck(deck, flap):
         delay = min(delay * 2, 60)
 
 
+def apply_alerts(dev, found, alerts):
+    """ALERT / OK lines for one device from drifts(): brepl.service (crash + install) and wifi. 'modules' never
+    alerts here (ModuleSync owns it)."""
+    for group, kinds in (("brepl.service", ("crash", "install")), ("wifi", ("wifi",))):
+        bad = "; ".join(t for k, t in found if k in kinds)
+        pk = alert_key(dev, kinds[-1])
+        if bad:
+            alerts.set(pk, bad, f"ALERT {dev} {group}: {bad}")
+        else:
+            alerts.clear(pk, f"OK {dev} {group} healthy again")
+
+
+def deck_addr_issues():
+    try:
+        r = subprocess.run([f"{HOME}/.local/bin/deck-addr", "--check", "--json"], capture_output=True, text=True, timeout=120)
+        return json.loads(r.stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None   # check failed: keep whatever is standing
+
+
+def apply_addr(issues, alerts, af, decks=None):
+    drifted = set()
+    for i in issues or []:
+        if i.get("kind") == "deck-name-drift" and i.get("deck") in (decks or DECKS):
+            drifted.add(i["deck"])
+            alerts.set(alert_key(i["deck"], "addr"), i["what"], f"ALERT {i['deck']} ssh name: {i['what']}")
+            if af:
+                af.want(i["deck"], "addr", "Deck renamed on the Deck")
+    if issues is not None:
+        for d in decks or DECKS:
+            if d not in drifted:
+                alerts.clear(alert_key(d, "addr"), f"OK {d} ssh name healthy again")
+                if af:
+                    af.clear(d, "addr")
+
+
+def recheck(deck, kind, alerts, probe=None, addr_check=None, decks=None, core=None, md5s=None):
+    """Right after an auto-fix succeeded: look at that Deck again and clear (or update) its ALERT now, not at the
+    next 10-min check; a REMINDER must never name an alert whose fix just worked (2026-11-30, 08:02:52 / 08:02:54)."""
+    if kind == "addr":
+        apply_addr((addr_check or deck_addr_issues)(), alerts, None, decks=[deck])
+        return
+    if probe:
+        kv = probe(deck)
+    else:
+        r = sh(deck, deck_health(), timeout=20)
+        kv = parse_health(r.stdout) if r.returncode == 0 else None
+    if kv is not None:
+        apply_alerts(deck, drifts(kv, core or hub_core(), md5s or hub_md5s()), alerts)
+
+
+def health_cycle(res, core, md5s, alerts, af, msync=None, addr_issues=False):
+    """One health check: res = {device: parse_health kv} (HUB too). ALERT/OK lines, auto-fixes, module sync,
+    deck-addr results (addr_issues: False = not this cycle, None = the check failed), then at most one REMINDER."""
+    for dev, kv in res.items():
+        hub = dev == HUB
+        found = drifts(kv, None if hub else core, None if hub else md5s, deck=not hub)
+        apply_alerts(dev, found, alerts)
+        if hub:
+            continue
+        for kind in ("install", "wifi"):
+            why = "; ".join(t.split(" - ")[0] for k, t in found if k == kind)
+            if why:
+                af.want(dev, kind, why)
+            else:
+                af.clear(dev, kind)
+        if msync:
+            msync.report(dev, any(k == "modules" for k, _ in found), md5s)
+    if addr_issues is not False:
+        apply_addr(addr_issues, alerts, af)
+    alerts.remind(skip=af.fixing_alert_keys())
+
+
 def watch_brepl_health():
     """Every BREPL_CHECK_S: brepl.service on this machine and every online Deck; one ALERT line when one starts
-    crash-looping (or its core/modules are stale, or it stopped, or the Wi-Fi preference is missing), one OK line when
-    it recovers. Drift `install` / living-room-wifi.sh fixes is then fixed by AutoFix (AUTOFIX lines). Hourly:
-    deck-addr --check, and a renamed Deck gets `deck-addr --fix`. Nothing while nothing changes."""
+    crash-looping (or its core is stale, or it stopped, or the Wi-Fi preference is missing), one OK line when
+    it recovers. Drift `install` / living-room-wifi.sh fixes is then fixed by AutoFix (AUTOFIX lines), and a
+    successful fix re-checks the Deck and clears its ALERT at once. Stale brepl modules: ModuleSync (every
+    MOD_POLL_S, quiet). Hourly: deck-addr --check, and a renamed Deck gets `deck-addr --fix`. Nothing while nothing changes."""
     alerts, af, n = AlertState(), AutoFix(), 0
+    af.on_fixed = lambda deck, kind: recheck(deck, kind, alerts)
+    msync = ModuleSync(alerts)
+    threading.Thread(target=watch_modules, args=(msync,), daemon=True).start()
     while True:
         core, md5s = hub_core(), hub_md5s()
         res = {HUB: local_brepl_kv()}
 
         def probe(d):
-            r = sh(d, DECK_HEALTH, timeout=15)
+            r = sh(d, deck_health(), timeout=15)
             if r.returncode == 0:
                 res[d] = parse_health(r.stdout)
         th = [threading.Thread(target=probe, args=(d,)) for d in DECKS]
         [t.start() for t in th]
         [t.join() for t in th]
-        for dev, kv in res.items():
-            hub = dev == HUB
-            found = drifts(kv, None if hub else core, None if hub else md5s, deck=not hub)
-            for group, kinds in (("brepl.service", ("crash", "install")), ("wifi", ("wifi",))):
-                bad = "; ".join(t for k, t in found if k in kinds)
-                pk = dev if group == "brepl.service" else f"{dev}:wifi"
-                if bad:
-                    alerts.set(pk, bad, f"ALERT {dev} {group}: {bad}")
-                else:
-                    alerts.clear(pk, f"OK {dev} {group} healthy again")
-            if hub:
-                continue
-            for kind in ("install", "wifi"):
-                why = "; ".join(t.split(" - ")[0] for k, t in found if k == kind)
-                if why:
-                    af.want(dev, kind, why)
-                else:
-                    af.clear(dev, kind)
-        if n % max(1, AUTOFIX_EVERY_S // BREPL_CHECK_S) == 0:
-            try:
-                r = subprocess.run([f"{HOME}/.local/bin/deck-addr", "--check", "--json"], capture_output=True, text=True, timeout=120)
-                issues = json.loads(r.stdout or "[]")
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                issues = None   # check failed: keep whatever is standing
-            drifted = set()
-            for i in issues or []:
-                if i.get("kind") == "deck-name-drift" and i.get("deck") in DECKS:
-                    drifted.add(i["deck"])
-                    alerts.set(f"{i['deck']}:addr", i["what"], f"ALERT {i['deck']} ssh name: {i['what']}")
-                    af.want(i["deck"], "addr", "Deck renamed on the Deck")
-            if issues is not None:
-                for d in DECKS:
-                    if d not in drifted:
-                        alerts.clear(f"{d}:addr", f"OK {d} ssh name healthy again")
-                        af.clear(d, "addr")
-        alerts.remind()
+        addr = deck_addr_issues() if n % max(1, AUTOFIX_EVERY_S // BREPL_CHECK_S) == 0 else False
+        health_cycle(res, core, md5s, alerts, af, msync, addr)
         n += 1
         time.sleep(BREPL_CHECK_S)
 

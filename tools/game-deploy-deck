@@ -12,8 +12,11 @@
 # a wrapper script that runs it). The appid is read from shortcuts.vdf (Steam picks it when steamos-add-to-steam
 # adds the shortcut; it is not the old crc32 formula). Only files are written: Steam is never restarted.
 # game-deploy-deck --selftest checks the shortcuts.vdf reader and the art matching on a made-up library.
-# Decks = arguments, or ~/.config/duo-arena/decks.
+# Decks = deck-targets: no aliases = every Deck in ~/.config/duo-arena/decks; some aliases = those now AND every other
+# Deck queued (2026-11-30: a fix deployed to samuel-deck only left 5 Decks on the old copy); --only = exactly those.
 set -u
+TARGETS=$(dirname "$(realpath "$0")")/deck-targets
+[ -x "$TARGETS" ] || { echo "⚠⚠ $0: $TARGETS missing - can't tell which Decks to deploy to; not deploying" >&2; exit 1; }
 # the one "is a game running?" rule (deck-game-check), sent ahead of the remote script; never run without it
 GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
 [ -r "$GAMECHECK" ] || { echo "⚠⚠ $0: $GAMECHECK missing - can't tell if a game is running; not deploying" >&2; exit 1; }
@@ -88,6 +91,7 @@ PY
   echo "$again" | grep -q "^art 111 2694967296 0$" || { echo "FAIL: second run rewrote unchanged files: $again"; ok=0; }
   rm "$t/Steam/userdata/222/config/shortcuts.vdf"; rm "$t/Steam/userdata/111/config/shortcuts.vdf"
   [ "$(python3 -c "$ART_PY" TestHop "$t/art" "$t/Steam")" = art-none ] || { echo "FAIL: no shortcut should say art-none"; ok=0; }
+  "$TARGETS" --selftest >/dev/null || { echo "FAIL: deck-targets --selftest: $("$TARGETS" --selftest | grep FAIL)"; ok=0; }
   [ $ok = 1 ] && echo "selftest ok" && exit 0; exit 1
 fi
 # every deploy first checks the art installer on the made-up library (a broken one must never touch a Deck's Steam)
@@ -110,15 +114,19 @@ DSK=$(echo "$TITLE" | tr '[:upper:] ' '[:lower:]-').desktop       # sprout-hop.d
 # the TV's Steam libraries too: family-games-sync (duo-catch-up, every 15 min) adds every game listed here
 FGT=~/.config/family-games/games.tsv
 grep -qE "^$TITLE"$'\t' "$FGT" 2>/dev/null || { printf '%s\t%s\n' "$TITLE" "${P/#$HOME/\~}" >> "$FGT"; echo "added $TITLE to $FGT (TV Steam libraries)"; }
-decks=("$@"); [ ${#decks[@]} -eq 0 ] && mapfile -t decks < <(grep -v '^\s*#' ~/.config/duo-arena/decks 2>/dev/null | grep .)
+plan=$("$TARGETS" "$@")
+mapfile -t decks < <(sed -n 's/^now //p' <<<"$plan"); mapfile -t rest < <(sed -n 's/^queue //p' <<<"$plan")
 GODOT=$(readlink -f ~/.local/bin/godot)
 rc=0
 queue() {  # $1 deck: retry this whole deploy later through duo-catch-up
   local job=~/.cache/duo-pending-cmds/"$1-game-$SLUG.sh"
   mkdir -p ~/.cache/duo-pending-cmds
-  printf '#!/bin/bash\n# One-off (duo-catch-up): put %s on %s (game-deploy-deck). Exits non-zero until fully done.\n# catch-up-timeout: 600\nexec %q %q %q %q\n' \
+  printf '#!/bin/bash\n# One-off (duo-catch-up): put %s on %s (game-deploy-deck). Exits non-zero until fully done.\n# catch-up-timeout: 600\nexec %q %q %q --only %q\n' \
     "$TITLE" "$1" "$HOME/.local/bin/game-deploy-deck" "$P" "$TITLE" "$1" > "$job"
 }
+for d in "${rest[@]}"; do   # Decks not named: queued, never silently left on the old copy
+  queue "$d"; echo "$d: queued too (only some Decks named; pass --only to skip the others)" >&2
+done
 for d in "${decks[@]}"; do
   if ! ssh -o ConnectTimeout=4 -o BatchMode=yes "$d" true 2>/dev/null; then
     echo "$d offline: queued, duo-catch-up installs $TITLE when it's back" >&2; queue "$d"; rc=1; continue

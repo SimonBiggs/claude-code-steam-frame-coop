@@ -2,9 +2,18 @@
 # duo-deploy-deck [ALIAS...]: push the arcade to the family's Steam Decks (~/DuoArena: x86_64 Godot + the game +
 # run.sh + launchers). Decks = ssh aliases, from the arguments or ~/.config/duo-arena/decks (one per line); adding a
 # Deck = pair it (devkit), add an ssh alias, add a line there. Run by every duo-deploy; offline Decks are skipped.
+# Which Decks: deck-targets (some aliases = those now and every other Deck marked pending for duo-catch-up, since
+# they all share one deck build; --only = exactly those: duo-catch-up and deck-pair use it).
+TARGETS=$(dirname "$(realpath "$0")")/deck-targets
+[ -x "$TARGETS" ] || { echo "⚠⚠ $0: $TARGETS missing - can't tell which Decks to deploy to; not deploying" >&2; exit 1; }
 B=~/GodotProjects/duo-arena-deck-build
 rsync -a --delete --exclude .dev --exclude .claude ~/GodotProjects/duo-arena-frame-build/game/ "$B/game/"
-decks=("$@"); [ ${#decks[@]} -eq 0 ] && mapfile -t decks < <(grep -v '^\s*#' ~/.config/duo-arena/decks 2>/dev/null | grep .)
+plan=$("$TARGETS" "$@")
+mapfile -t decks < <(sed -n 's/^now //p' <<<"$plan")
+for d in $(sed -n 's/^queue //p' <<<"$plan"); do   # not named: marked, so duo-catch-up brings it up to this build
+  mkdir -p ~/.cache/duo-deploy-pending; [ -e ~/.cache/duo-deploy-pending/"$d" ] || touch ~/.cache/duo-deploy-pending/"$d"
+  echo "$d: marked for duo-catch-up too (only some Decks named; pass --only to skip the others)" >&2
+done
 rc=0
 for d in "${decks[@]}"; do
   if ! ssh -o ConnectTimeout=4 -o BatchMode=yes "$d" true 2>/dev/null; then echo "$d offline: duo-catch-up deploys it when it's back" >&2; mkdir -p ~/.cache/duo-deploy-pending; [ -e ~/.cache/duo-deploy-pending/"$d" ] || touch ~/.cache/duo-deploy-pending/"$d"; rc=1; continue; fi

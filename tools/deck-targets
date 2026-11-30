@@ -1,0 +1,46 @@
+#!/bin/bash
+# deck-targets [--only] [ALIAS...]: ONE rule for "which Decks does this deploy reach?" (game-deploy-deck,
+# duo-deploy-deck). Prints "now ALIAS" per Deck to deploy to now and "queue ALIAS" per Deck to queue for later.
+#   no aliases         -> every Deck in ~/.config/duo-arena/decks, now (offline ones queue themselves)
+#   some aliases       -> those now, AND every other Deck queued: a deploy can't reach only some Decks by accident
+#                         (2026-11-30: the Sheepdog Scramble fix went to samuel-deck only; 5 Decks kept the old copy)
+#   --only + aliases   -> exactly those (catch-up jobs for one Deck, deck-pair's first install)
+# DECKS_FILE overrides the Deck list (tests). deck-targets --selftest checks the rule on a made-up list.
+set -u
+if [ "${1:-}" = --selftest ]; then
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  printf 'a-deck\n# old-deck\nb-deck\n\nc-deck\n' > "$t/decks"
+  run() { DECKS_FILE="$t/decks" "$0" "$@" | tr '\n' ' '; }
+  ok=1
+  [ "$(run)" = "now a-deck now b-deck now c-deck " ] || { echo "FAIL: no aliases: $(run)"; ok=0; }
+  [ "$(run b-deck)" = "now b-deck queue a-deck queue c-deck " ] || { echo "FAIL: one alias must queue the rest: $(run b-deck)"; ok=0; }
+  [ "$(run --only b-deck)" = "now b-deck " ] || { echo "FAIL: --only: $(run --only b-deck)"; ok=0; }
+  [ "$(run b-deck --only)" = "now b-deck " ] || { echo "FAIL: --only after the alias: $(run b-deck --only)"; ok=0; }
+  [ "$(run a-deck c-deck)" = "now a-deck now c-deck queue b-deck " ] || { echo "FAIL: two aliases: $(run a-deck c-deck)"; ok=0; }
+  [ "$(run x-deck)" = "now x-deck queue a-deck queue b-deck queue c-deck " ] || { echo "FAIL: unknown alias: $(run x-deck)"; ok=0; }
+  # every deploy script takes its Deck list from here (a script with its own decks=("$@") would bring the bug back)
+  here=$(dirname "$(realpath "$0")")
+  for s in game-deploy-deck duo-deploy-deck; do
+    [ -r "$here/$s" ] || continue
+    grep -q 'deck-targets' "$here/$s" || { echo "FAIL: $s does not use deck-targets"; ok=0; }
+    grep -qE '^\s*decks=\("\$@"\)' "$here/$s" && { echo "FAIL: $s builds its own Deck list from its arguments"; ok=0; }
+  done
+  # one-Deck callers that must not fan out: catch-up jobs and deck-pair pass --only
+  for s in duo-catch-up deck-pair; do
+    [ -r "$here/$s" ] || continue
+    grep -E 'duo-deploy-deck "\$' "$here/$s" | grep -vq -- '--only' && { echo "FAIL: $s runs duo-deploy-deck for one Deck without --only"; ok=0; }
+  done
+  [ $ok = 1 ] && echo "selftest ok" && exit 0; exit 1
+fi
+only=0; named=()
+for a in "$@"; do [ "$a" = --only ] && only=1 || named+=("$a"); done
+mapfile -t all < <(grep -v '^\s*#' "${DECKS_FILE:-$HOME/.config/duo-arena/decks}" 2>/dev/null | grep .)
+if [ ${#named[@]} -eq 0 ]; then
+  [ ${#all[@]} -gt 0 ] && printf 'now %s\n' "${all[@]}"
+  exit 0
+fi
+printf 'now %s\n' "${named[@]}"
+[ $only = 1 ] && exit 0
+for d in "${all[@]}"; do
+  case " ${named[*]} " in *" $d "*) ;; *) echo "queue $d" ;; esac
+done

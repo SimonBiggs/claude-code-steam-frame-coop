@@ -6,7 +6,7 @@
 for m in ~/.cache/duo-deploy-pending/*; do
   [ -e "$m" ] || continue
   d=$(basename "$m")
-  if [ "$d" = frame ]; then duo-deploy-frame; else duo-deploy-deck "$d"; fi >/dev/null 2>&1 && echo "caught up: $d"
+  if [ "$d" = frame ]; then duo-deploy-frame; else duo-deploy-deck --only "$d"; fi >/dev/null 2>&1 && echo "caught up: $d"
 done
 # One-off jobs for a device that was offline (e.g. installing tools on a Deck): ~/.cache/duo-pending-cmds/*.sh, each
 # exits non-zero while its device is unreachable and is deleted once it succeeds.
