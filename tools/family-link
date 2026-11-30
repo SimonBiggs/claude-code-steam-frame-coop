@@ -605,7 +605,7 @@ class AutoFix:
         self.said_path = said or AUTOFIX_SAID
         self.running = set()
         self.lock = threading.Lock()
-        self.last, self.said = load_json(state), load_json(said)
+        self.last, self.said = load_json(self.state_path), load_json(self.said_path)
 
     def _save_said(self):
         save_json(self.said_path, self.said)
