@@ -318,7 +318,17 @@ export async function syncCallsInBrepl(): Promise<string[]> {
   return out;
 }
 
+/** dev.debt(): one scan at a time. Calls made while a scan runs (the hourly alerts.ts scan + an agent's dev.debt(), or
+ *  two agents) share that scan's result: they used to run side by side, and checks that save scratch files or watch
+ *  modules tripped over each other (2026-11-30: moduleWatchFailures reported "atomic-rename save #1 did not reload"
+ *  because two scans watched ONE scratch module name). Kept on globalThis so a dev.ts reload mid-scan still shares it. */
 export async function debt() {
+  const g = globalThis as any;
+  if (!g.__debtInFlight) g.__debtInFlight = debtScan().finally(() => { g.__debtInFlight = null; });
+  return await g.__debtInFlight;
+}
+
+async function debtScan() {
   const issues: { kind: string; what: string; fix: string }[] = [];
   // The shared-globals guard (see installGlobalsGuard) must be live: without it agents' generic globals clash again.
   try { (globalThis as any).__breplLint?.("(async () => (WT = 1\n))"); issues.push({ kind: "brepl-guard", what: "brepl's shared-globals guard is not refusing generic globals (WT = ...)", fix: "reload dev.ts (loadModule('dev')) and check installGlobalsGuard()" }); } catch {}
@@ -798,7 +808,7 @@ export async function installTools(since: string) {
     const neu = await readFile(src, "utf8");
     if (cur === neu) { done.push(`${rel}: installed copy already up to date`); continue; }  // nothing to install or restart
     if (cur !== null && cur !== neu && cur.trimEnd() !== base.trimEnd()) {
-      const tmp = `/tmp/install-${process.pid}-${rel.replace(/\//g, "_")}`;
+      const tmp = `/tmp/install-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${rel.replace(/\//g, "_")}`;
       await writeFile(tmp + ".cur", cur); await writeFile(tmp + ".base", base + "\n"); await writeFile(tmp + ".new", neu);
       const m = await sh(`git merge-file -p ${tmp}.cur ${tmp}.base ${tmp}.new > ${tmp}.out`);
       if (m.code !== 0) { done.push(`${rel}: NOT installed: the installed copy has edits the repo lacks and they conflict (merge by hand, then commit the copy)`); continue; }
@@ -1704,13 +1714,16 @@ export async function channelTailFollowers(): Promise<string[]> {
  *  by atomic rename (as writeModule and editors do), then once in place, through the core's watchModule and checks
  *  every save reloaded.
  *  Returns what failed ([] = fine). dev.debt() runs it (kind brepl-watch). */
+let watchCheckSeq = 0;
 export async function moduleWatchFailures(): Promise<string[]> {
   const g = globalThis as any;
   if (typeof g.watchModule !== "function") return ["the running brepl core has the old save-to-reload watcher (only the first atomic-rename save of a module reloads): brepl --restart"];
   const { mkdtemp, rename, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const dir = await mkdtemp(join(tmpdir(), "brepl-watch-check-"));
-  const name = `__watchcheck${process.pid}`, path = join(dir, "scratch.ts"), key = `__breplWatchCheck_${name}`;
+  // A name of its own per check: watchModule(name) replaces any watch of that name, so two checks at once with one
+  // name (two dev.debt() scans, 2026-11-30) unwatched each other's scratch module and reported missed reloads.
+  const name = `__watchcheck${process.pid}_${++watchCheckSeq}_${Math.random().toString(36).slice(2, 8)}`, path = join(dir, "scratch.ts"), key = `__breplWatchCheck_${name}`;
   const body = (v: number) => `export function start() { (globalThis as any)[${JSON.stringify(key)}] = ${v}; }\n`;
   // Saves 1 and 2 by atomic rename; save 3 in place (after a rename Bun's folder watch also misses in-place writes).
   const save = async (v: number) => { if (v === 3) return await writeFile(path, body(v)); const tmp = join(dir, `scratch.check-${v}.ts`); await writeFile(tmp, body(v)); await rename(tmp, path); };
