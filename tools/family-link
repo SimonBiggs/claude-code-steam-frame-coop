@@ -596,13 +596,16 @@ class AutoFix:
     when (1) the Deck isn't running a game and (2) the last attempt for (deck, kind) is over AUTOFIX_EVERY_S old;
     otherwise it says why it waits (once per reason) and the next check tries again. Every attempt is logged."""
 
-    def __init__(self, out=None, fixers=None, busy=None, clock=time.time, state=AUTOFIX_STATE, log=AUTOFIX_LOG, threaded=True,
+    # Path parameters default to None and are resolved HERE, at call time, from the module globals: a default written
+    # as state=AUTOFIX_STATE is frozen when the file loads, so a test that points the globals at a temp dir still
+    # wrote the real ~/.cache/family-link files (and None passed through used to crash load_json, 2026-11-30).
+    def __init__(self, out=None, fixers=None, busy=None, clock=time.time, state=None, log=None, threaded=True,
                  said=None):
         self.out = out or (lambda line: emit(line))
         self.fixers = fixers if fixers is not None else FIXERS
         self.busy = busy or game_running
-        self.clock, self.state_path, self.log_path, self.threaded = clock, state, log, threaded
-        self.said_path = said or AUTOFIX_SAID
+        self.clock, self.threaded = clock, threaded
+        self.state_path, self.log_path, self.said_path = state or AUTOFIX_STATE, log or AUTOFIX_LOG, said or AUTOFIX_SAID
         self.running = set()
         self.lock = threading.Lock()
         self.last, self.said = load_json(self.state_path), load_json(self.said_path)
@@ -776,8 +779,11 @@ def autofix_test():
         check(here != "", "a game is running here but GAME_CHECK found none")
     # the AutoFix rules, with a fake clock, fake fixers and a fake game state
     d = tempfile.mkdtemp(prefix="flfix-")
-    global AUTOFIX_SAID, ALERT_STATE   # nothing in this test may touch the real ~/.cache/family-link state
+    global AUTOFIX_SAID, ALERT_STATE, AUTOFIX_STATE, AUTOFIX_LOG, LINK_STATE   # nothing in this test may touch the real
+    real_paths = [AUTOFIX_SAID, ALERT_STATE, AUTOFIX_STATE, AUTOFIX_LOG, LINK_STATE]   # ~/.cache/family-link state
+    real_before = {p: os.path.getmtime(p) if os.path.exists(p) else None for p in real_paths}
     AUTOFIX_SAID, ALERT_STATE = f"{d}/default-said.json", f"{d}/default-alerts.json"
+    AUTOFIX_STATE, AUTOFIX_LOG, LINK_STATE = f"{d}/default-autofix.json", f"{d}/default-autofix.log", f"{d}/default-link.json"
     lines, calls, t, game = [], [], [1_000_000.0], [""]
     result = [(True, "ok")]
     def fx(deck):
@@ -869,6 +875,46 @@ def autofix_test():
     src = open(os.path.realpath(__file__)).read()
     body = src.split("\ndef watch_brepl_health(", 1)[1].split("\ndef ", 1)[0]
     check(not re.search(r'emit\(f?"(ALERT|OK) ', body), "watch_brepl_health emits ALERT/OK directly, not via AlertState")
+    # DEFAULT paths: `watch` builds AlertState() and AutoFix() with no path arguments, and that is the path that
+    # crashed twice on 2026-11-30 (load_json(None)) while every call above passed temp paths. Build every stateful
+    # class the way watch does, with the module globals (pointed at d above) as the only source of its paths.
+    lines.clear()
+    try:
+        da = AlertState(out=lines.append, clock=lambda: t[0])
+        da.set("x-deck", "old brepl core", "ALERT x-deck brepl.service: old brepl core")
+        check(AlertState(out=lines.append).get("x-deck") == "old brepl core" and os.path.exists(f"{d}/default-alerts.json"),
+              "AlertState() with default paths did not keep its state in ALERT_STATE")
+    except Exception as e:  # noqa
+        check(False, f"AlertState() with default arguments crashed: {type(e).__name__}: {e}")
+    try:
+        df = AutoFix(out=lines.append, fixers={"install": (fx, True)}, busy=lambda dk: game[0], clock=lambda: t[0], threaded=False)
+        game[0] = ""
+        t[0] += 10 * AUTOFIX_EVERY_S
+        df.want("x-deck", "install", "default paths")
+        for p, what in [(f"{d}/default-autofix.json", "AUTOFIX_STATE"), (f"{d}/default-autofix.log", "AUTOFIX_LOG"),
+                        (f"{d}/default-said.json", "AUTOFIX_SAID")]:
+            check(os.path.exists(p), f"AutoFix() with default paths did not write {what}")
+    except Exception as e:  # noqa
+        check(False, f"AutoFix() with default arguments crashed: {type(e).__name__}: {e}")
+    try:
+        fl = Flap(["x-deck"])
+        fl.state["x-deck"] = True   # (calling fl() would print the start-up summary line)
+        fl.save()
+        check(os.path.exists(f"{d}/default-link.json"), "Flap() did not keep its state in LINK_STATE")
+    except Exception as e:  # noqa
+        check(False, f"Flap() crashed: {type(e).__name__}: {e}")
+    real_after = {p: os.path.getmtime(p) if os.path.exists(p) else None for p in real_paths}
+    check(real_after == real_before, f"autofix-test touched the real state: {[p for p in real_paths if real_after[p] != real_before[p]]}")
+    # ... and no class may freeze a path global into a default argument (state=AUTOFIX_STATE is evaluated once, at
+    # load, so redirecting the global no longer reaches it): path parameters default to None, resolved in __init__.
+    import inspect
+    path_globals = {v for k, v in globals().items() if k.isupper() and isinstance(v, str) and v.startswith(HOME)} | set(real_paths)
+    for cname, cls in list(globals().items()):
+        if inspect.isclass(cls) and cls.__module__ == __name__ and "__init__" in vars(cls):
+            for pname, par in inspect.signature(cls.__init__).parameters.items():
+                check(not (isinstance(par.default, str) and par.default in path_globals),
+                      f"{cname}.__init__({pname}=...) freezes a path global as its default: use None and resolve it in __init__")
+    AUTOFIX_SAID, ALERT_STATE, AUTOFIX_STATE, AUTOFIX_LOG, LINK_STATE = real_paths
     shutil.rmtree(d, ignore_errors=True)
     # queued installs wait for an idle Deck too
     check("--if-idle" in open(os.path.realpath(__file__)).read().split("def queue", 1)[1].split("def install", 1)[0],
@@ -910,7 +956,7 @@ class Flap:
 
     def save(self):
         with self.SAVE_LOCK:
-            os.makedirs(STATE, exist_ok=True)
+            os.makedirs(os.path.dirname(LINK_STATE), exist_ok=True)
             tmp = LINK_STATE + ".tmp"
             with open(tmp, "w") as f:
                 json.dump({d: {"up": up, "last": self.last.get(d, 0)} for d, up in self.state.items()}, f)
