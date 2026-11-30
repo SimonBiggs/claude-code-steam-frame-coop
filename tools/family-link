@@ -22,6 +22,8 @@
                                            Wi-Fi priority -> living-room-wifi.sh; Deck renamed -> `deck-addr --fix`. At
                                            most once per Deck per fix per hour, never while a game runs on that Deck
                                            (deck-game-check: real games only, not sandboxes/launchers; retried every check). Log: ~/.cache/family-link/autofix.log.
+                                           Restart-safe: alerts already shown (alerts.json, autofix-said.json) aren't re-printed
+                                           when the Monitor is re-armed; changes/OK/AUTOFIX results are; REMINDER every 4 h.
   family-link autofix-test                 self-test of the auto-fix rules (no ssh; dev.debt runs it)
   family-link kick [deck]                  make waiting tunnels probe now (netwatch calls it when the net is back)
 
@@ -441,6 +443,9 @@ def status():
 # on the Deck (deck-addr --check said "fix: deck-addr --fix ALIAS"). Crash loops still need someone to read the journal.
 AUTOFIX_STATE = f"{STATE}/autofix.json"
 AUTOFIX_LOG = f"{STATE}/autofix.log"
+AUTOFIX_SAID = f"{STATE}/autofix-said.json"   # last line shown per key, so a restarted watch doesn't repeat it
+ALERT_STATE = f"{STATE}/alerts.json"          # standing ALERTs already shown (same reason)
+REMIND_S = 4 * 3600                           # one REMINDER line of standing alerts at most this often
 AUTOFIX_EVERY_S = 3600          # at most one attempt per Deck per fix kind per hour
 # One rule for "a game is running": deck-game-check (next to this script; game-deploy-deck / ow-mods-sync /
 # stardew-smapi-deck use the same file). It is sent on stdin (bash -s), never in the ssh command line, and runs ps
@@ -514,22 +519,96 @@ def fix_addr(deck):
 FIXERS = {"install": (fix_install, True), "wifi": (fix_wifi, True), "addr": (fix_addr, False)}
 
 
+SAVE_JSON_LOCK = threading.Lock()
+
+
+def load_json(path):
+    try:
+        v = json.load(open(path))
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path, data):
+    with SAVE_JSON_LOCK:
+        try:
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+class AlertState:
+    """Standing ALERTs on disk (ALERT_STATE): the main session re-arms its Monitor on `watch` every 30 min, and an
+    in-memory set re-printed every standing alert each time (2026-11-30: one stale-modules ALERT all night).
+    set() prints ALERT only when the text is new or changed; clear() prints OK only if one was standing; remind()
+    prints one REMINDER line of what is still standing at most every REMIND_S."""
+
+    def __init__(self, out=None, path=None, clock=time.time):
+        self.out = out or (lambda line: emit(line))
+        self.path, self.clock = path or ALERT_STATE, clock
+        d = load_json(path)
+        self.alerts = d.get("alerts") if isinstance(d.get("alerts"), dict) else {}
+        self.reminded = d.get("reminded") or clock()   # first run: no instant reminder of what it just announced
+        self._save()
+
+    def _save(self):
+        save_json(self.path, {"alerts": self.alerts, "reminded": self.reminded})
+
+    def get(self, key):
+        return (self.alerts.get(key) or {}).get("text", "")
+
+    def set(self, key, text, line):
+        if self.get(key) == text:
+            return False
+        self.alerts[key] = {"text": text, "line": line, "since": self.clock()}
+        self._save()
+        self.out(line)
+        return True
+
+    def clear(self, key, line):
+        if key not in self.alerts:
+            return False
+        del self.alerts[key]
+        self._save()
+        self.out(line)
+        return True
+
+    def remind(self):
+        now = self.clock()
+        if now - self.reminded < REMIND_S:
+            return False
+        self.reminded = now
+        self._save()
+        if not self.alerts:
+            return False
+        items = [f"{v.get('line', k).removeprefix('ALERT ')} (since {time.strftime('%a %H:%M', time.localtime(v.get('since', now)))})"
+                 for k, v in sorted(self.alerts.items())]
+        self.out(f"REMINDER {len(items)} standing alert(s): " + " | ".join(items))
+        return True
+
+
 class AutoFix:
     """want(deck, kind, why) is called on every health check while drift is present. It runs the fixer in a thread
     when (1) the Deck isn't running a game and (2) the last attempt for (deck, kind) is over AUTOFIX_EVERY_S old;
     otherwise it says why it waits (once per reason) and the next check tries again. Every attempt is logged."""
 
-    def __init__(self, out=None, fixers=None, busy=None, clock=time.time, state=AUTOFIX_STATE, log=AUTOFIX_LOG, threaded=True):
+    def __init__(self, out=None, fixers=None, busy=None, clock=time.time, state=AUTOFIX_STATE, log=AUTOFIX_LOG, threaded=True,
+                 said=None):
         self.out = out or (lambda line: emit(line))
         self.fixers = fixers if fixers is not None else FIXERS
         self.busy = busy or game_running
         self.clock, self.state_path, self.log_path, self.threaded = clock, state, log, threaded
-        self.running, self.said = set(), {}
+        self.said_path = said or AUTOFIX_SAID
+        self.running = set()
         self.lock = threading.Lock()
-        try:
-            self.last = json.load(open(state))
-        except (OSError, ValueError):
-            self.last = {}
+        self.last, self.said = load_json(state), load_json(said)
+
+    def _save_said(self):
+        save_json(self.said_path, self.said)
 
     def _log(self, line):
         try:
@@ -544,11 +623,16 @@ class AutoFix:
         if once and self.said.get(key) == line:
             return
         self.said[key] = line
+        self._save_said()
         self.out(line)
 
     def clear(self, deck, kind):
         """Drift gone (fixed by hand or by us): forget the waiting message so a new drift is announced again."""
-        self.said.pop(f"{deck}:{kind}", None)
+        key = f"{deck}:{kind}"
+        if key in self.said or key + ":fail" in self.said:
+            self.said.pop(key, None)
+            self.said.pop(key + ":fail", None)
+            self._save_said()
 
     def want(self, deck, kind, why=""):
         key = f"{deck}:{kind}"
@@ -574,13 +658,7 @@ class AutoFix:
                 return
             self.running.add(key)
         self.last[key] = now
-        try:
-            tmp = self.state_path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(self.last, f)
-            os.replace(tmp, self.state_path)
-        except OSError:
-            pass
+        save_json(self.state_path, self.last)
         self._say(key, f"AUTOFIX {deck} {kind}: fixing ({why or kind}) with {fixer.__name__.replace('fix_', '')}", once=False)
 
         def run():
@@ -592,7 +670,8 @@ class AutoFix:
                 with self.lock:
                     self.running.discard(key)
             if ok:
-                self.said.pop(key + ":fail", None)
+                if self.said.pop(key + ":fail", None) is not None:
+                    self._save_said()
                 self._say(key, f"AUTOFIX {deck} {kind}: auto-fixed ({detail})", once=False)
             else:   # the same failure every hour (e.g. no living-room Wi-Fi saved) is said once, then only logged
                 self._say(key + ":fail", f"AUTOFIX {deck} {kind}: auto-fix failed: {detail}")
@@ -697,13 +776,15 @@ def autofix_test():
         check(here != "", "a game is running here but GAME_CHECK found none")
     # the AutoFix rules, with a fake clock, fake fixers and a fake game state
     d = tempfile.mkdtemp(prefix="flfix-")
+    global AUTOFIX_SAID, ALERT_STATE   # nothing in this test may touch the real ~/.cache/family-link state
+    AUTOFIX_SAID, ALERT_STATE = f"{d}/default-said.json", f"{d}/default-alerts.json"
     lines, calls, t, game = [], [], [1_000_000.0], [""]
     result = [(True, "ok")]
     def fx(deck):
         calls.append(deck)
         return result[0]
     af = AutoFix(out=lines.append, fixers={"install": (fx, True), "addr": (fx, False)}, busy=lambda dk: game[0],
-                 clock=lambda: t[0], state=f"{d}/s.json", log=f"{d}/l.log", threaded=False)
+                 clock=lambda: t[0], state=f"{d}/s.json", log=f"{d}/l.log", threaded=False, said=f"{d}/said.json")
     af.want("samuel-deck", "install", "old brepl core")
     check(calls == ["samuel-deck"], f"idle Deck with drift: fixer calls {calls}")
     check(any("auto-fixed" in l for l in lines), f"no auto-fixed line: {lines}")
@@ -734,10 +815,60 @@ def autofix_test():
     af.want("simon-deck", "addr")
     check(calls[-1] == "simon-deck" and len(calls) == 4, "deck-addr --fix (local only) must not wait for a game")
     af2 = AutoFix(out=lines.append, fixers={"install": (fx, True)}, busy=lambda dk: "", clock=lambda: t[0],
-                  state=f"{d}/s.json", log=f"{d}/l.log", threaded=False)
+                  state=f"{d}/s.json", log=f"{d}/l.log", threaded=False, said=f"{d}/said.json")
     af2.want("simon-deck", "install")
     check(len(calls) == 4, "the hourly limit must survive a watch restart (state file)")
     check(os.path.getsize(f"{d}/l.log") > 0, "nothing logged")
+    # a restarted watch (Monitor re-armed every 30 min) must not repeat AUTOFIX waiting/failed lines it already showed
+    lines.clear()
+    game[0] = "Outer Wilds"
+    t[0] += 7200
+    mk = lambda: AutoFix(out=lines.append, fixers={"install": (fx, True)}, busy=lambda dk: game[0], clock=lambda: t[0],
+                         state=f"{d}/s.json", log=f"{d}/l.log", threaded=False, said=f"{d}/said.json")
+    mk().want("david-deck", "install")
+    mk().want("david-deck", "install")
+    check(len(lines) == 1 and "waiting" in lines[0], f"AUTOFIX waiting line repeated after a restart: {lines}")
+    mk().clear("david-deck", "install")
+    mk().want("david-deck", "install")
+    check(len(lines) == 2, f"after the drift cleared, a new drift must be announced again: {lines}")
+    # standing ALERTs survive a restart; changes, clears and reminders still show
+    lines.clear()
+    t[0] = 2_000_000.0
+    mka = lambda: AlertState(out=lines.append, path=f"{d}/alerts.json", clock=lambda: t[0])
+    A1 = "ALERT simon-deck brepl.service: old brepl modules (dev.ts)"
+    a = mka()
+    a.set("simon-deck", "old brepl modules (dev.ts)", A1)
+    check(lines == [A1], f"first ALERT: {lines}")
+    for _ in range(3):   # three Monitor re-arms
+        a = mka()
+        a.set("simon-deck", "old brepl modules (dev.ts)", A1)
+        a.remind()
+    check(len(lines) == 1, f"standing ALERT re-printed after a restart: {lines}")
+    a.set("simon-deck", "old brepl core", "ALERT simon-deck brepl.service: old brepl core")
+    check(len(lines) == 2 and lines[-1].endswith("old brepl core"), f"changed ALERT not shown: {lines}")
+    a.set("david-deck:wifi", "no pref", "ALERT david-deck wifi: no pref")
+    check(len(lines) == 3, "a new ALERT on another Deck must show")
+    t[0] += REMIND_S + 1
+    mka().remind()
+    check(len(lines) == 4 and lines[-1].startswith("REMINDER 2 standing") and "simon-deck" in lines[-1], f"reminder: {lines[-1:]}")
+    a = mka()
+    a.remind()
+    check(len(lines) == 4, "reminder repeated straight after a restart")
+    a.clear("simon-deck", "OK simon-deck brepl.service healthy again")
+    a.clear("simon-deck", "OK simon-deck brepl.service healthy again")
+    check(len(lines) == 5 and lines[-1].startswith("OK simon-deck"), f"want one OK line: {lines[-2:]}")
+    mka().clear("simon-deck", "OK simon-deck brepl.service healthy again")
+    mka().clear("samuel-deck", "OK samuel-deck brepl.service healthy again")
+    check(len(lines) == 5, "OK printed for an alert that wasn't standing")
+    t[0] += REMIND_S + 1
+    a = mka()
+    a.clear("david-deck:wifi", "OK david-deck wifi healthy again")
+    a.remind()
+    check(len(lines) == 6, f"reminder with nothing standing: {lines[-1:]}")
+    # every ALERT/OK in watch_brepl_health goes through AlertState (a bare emit("ALERT ...") would repeat on restart)
+    src = open(os.path.realpath(__file__)).read()
+    body = src.split("\ndef watch_brepl_health(", 1)[1].split("\ndef ", 1)[0]
+    check(not re.search(r'emit\(f?"(ALERT|OK) ', body), "watch_brepl_health emits ALERT/OK directly, not via AlertState")
     shutil.rmtree(d, ignore_errors=True)
     # queued installs wait for an idle Deck too
     check("--if-idle" in open(os.path.realpath(__file__)).read().split("def queue", 1)[1].split("def install", 1)[0],
@@ -797,7 +928,9 @@ class Flap:
                    if d in self.state and d in self.prev and self.prev[d] != self.state[d]]
         emit("family-link watch: up: " + (", ".join(up) or "none") + f"; asleep: {len(down)}"
              + (f"; unknown: {', '.join(unknown)}" if unknown else "")
-             + (f"; changed since last watch: {', '.join(changed)}" if changed else ""))
+             + (f"; changed since last watch: {', '.join(changed)}" if changed else "")
+             + (f"; {n} standing alert(s) already shown (not repeated; REMINDER every {REMIND_S // 3600} h)"
+                if (n := len(load_json(ALERT_STATE).get("alerts") or {})) else ""))
 
     def __call__(self, dev, up, why=""):
         if self.state.get(dev) == up:
@@ -985,7 +1118,7 @@ def watch_brepl_health():
     crash-looping (or its core/modules are stale, or it stopped, or the Wi-Fi preference is missing), one OK line when
     it recovers. Drift `install` / living-room-wifi.sh fixes is then fixed by AutoFix (AUTOFIX lines). Hourly:
     deck-addr --check, and a renamed Deck gets `deck-addr --fix`. Nothing while nothing changes."""
-    prev, af, n = {}, AutoFix(), 0
+    alerts, af, n = AlertState(), AutoFix(), 0
     while True:
         core, md5s = hub_core(), hub_md5s()
         res = {HUB: local_brepl_kv()}
@@ -1002,12 +1135,11 @@ def watch_brepl_health():
             found = drifts(kv, None if hub else core, None if hub else md5s, deck=not hub)
             for group, kinds in (("brepl.service", ("crash", "install")), ("wifi", ("wifi",))):
                 bad = "; ".join(t for k, t in found if k in kinds)
-                pk = dev if group == "brepl.service" else f"{dev}:wifi"   # brepl key unchanged: same lines as before
-                if bad and prev.get(pk) != bad:
-                    emit(f"ALERT {dev} {group}: {bad}")
-                elif not bad and prev.get(pk):
-                    emit(f"OK {dev} {group} healthy again")
-                prev[pk] = bad
+                pk = dev if group == "brepl.service" else f"{dev}:wifi"
+                if bad:
+                    alerts.set(pk, bad, f"ALERT {dev} {group}: {bad}")
+                else:
+                    alerts.clear(pk, f"OK {dev} {group} healthy again")
             if hub:
                 continue
             for kind in ("install", "wifi"):
@@ -1018,16 +1150,22 @@ def watch_brepl_health():
                     af.clear(dev, kind)
         if n % max(1, AUTOFIX_EVERY_S // BREPL_CHECK_S) == 0:
             try:
-                issues = json.loads(subprocess.run([f"{HOME}/.local/bin/deck-addr", "--check", "--json"], capture_output=True,
-                                                   text=True, timeout=120).stdout or "[]")
+                r = subprocess.run([f"{HOME}/.local/bin/deck-addr", "--check", "--json"], capture_output=True, text=True, timeout=120)
+                issues = json.loads(r.stdout or "[]")
             except (OSError, ValueError, subprocess.TimeoutExpired):
-                issues = []
-            for i in issues:
+                issues = None   # check failed: keep whatever is standing
+            drifted = set()
+            for i in issues or []:
                 if i.get("kind") == "deck-name-drift" and i.get("deck") in DECKS:
-                    if prev.get(f"{i['deck']}:addr") != i["what"]:
-                        emit(f"ALERT {i['deck']} ssh name: {i['what']}")
-                        prev[f"{i['deck']}:addr"] = i["what"]
+                    drifted.add(i["deck"])
+                    alerts.set(f"{i['deck']}:addr", i["what"], f"ALERT {i['deck']} ssh name: {i['what']}")
                     af.want(i["deck"], "addr", "Deck renamed on the Deck")
+            if issues is not None:
+                for d in DECKS:
+                    if d not in drifted:
+                        alerts.clear(f"{d}:addr", f"OK {d} ssh name healthy again")
+                        af.clear(d, "addr")
+        alerts.remind()
         n += 1
         time.sleep(BREPL_CHECK_S)
 
