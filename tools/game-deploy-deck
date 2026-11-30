@@ -14,6 +14,9 @@
 # game-deploy-deck --selftest checks the shortcuts.vdf reader and the art matching on a made-up library.
 # Decks = arguments, or ~/.config/duo-arena/decks.
 set -u
+# the one "is a game running?" rule (deck-game-check), sent ahead of the remote script; never run without it
+GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
+[ -r "$GAMECHECK" ] || { echo "⚠⚠ $0: $GAMECHECK missing - can't tell if a game is running; not deploying" >&2; exit 1; }
 # Python run ON THE DECK (args: SLUG ART_DIR [STEAM_ROOT]): copy the game's art into each matching Steam user's grid
 # folder. Prints "art <user> <appid> <files written>" per shortcut found, "art-none" when there is no shortcut yet.
 read -r -d '' ART_PY <<'PY'
@@ -133,7 +136,7 @@ for d in "${decks[@]}"; do
   if ! ssh -o BatchMode=yes "$d" 'test -x ~/DuoArena/godot'; then
     rsync -az "$GODOT" "$d:Games/$SLUG/godot" || { echo "⚠ $d: Godot copy failed: queued" >&2; queue "$d"; rc=1; continue; }
   fi
-  out=$(ssh -o BatchMode=yes "$d" "bash -s -- $(printf '%q ' "$SLUG" "$TITLE" "$DSK" "$ART_PY")" <<'EOF'
+  out=$({ cat "$GAMECHECK"; cat <<'EOF'
 SLUG=$1; TITLE=$2; DSK=$3; ART_PY=$4; G=~/Games/$SLUG
 cat > "$G/run.sh" <<RUN
 #!/bin/bash
@@ -156,14 +159,14 @@ mkdir -p ~/.local/share/applications ~/Desktop
 cp "$G/$DSK" ~/.local/share/applications/; cp "$G/$DSK" ~/Desktop/; chmod +x ~/Desktop/"$DSK"
 if [ -e "$G/.steam-shortcut-ok" ] || grep -qa "Games/$SLUG/run.sh" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null; then echo steam-ok  # marker: a shortcut made by hand/other name
 elif ! pgrep -x steam >/dev/null; then echo steam-wait-nosteam
-elif pgrep -f 'SteamLaunch|mcpelauncher|wineserver|proton|MINECRAFT' >/dev/null || pgrep -x godot >/dev/null; then echo steam-wait-busy  # any game running (adding can pop Steam up)
+elif [ -n "$(deck_game)" ]; then echo steam-wait-busy  # any game running (adding can pop Steam up)
 else XDG_SESSION_TYPE=x11 steamos-add-to-steam ~/.local/share/applications/"$DSK" >/dev/null 2>&1; sleep 6
   grep -qa "Games/$SLUG/run.sh" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null && echo steam-added || echo steam-wait-pending
 fi
 # Steam library art (files only; Steam shows them next time it loads the library)
 [ -d "$G/game/art" ] && python3 -c "$ART_PY" "$SLUG" "$G/game/art"
 EOF
-)
+  } | ssh -o BatchMode=yes "$d" "bash -s -- $(printf '%q ' "$SLUG" "$TITLE" "$DSK" "$ART_PY")")
   art=$(echo "$out" | grep '^art' | tr '\n' ' ')
   [ -n "$art" ] && echo "$d: Steam art: $art"
   case "$out" in

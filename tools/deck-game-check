@@ -1,0 +1,86 @@
+#!/bin/bash
+# deck-game-check: ONE rule for "is a game running on this Deck?" (family-link autofix, game-deploy-deck,
+# ow-mods-sync, stardew-smapi-deck all use it). Prints the game's process line ("PID ARGS"), nothing when idle.
+#
+#   deck-game-check            check this machine (exit 0 = a game, 1 = none)
+#   deck-game-check --filter   classify "PID ARGS" lines from stdin (ps -eo pid=,args= format; tests use it)
+#   in a remote script:        ssh deck bash -s <<EOF
+#                              $(cat ~/.local/bin/deck-game-check)
+#                              g=\$(deck_game)
+#                              EOF
+#                              (an unquoted heredoc inserts $(cat ...) literally; sourcing never runs the main part)
+#
+# A game is: Steam's reaper with SteamLaunch AppId=N (N not 0 / Proton / Steam Linux Runtime / Steamworks Common);
+# a program under steamapps/common/<game>/ (not the Proton/runtime folders, not crash handlers); a Windows .exe
+# outside C:\windows and Proton; a known game binary (godot, mcpelauncher-client, OuterWilds.exe, Stardew/SMAPI);
+# Java Minecraft. NOT a game: bare bwrap/srt-bwrap/pv-adverb sandboxes, xdg-dbus-proxy, flatpak helpers, the
+# Minecraft launcher UI (mcpelauncher-ui-qt), obs, browsers, the Steam client, wineserver/system .exes, shells.
+# History: the old pgrep regex matched "mcpelauncher" in a 2-day-old flatpak `bwrap -- mcpelauncher-ui-qt` and
+# blocked samuel-deck's auto-fix for hours ("waiting - bwrap is running", 2026-11-29).
+
+deck_game_filter() {
+  awk '
+  BEGIN {
+    # Steam tool apps, never games: 0, Steamworks Common, Steam Linux Runtime 1-4, Proton 7/9/10/11/Exp/Hotfix
+    n = split("0 228980 1070560 1391110 1628350 4183110 1493710 1887720 2180100 2348590 2805730 3658110 4628710 " \
+              "858280 930400 961940 1054830 1113280 1245040 1420170 1580130 1826330 1161040", t, " ")
+    for (i = 1; i <= n; i++) toolapp[t[i]] = 1
+    n = split("bwrap srt-bwrap pv-bwrap pv-adverb xdg-dbus-proxy flatpak flatpak-portal flatpak-session-helper " \
+              "steam steamwebhelper steam-runtime-launch-client steam-runtime-supervisor steam-runtime-launcher-service " \
+              "steam-launch-wrapper steam.exe obs obs-ffmpeg-mux firefox firefox-bin chrome chromium chromium-browser " \
+              "google-chrome brave msedge mcpelauncher-ui-qt wineserver xalia.exe sh bash dash awk gawk mawk ps grep " \
+              "pgrep ssh sshd python3 python", t, " ")
+    for (i = 1; i <= n; i++) never[t[i]] = 1
+    n = split("godot mcpelauncher-client outerwilds.exe stardewvalley stardewmoddingapi stardewmoddingapi.exe", t, " ")
+    for (i = 1; i <= n; i++) known[t[i]] = 1
+    known["stardew valley"] = 1; known["stardew valley.exe"] = 1
+  }
+  function tooldir(x) { return tolower(x) ~ /^(proton|steamlinuxruntime|steam linux runtime|steamworks)/ }
+  {
+    line = $0; sub(/^[ \t]+/, "", line)
+    if (line !~ /^[0-9]+[ \t]/) next
+    args = line; sub(/^[0-9]+[ \t]+/, "", args)
+    if (args == "" || args ~ /^\[/) next                      # kernel threads
+    low = tolower(args)
+    # argv0: up to the first space, or, for a path into steamapps/common/<dir with spaces>/..., the whole path
+    a0 = args; sub(/ .*/, "", a0)
+    sc = ""
+    if (match(low, /^[^ ]*steamapps[\/\\]common[\/\\]/)) {
+      rest = substr(args, RLENGTH + 1)
+      sc = rest; sub(/[\/\\].*/, "", sc)                      # the steamapps/common folder (may contain spaces)
+      tail = substr(rest, length(sc) + 1)
+      a0 = substr(args, 1, RLENGTH) sc
+      if (match(tail, /^[^ ]*/)) a0 = a0 substr(tail, 1, RLENGTH)
+    }
+    base = a0; gsub(/.*[\/\\]/, "", base); lbase = tolower(base)
+    if (lbase in never) next
+    if (lbase == "reaper") {
+      if (match(args, /SteamLaunch AppId=[0-9]+/)) {
+        id = substr(args, RSTART + 18, RLENGTH - 18)
+        if (!(id in toolapp)) { print line; exit }
+      }
+      next
+    }
+    if (lbase ~ /^unitycrashhandler|^crashhandler|^crashreport|crashpad/) next
+    if (sc != "") { if (!tooldir(sc)) { print line; exit } ; next }
+    if (lbase in known || lbase ~ /^godot_v[0-9]/) { print line; exit }
+    if (lbase ~ /\.exe$/ && tolower(a0) !~ /^(\\\\\?\\)?c:\\windows\\/ && low !~ /steamapps[\/\\]common[\/\\](proton|steamlinuxruntime|steamworks)/) {
+      print line; exit
+    }
+    if (lbase ~ /^wine(64)?(-preloader)?$/ && low ~ /\.exe/ && low !~ /c:\\windows\\/) { print line; exit }
+    if (lbase ~ /^java/ && low ~ /minecraft/) { print line; exit }
+  }'
+}
+
+deck_game() {
+  # ps first, then classify: the awk program text never shows up in the process list it reads
+  local p
+  p=$(ps -eo pid=,args=)
+  printf '%s\n' "$p" | deck_game_filter
+}
+
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+  if [ "${1:-}" = "--filter" ]; then g=$(deck_game_filter); else g=$(deck_game); fi
+  [ -n "$g" ] && printf '%s\n' "$g"
+  [ -n "$g" ]
+fi

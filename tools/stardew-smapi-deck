@@ -1,0 +1,220 @@
+#!/bin/bash
+# stardew-smapi-deck <deck-alias>: install SMAPI 4.5.2 + the mods in ~/.config/stardew-mods.list (folder names
+# in the Steam Machine's Mods; stardew-mod-sync adds new ones) on a Deck, matching the Steam Machine: each listed
+# mod's version + content hash (config.json excluded, so per-Deck mod settings survive) must equal this machine's. Idempotent. Exit 0 = finished (installed / already had it / permanent skip),
+# exit 1 = try again later (offline, Stardew running, copy interrupted). Result lines go to the log.
+# Native Linux game: runs SMAPI's Linux installer on the Deck. Windows game under Proton: does what SMAPI's
+# Windows installer does (InteractiveInstaller.cs, 4.5.2) by hand - copy internal/windows/install.dat's files
+# into the game folder, copy "Stardew Valley.deps.json" to StardewModdingAPI.deps.json, bundled mods into Mods -
+# then Steam's launch options must swap SMAPI into the Proton command (see stardew-launch-options WANT).
+# Steam overwrites localconfig.vdf while running, so they're only written when Steam is closed; until they're
+# set (by that or by hand in Steam > Stardew Valley > Properties) the Proton job exits 1 and retries.
+D="$1"; [ -n "$D" ] || { echo "usage: $0 deck-alias"; exit 2; }
+LOG=~/.cache/stardew-smapi-decks.log
+SRC=~/Downloads/smapi-4.5.2
+LG="/home/deck/.local/share/Steam/steamapps/common/Stardew Valley"
+MODLIST=~/.config/stardew-mods.list
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5)
+RSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
+say() { echo "$(date '+%F %T') $D: $*" | tee -a "$LOG"; }
+# modvers GAME_DIR MOD...: "name=version:hash;" per mod (hash of every file except config.json) - same code
+# runs here and on the Deck, so equal strings = identical mods.
+MODVERS_FN=$(cat <<'EOF'
+modvers() {
+  local g="$1" m v h; shift
+  for m in "$@"; do
+    if [ ! -f "$g/Mods/$m/manifest.json" ]; then printf '%s=missing;' "$m"; continue; fi
+    v=$(grep -m1 '"Version"' "$g/Mods/$m/manifest.json" | sed 's/.*"Version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
+    h=$(cd "$g/Mods/$m" && find . -type f ! -path ./config.json -print0 | LC_ALL=C sort -z | xargs -0 -r md5sum | md5sum | cut -c1-10)
+    printf '%s=%s:%s;' "$m" "$v" "$h"
+  done
+}
+EOF
+)
+eval "$MODVERS_FN"
+# Mod list: listed folders this machine actually has (missing ones are warned about by stardew-mod-deps)
+MODS=()
+while IFS= read -r m; do
+  m="${m%$'\r'}"; [ -n "${m// }" ] && [ "${m#\#}" = "$m" ] || continue
+  [ -f "$LG/Mods/$m/manifest.json" ] && MODS+=("$m")
+done < "$MODLIST"
+DEPWARN=$(~/.local/bin/stardew-mod-deps "$LG/Mods" "$MODLIST" 2>&1)
+[ -n "$DEPWARN" ] && { echo "$DEPWARN" >&2; echo "$(date '+%F %T') $D: $DEPWARN" >> "$LOG"; }
+[ ${#MODS[@]} -gt 0 ] || { echo "$D: no listed mod found in $LG/Mods ($MODLIST) - will retry"; exit 1; }
+QMODS=$(printf '%q ' "${MODS[@]}")
+# one run per Deck at a time (stardew-mod-sync and duo-catch-up can both start one)
+exec 9>~/.cache/stardew-smapi-"$D".lock
+flock -n 9 || { echo "$D: another stardew-smapi-deck run is in progress - will retry"; exit 1; }
+"${SSH[@]}" "$D" true 2>/dev/null || { echo "$D offline"; exit 1; }
+
+# 1-3: find the game, free space, running check, current state
+LOCAL_DLL=$(md5sum "$LG/StardewModdingAPI.dll" | cut -d' ' -f1)
+PROBE=$({ echo "$MODVERS_FN"; cat <<'EOF'
+G=
+while read -r lib; do
+  [ -f "$lib/steamapps/appmanifest_413150.acf" ] || continue
+  dir=$(grep -o '"installdir"[[:space:]]*"[^"]*"' "$lib/steamapps/appmanifest_413150.acf" | sed 's/.*"\([^"]*\)"$/\1/')
+  if [ -d "$lib/steamapps/common/$dir" ]; then G="$lib/steamapps/common/$dir"; break; fi
+done < <(grep -o '"path"[[:space:]]*"[^"]*"' ~/.local/share/Steam/steamapps/libraryfolders.vdf 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/'; echo "$HOME/.local/share/Steam")
+echo "GAME=$G"
+[ -n "$G" ] || exit 0
+if [ -f "$G/Stardew Valley.dll" ] && [ -e "$G/StardewValley" ] && [ ! -f "$G/Stardew Valley.exe" ]; then echo KIND=native
+elif [ -f "$G/Stardew Valley.exe" ]; then echo KIND=proton; else echo KIND=unknown; fi
+echo "FREE_MB=$(( $(df -Pk "$G" | tail -1 | awk '{print $4}') / 1024 ))"
+echo "HOME_FREE_MB=$(( $(df -Pk ~ | tail -1 | awk '{print $4}') / 1024 ))"
+pgrep -f -i 'Stardew Valley|StardewModdingAPI|StardewValley' >/dev/null && echo RUNNING=1 || echo RUNNING=0
+echo "DLL=$(md5sum "$G/StardewModdingAPI.dll" 2>/dev/null | cut -d' ' -f1)"
+echo "MODVERS=$(modvers "$G" "$@")"
+pgrep -x steam >/dev/null && echo STEAM=1 || echo STEAM=0
+EOF
+} | "${SSH[@]}" "$D" "bash -s -- $QMODS") || { echo "$D probe failed"; exit 1; }
+get() { echo "$PROBE" | grep "^$1=" | head -1 | cut -d= -f2-; }
+G=$(get GAME); KIND=$(get KIND); FREE=$(get FREE_MB); HFREE=$(get HOME_FREE_MB)
+[ -n "$G" ] || { say "Stardew Valley not installed - skipped"; exit 0; }
+if [ "$KIND" != native ] && [ -n "$WAIT_NATIVE" ]; then echo "$D: Stardew is $KIND - waiting for the native build"; exit 1; fi
+[ "$KIND" = native ] || [ "$KIND" = proton ] || { say "Stardew is $KIND (neither native Linux nor Windows/Proton) at $G - skipped"; exit 0; }
+[ "$(get RUNNING)" = 1 ] && { echo "$D: Stardew is running - will retry later"; exit 1; }
+# Wanted versions = whatever the Steam Machine has (update a mod here and every Deck follows).
+WANT_MODS=$(modvers "$LG" "${MODS[@]}")
+WANT_SHOW=$(echo "$WANT_MODS" | tr ';' '\n' | sed '/^$/d; s/=\(.*\):.*/ \1/' | paste -sd, - | sed 's/,/, /g')
+# remote check: core files + DLL md5 on one line, then MODVERS=... (compared exactly)
+remote_mods() { { echo "$MODVERS_FN"; echo 'echo "MODVERS=$(modvers "$G" "$@")"'; } | "${SSH[@]}" "$D" "G=$QG bash -s -- $QMODS"; }
+QG=$(printf %q "$G")
+
+# Close Steam on the Deck, write the launch options, let Steam come back in whatever mode it was in.
+# DRY_RUN=1: probe + log the plan only (no shutdown). Sets LAUNCH; exits 1 if a game is running.
+# Mode: Desktop = plasmashell running; Gaming = gamescope-wl/gamescope running or steam-launcher.service active
+# (the Gaming Mode compositor is gamescope-wl, so `pgrep -x gamescope` alone says "not gaming").
+# the one "is a game running?" rule (deck-game-check): its functions, then the test, pasted into the remote script
+GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
+[ -r "$GAMECHECK" ] || { echo "⚠⚠ $0: $GAMECHECK missing - can't tell if a game is running; not touching Steam" >&2; exit 1; }
+GAMECHK="$(cat "$GAMECHECK")
+[ -n \"\$(deck_game)\" ]"
+steam_cycle_set() {
+  local ST MODE R
+  ST=$("${SSH[@]}" "$D" bash -s <<EOF
+$GAMECHK && echo GAME=1 || echo GAME=0
+if pgrep -x plasmashell >/dev/null; then echo MODE=desktop
+elif pgrep -x gamescope-wl >/dev/null || pgrep -x gamescope >/dev/null || systemctl --user is-active --quiet steam-launcher.service; then echo MODE=gaming
+else echo MODE=none; fi
+EOF
+) || { echo "$D: steam state probe failed - will retry"; exit 1; }
+  echo "$ST" | grep -q '^GAME=1' && { echo "$D: a game is running - won't restart Steam, will retry"; exit 1; }
+  MODE=$(echo "$ST" | grep '^MODE=' | cut -d= -f2)
+  # at most one Steam restart per Deck per 6 h, so a failing set never turns into Steam restarting every 2 min
+  local STAMP=~/.cache/stardew-steam-cycle-"$D"
+  if [ -z "$DRY_RUN" ] && [ -n "$(find "$STAMP" -mmin -360 2>/dev/null)" ]; then
+    echo "$D: Steam was already restarted at $(date -r "$STAMP" '+%F %T') to set launch options - not again within 6 h; set by hand: $WANT_LO"; exit 1; fi
+  if [ "$MODE" = none ]; then say "Steam is running but neither Gaming nor Desktop Mode was found - not touching it; set by hand: $WANT_LO"; exit 1; fi
+  if [ -n "$DRY_RUN" ]; then say "DRY_RUN: would close Steam ($MODE mode), set launch options, let Steam come back"; return; fi
+  say "launch options missing - restarting Steam ($MODE mode) to set them"
+  touch "$STAMP"
+  if [ "$MODE" = gaming ]; then
+    # Gaming Mode: the session restarts steam-launcher.service a few seconds after it's stopped, so stop it,
+    # wait for steam to exit and set the options in that gap - all in ONE ssh session. Never start the unit
+    # by hand unless the session hasn't brought Steam back after 90 s.
+    # (fed through `bash -s` so the game check's pgrep -f can't match this shell's own command line)
+    R=$({ echo "cat > /tmp/stardew-slo.py <<'SLO_PY_EOF'"; cat ~/.local/bin/stardew-launch-options; echo "SLO_PY_EOF"
+          cat <<EOF
+$GAMECHK && { echo 'ABORT game running'; exit 0; }
+systemctl --user stop steam-launcher.service
+for i in \$(seq 1 20); do pgrep -x steam >/dev/null || break; sleep 0.5; done
+python3 -I /tmp/stardew-slo.py set $QG; python3 -I /tmp/stardew-slo.py check $QG
+EOF
+        } | "${SSH[@]}" "$D" bash -s 2>&1)
+    echo "$R" >> "$LOG"
+    echo "$R" | grep -q '^ABORT' && { say "a game started - Steam not touched, will retry"; rm -f "$STAMP"; exit 1; }
+    # wait for Steam to be properly back (>= 5 steamwebhelper) + 45 s, then check the options survived
+    if "${SSH[@]}" "$D" 'for i in $(seq 90); do [ "$(pgrep -x steamwebhelper | wc -l)" -ge 5 ] && exit 0; sleep 1; done; exit 1'; then
+      sleep 45; say "Steam running again (gaming mode)"
+    else
+      say "WARNING: Steam not back 90 s after the stop (gaming mode) - starting steam-launcher.service"
+      "${SSH[@]}" "$D" 'systemctl --user is-active --quiet steam-launcher.service || systemctl --user start steam-launcher.service' >> "$LOG" 2>&1
+    fi
+    LAUNCH=$(LO check | grep '^LAUNCH=' | cut -d= -f2)
+    say "launch options after Steam came back: LAUNCH=$LAUNCH"
+  else
+    "${SSH[@]}" "$D" 'steam -shutdown >/dev/null 2>&1 & for i in $(seq 30); do pgrep -x steam >/dev/null || exit 0; sleep 1; done; exit 1' \
+      || { say "Steam did not close within 30 s - will retry"; exit 1; }
+    LO set >> "$LOG" 2>&1; LAUNCH=$(LO check | grep '^LAUNCH=' | cut -d= -f2)
+    say "launch options set: LAUNCH=$LAUNCH"
+    "${SSH[@]}" "$D" bash -s <<'EOF' >> "$LOG" 2>&1
+P=$(pgrep -x plasmashell | head -1); [ -n "$P" ] || { echo "plasmashell gone - not restarting Steam"; exit 0; }
+A=()
+for v in DISPLAY WAYLAND_DISPLAY XAUTHORITY; do x=$(tr '\0' '\n' < /proc/$P/environ | grep "^$v=" | head -1); [ -n "$x" ] && A+=(--setenv="$x"); done
+systemd-run --user --unit=steam-restart-$(date +%s) "${A[@]}" /usr/bin/steam -silent
+EOF
+    if "${SSH[@]}" "$D" 'for i in $(seq 45); do pgrep -x steam >/dev/null && exit 0; sleep 1; done; exit 1'; then say "Steam running again (desktop mode)"
+    else say "WARNING: Steam not running again after restart (desktop mode)"; fi
+  fi
+  # one Steam cycle per run: never loop Steam restarts on a failing set
+  [ "$LAUNCH" = 1 ] || { say "launch options still not set after one Steam cycle (LAUNCH=$LAUNCH) - giving up this run"; exit 1; }
+}
+
+if [ "$KIND" = proton ]; then
+  WB=~/.cache/smapi-4.5.2-windows   # unpacked Windows install.dat (5 MB)
+  if [ ! -f "$WB/StardewModdingAPI.exe" ]; then
+    rm -rf "$WB.tmp"; mkdir -p "$WB.tmp" && unzip -q "$SRC/SMAPI 4.5.2 installer/internal/windows/install.dat" -d "$WB.tmp" \
+      && mv "$WB.tmp" "$WB" || { say "could not unpack the Windows SMAPI bundle"; exit 1; }
+  fi
+  WIN_DLL=$(md5sum "$WB/StardewModdingAPI.dll" | cut -d' ' -f1)
+  LO() { "${SSH[@]}" "$D" python3 -I - "$1" "$(printf %q "$G")" < ~/.local/bin/stardew-launch-options; }
+  LAUNCH=$(LO check | grep '^LAUNCH=' | cut -d= -f2)
+  WANT_LO="bash -c 'exec \"\${@/Stardew Valley.exe/StardewModdingAPI.exe}\"' -- %command%"   # = WANT in stardew-launch-options
+  if [ "$(get DLL)" = "$WIN_DLL" ] && [ "$(get MODVERS)" = "$WANT_MODS" ] && [ "$LAUNCH" = 1 ]; then
+    say "already had SMAPI 4.5.2 (Proton) + mods $WANT_SHOW + launch options ($G)"; exit 0; fi
+  CHANGED=0
+  if [ "$(get DLL)" != "$WIN_DLL" ] || [ "$(get MODVERS)" != "$WANT_MODS" ]; then
+    CHANGED=1
+    if [ "${FREE:-0}" -lt 60 ] || [ "${HFREE:-0}" -lt 60 ]; then say "too little space (game disk ${FREE} MB, home ${HFREE} MB free) - skipped"; exit 0; fi
+  fi
+  if [ "$(get DLL)" != "$WIN_DLL" ]; then
+    # installer step: remove previous SMAPI files (keeping the user's SMAPI config), copy the bundle minus Mods
+    "${SSH[@]}" "$D" "cd $QG && { [ -f smapi-internal/config.user.json ] && cp smapi-internal/config.user.json /tmp/smapi-config.user.json; true; } && rm -rf StardewModdingAPI StardewModdingAPI.deps.json StardewModdingAPI.dll StardewModdingAPI.exe StardewModdingAPI.exe.config StardewModdingAPI.exe.mdb StardewModdingAPI.pdb StardewModdingAPI.runtimeconfig.json StardewModdingAPI.xml smapi-internal steam_appid.txt Mods/.cache Mods/ErrorHandler Mods/TrainerMod Mono.Cecil.Rocks.dll" \
+      || { echo "$D: could not remove old SMAPI files - will retry"; exit 1; }
+    rsync -a -s --exclude=/Mods -e "$RSH" "$WB/" "$D:$G/" || { echo "$D: SMAPI copy interrupted - will retry"; exit 1; }
+    "${SSH[@]}" "$D" "cd $QG && cp 'Stardew Valley.deps.json' StardewModdingAPI.deps.json && mkdir -p Mods && { [ -f /tmp/smapi-config.user.json ] && mv /tmp/smapi-config.user.json smapi-internal/config.user.json; true; }" \
+      || { echo "$D: SMAPI setup failed - will retry"; exit 1; }
+    "$HOME/.local/bin/rsync-retry" -a -s --delete -e "$RSH" "$WB/Mods/ConsoleCommands" "$WB/Mods/SaveBackup" "$D:$G/Mods/" || { echo "$D: bundled mod copy failed"; exit 1; }
+  fi
+  for m in "${MODS[@]}"; do
+    "$HOME/.local/bin/rsync-retry" -a -s --delete --exclude=/config.json -e "$RSH" "$LG/Mods/$m" "$D:$G/Mods/" || { echo "$D: mod copy failed"; exit 1; }
+  done
+  V=$("${SSH[@]}" "$D" "cd $QG && test -f StardewModdingAPI.exe && test -f smapi-internal/SMAPI.Toolkit.dll && cmp -s 'Stardew Valley.deps.json' StardewModdingAPI.deps.json && test -f Mods/ConsoleCommands/manifest.json && test -f Mods/SaveBackup/manifest.json && md5sum StardewModdingAPI.dll | cut -d' ' -f1"; remote_mods)
+  if ! { echo "$V" | grep -q "$WIN_DLL" && echo "$V" | grep -qxF "MODVERS=$WANT_MODS"; }; then say "verify failed (Proton): $V"; exit 1; fi
+  [ "$CHANGED" = 1 ] && say "installed SMAPI 4.5.2 (Windows/Proton) + mods $WANT_SHOW ($G)"
+  if [ "$LAUNCH" != 1 ] && [ "$(get STEAM)" = 0 ]; then
+    LO set >> "$LOG" 2>&1 && LAUNCH=$(LO check | grep '^LAUNCH=' | cut -d= -f2)
+  elif [ "$LAUNCH" != 1 ]; then
+    steam_cycle_set   # never ask the family to paste options: close Steam, set them, bring Steam back
+  fi
+  if [ "$LAUNCH" = 1 ]; then say "Proton SMAPI ready: files + launch options set"; exit 0; fi
+  if [ "$CHANGED" = 1 ]; then say "Steam is running - launch options not set yet; set by hand (Stardew Valley > Properties > Launch Options): $WANT_LO  (job retries until it's there)"
+  else echo "$D: SMAPI files OK; waiting for Steam launch options: $WANT_LO"; fi
+  exit 1
+fi
+
+# Galaxy libs vs glibc >= 2.41 (exec stack) - see ~/.local/bin/stardew-galaxy-fix
+galaxyfix() { "${SSH[@]}" "$D" bash -s -- "$(printf %q "$G")" < ~/.local/bin/stardew-galaxy-fix >> "$LOG" 2>&1 || say "galaxy fix failed"; }
+if [ "$(get DLL)" = "$LOCAL_DLL" ] && [ "$(get MODVERS)" = "$WANT_MODS" ]; then galaxyfix; say "already had SMAPI 4.5.2 + mods $WANT_SHOW ($G)"; exit 0; fi
+if [ "${FREE:-0}" -lt 400 ] || [ "${HFREE:-0}" -lt 400 ]; then say "too little space (game disk ${FREE} MB, home ${HFREE} MB free) - skipped"; exit 0; fi
+
+# 4: copy installer (resumable), run it non-interactively with this Deck's game path
+"${SSH[@]}" "$D" 'mkdir -p ~/Downloads/smapi-4.5.2' || exit 1
+rsync -a --partial -e "$RSH" "$SRC/" "$D:Downloads/smapi-4.5.2/" || { echo "$D: copy interrupted - will retry"; exit 1; }
+if [ "$(get DLL)" != "$LOCAL_DLL" ]; then
+  "${SSH[@]}" "$D" "cd ~/Downloads/smapi-4.5.2/'SMAPI 4.5.2 installer' && ./internal/linux/SMAPI.Installer --install --game-path $(printf %q "$G") --no-prompt </dev/null" \
+    > ~/.cache/stardew-smapi-"$D"-installer.log 2>&1 \
+    || { say "SMAPI installer failed (see ~/.cache/stardew-smapi-$D-installer.log)"; exit 1; }
+fi
+# 5: mods
+for m in "${MODS[@]}"; do
+  "$HOME/.local/bin/rsync-retry" -a -s --delete --exclude=/config.json -e "$RSH" "$LG/Mods/$m" "$D:$G/Mods/" || { echo "$D: mod copy failed"; exit 1; }
+done
+galaxyfix
+# verify
+V=$("${SSH[@]}" "$D" "cd $QG && test -x StardewModdingAPI && test -d smapi-internal && test -f StardewValley-original && md5sum StardewModdingAPI.dll | cut -d' ' -f1"; remote_mods)
+if echo "$V" | grep -q "$LOCAL_DLL" && echo "$V" | grep -qxF "MODVERS=$WANT_MODS"; then
+  say "installed SMAPI 4.5.2 + mods $WANT_SHOW ($G)"; exit 0
+fi
+say "verify failed: $V"; exit 1

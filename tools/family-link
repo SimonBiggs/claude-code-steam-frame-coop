@@ -21,7 +21,7 @@
                                            old brepl core/modules or brepl.service stopped -> `install`; no living-room
                                            Wi-Fi priority -> living-room-wifi.sh; Deck renamed -> `deck-addr --fix`. At
                                            most once per Deck per fix per hour, never while a game runs on that Deck
-                                           (retried every check). Log: ~/.cache/family-link/autofix.log.
+                                           (deck-game-check: real games only, not sandboxes/launchers; retried every check). Log: ~/.cache/family-link/autofix.log.
   family-link autofix-test                 self-test of the auto-fix rules (no ssh; dev.debt runs it)
   family-link kick [deck]                  make waiting tunnels probe now (netwatch calls it when the net is back)
 
@@ -442,14 +442,12 @@ def status():
 AUTOFIX_STATE = f"{STATE}/autofix.json"
 AUTOFIX_LOG = f"{STATE}/autofix.log"
 AUTOFIX_EVERY_S = 3600          # at most one attempt per Deck per fix kind per hour
-# One rule for "a game is running" (the union of game-deploy-deck / ow-mods-sync / stardew-smapi-deck's checks:
-# Steam launches, Proton/Wine, Minecraft, the arcade's Godot). Sent on stdin (bash -s), never in the ssh command
-# line: pgrep -f matched the shell carrying the pattern itself (game-quit, 2026-11).
-GAME_CHECK = r'''
-g=$(pgrep -a -f -i 'steamapps/common/|/reaper |SteamLaunch|mcpelauncher|wine64-preloader|wineserver|proton |MINECRAFT|Stardew' | head -1)
-[ -z "$g" ] && g=$(pgrep -a -x godot | head -1)
-echo "game=${g}"
-'''
+# One rule for "a game is running": deck-game-check (next to this script; game-deploy-deck / ow-mods-sync /
+# stardew-smapi-deck use the same file). It is sent on stdin (bash -s), never in the ssh command line, and runs ps
+# before classifying, so it never sees itself. It counts real games only: the old pgrep regex counted a 2-day-old
+# flatpak `bwrap -- mcpelauncher-ui-qt` (the launcher UI) and kept samuel-deck's auto-fix waiting for hours.
+GAME_CHECK_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "deck-game-check")
+GAME_CHECK = open(GAME_CHECK_FILE).read() + '\necho "game=$(deck_game)"\n'
 
 
 def game_name(line):
@@ -628,6 +626,66 @@ def autofix_test():
                         "-- '/h/steamapps/common/Proton 11.0'/proton waitforexitandrun  '/h/steamapps/common/Outer Wilds/OuterWilds.exe'", "Outer Wilds"),
                        ("game=1150415 S:\\steamapps\\common\\Outer Wilds\\OuterWilds.exe", "Outer Wilds"), ("game=99 /home/deck/DuoArena/godot --main-pack x", "godot")]:
         check(game_name(line) == want, f"game_name({line!r}) = {game_name(line)!r}, want {want!r}")
+    # is it a game? Real process lines from the Decks (ps -eo pid=,args=), classified by deck-game-check itself.
+    # Sandboxes, helpers and the launcher UI are NOT games (samuel-deck waited on these for hours, 2026-11-29).
+    S = "/home/deck/.local/share/Steam"
+    not_games = [
+        f"10304 {S}/steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/libexec/steam-runtime-tools-0/srt-bwrap --args 26 "
+        "/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb --prefix=/usr/lib/pressure-vessel/from-host "
+        "--generate-locales --fd 12 --regenerate-ld.so-cache /var/pressure-vessel/ldso --add-ld.so-path /usr/lib/pressure-vessel/ov",
+        f"3124 {S}/steamapps/common/SteamLinuxRuntime_4/pressure-vessel/libexec/steam-runtime-tools-0/srt-bwrap --args 26 "
+        "/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb --prefix=/usr/lib/pressure-vessel/from-host",
+        "3194 /usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/pv-adverb --prefix=/usr/lib/pressure-vessel/from-host --generate-locales",
+        "739030 bwrap --args 74 -- mcpelauncher-ui-qt",
+        "739035 bwrap --args 76 -- xdg-dbus-proxy --args=72",
+        "739036 xdg-dbus-proxy --args=72",
+        "739039 bwrap --args 74 -- mcpelauncher-ui-qt",
+        "739040 mcpelauncher-ui-qt",
+        "790452 bwrap --args 76 -- obs",
+        "790457 bwrap --args 78 -- xdg-dbus-proxy --args=74",
+        "790458 xdg-dbus-proxy --args=74",
+        "790461 bwrap --args 76 -- obs",
+        "790462 obs",
+        f"2001 {S}/ubuntu12_32/steam -srt-logger-opened -steamdeck",
+        f"2002 {S}/ubuntu12_64/steamwebhelper -lang=en_US -cachedir=/home/deck/.local/share/Steam/config/htmlcache",
+        "2003 /usr/lib/firefox/firefox -contentproc -childID 4 -isForBrowser",
+        "2004 /opt/google/chrome/chrome --type=renderer",
+        "2005 bwrap --args 40 -- /app/lib/firefox/firefox",
+        "2006 /home/deck/.local/share/Steam/steamrt64/reaper SteamLaunch AppId=1628350 -- /x/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point",
+        "2007 /home/deck/.local/share/Steam/steamrt64/reaper SteamLaunch AppId=0 -- /x/y",
+        f"3224 {S}/steamapps/common/Proton 11.0/files/lib/wine/../../bin/wineserver",
+        "3232 C:\\windows\\system32\\winedevice.exe",
+        f"3222 c:\\windows\\system32\\steam.exe {S}/steamapps/common/wielders-of-the-essence/wielders-of-the-essence.exe",
+        "3305 \\\\?\\S:\\steamapps\\common\\Proton 11.0\\files\\share\\wine/../xalia/xalia.exe",
+        "3321 S:\\steamapps\\common\\wielders-of-the-essence\\UnityCrashHandler64.exe --attach 312 12718080",
+        f"3123 steam-runtime-launch-client --alongside-steam -- /bin/sh -c {S}/steamrt64/reaper SteamLaunch AppId=3546610 -- x",
+        "71 [oom_reaper]",
+        "4000 bash -s",
+    ]
+    games = [  # (line, game_name)
+        (f"3123 {S}/steamrt64/reaper SteamLaunch AppId=3546610 -- {S}/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point "
+         f"--verb=waitforexitandrun -- {S}/steamapps/common/Proton 11.0/proton waitforexitandrun "
+         f"{S}/steamapps/common/wielders-of-the-essence/wielders-of-the-essence.exe", "wielders-of-the-essence"),
+        ("3311 S:\\steamapps\\common\\wielders-of-the-essence\\wielders-of-the-essence.exe", "wielders-of-the-essence"),
+        (f"4242 {S}/steamapps/common/Outer Wilds/OuterWilds.exe", "Outer Wilds"),
+        ("1150415 S:\\steamapps\\common\\Outer Wilds\\OuterWilds.exe", "Outer Wilds"),
+        (f"5000 {S}/steamapps/common/Stardew Valley/StardewModdingAPI --mods-path Mods", "Stardew Valley"),
+        ("5001 /home/deck/DuoArena/godot --main-pack x", "godot"),
+        ("5002 ./godot --path ./game --fullscreen", "godot"),
+        ("5003 mcpelauncher-client -dg /home/deck/.var/app/io.mrarm.mcpelauncher/data/mcpelauncher/versions/1.21", "mcpelauncher-client"),
+        ("5004 /home/deck/.local/share/Steam/steamrt64/reaper SteamLaunch AppId=3141592653 -- /home/deck/Games/sprout-hop/run.sh", "Steam app 3141592653"),
+    ]
+    filt = lambda ln: subprocess.run(["bash", "-c", f"source {shlex.quote(GAME_CHECK_FILE)}; deck_game_filter"], input=ln + "\n",
+                                     capture_output=True, text=True, timeout=10).stdout.strip()
+    for ln in not_games:
+        check(filt(ln) == "", f"NOT a game but counted as one: {ln[:120]!r}")
+    for ln, name in games:
+        got = filt(ln)
+        check(got == ln, f"a game but not counted: {ln[:120]!r}")
+        check(game_name("game=" + got) == name, f"game_name for {ln[:80]!r} = {game_name('game=' + got)!r}, want {name!r}")
+    allps = "\n".join(not_games)
+    check(filt(allps) == "", "the whole samuel-deck sandbox list counted as a game")
+    check(filt(allps + "\n" + games[0][0]) == games[0][0], "a game among the sandboxes must be found")
     # the game check must not see itself: run it here the way it runs on a Deck (stdin), with no game -> our own
     # shell must not match. If a real game runs here (Outer Wilds on the TV), it must be found.
     r = subprocess.run(["bash", "-s"], input=GAME_CHECK, capture_output=True, text=True, timeout=10)

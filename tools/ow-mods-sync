@@ -21,6 +21,9 @@
 # Exit codes: 0 = done and verified; 1 = try again later (offline, game running, Steam shortcut waiting);
 #             3 = Outer Wilds not installed on the Deck; 4 = game build differs/update pending; 5 = verify failed.
 set -u -o pipefail
+# the one "is a game running?" rule (deck-game-check), sent ahead of the remote script; never run without it
+GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
+[ -r "$GAMECHECK" ] || { echo "⚠⚠ $0: $GAMECHECK missing - can't tell if a game is running; not deploying" >&2; exit 1; }
 D=${1:?usage: ow-mods-sync DECK [--server-ip STEAMID64] [--no-manager]}; shift
 SERVER=76561199226030202; MANAGER=1; ARGS=("$@")
 while [ $# -gt 0 ]; do case $1 in
@@ -86,7 +89,7 @@ if [ $GAMEOK = 1 ]; then
   say "game folder synced to '$RG' ($n files changed)"
 fi
 # --- 4. Deck-side settings, Mod Manager, shortcuts, verify ---
-out=$("${SSH[@]}" "bash -s -- $(printf '%q ' "$SERVER" "$MANAGER" "${FCOMMIT:-none}" "${RG:-none}" "$GAMEOK")" <<'EOF'
+out=$({ cat "$GAMECHECK"; cat <<'EOF'
 SERVER=$1 MANAGER=$2 FCOMMIT=$3 RG=$4 GAMEOK=$5
 APP=com.outerwildsmods.owmods_gui; DATA=$HOME/.var/app/$APP/data; M=$DATA/OuterWildsModManager/OWML/Mods
 f=$M/Raicuparta.QuantumSpaceBuddies/config.json
@@ -118,13 +121,13 @@ if [ -n "$dsk" ]; then
   mkdir -p ~/Desktop; cp "$dsk" ~/Desktop/$APP.desktop; chmod +x ~/Desktop/$APP.desktop; echo DESKTOP=ok
   if grep -qa "$APP" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null; then echo STEAM=ok
   elif ! pgrep -x steam >/dev/null; then echo STEAM=wait-nosteam
-  elif pgrep -f 'SteamLaunch|mcpelauncher|wineserver|proton|MINECRAFT' >/dev/null || pgrep -x godot >/dev/null; then echo STEAM=wait-busy
+  elif [ -n "$(deck_game)" ]; then echo STEAM=wait-busy
   else XDG_SESSION_TYPE=x11 steamos-add-to-steam "$dsk" >/dev/null 2>&1; sleep 6
     grep -qa "$APP" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null && echo STEAM=added || echo STEAM=wait-pending
   fi
 else echo DESKTOP=missing; fi
 EOF
-)
+} | "${SSH[@]}" "bash -s -- $(printf '%q ' "$SERVER" "$MANAGER" "${FCOMMIT:-none}" "${RG:-none}" "$GAMEOK")")
 echo "$out" | grep -v '^MOD ' | sed "s/^/  $D: /"
 rc=0
 RMODS=$(echo "$out" | sed -n 's/^MOD //p' | msort)
