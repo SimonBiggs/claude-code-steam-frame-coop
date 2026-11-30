@@ -1,0 +1,9 @@
+#!/bin/bash
+# Link the versioned hooks in tools/git-hooks into the live repo's .git/hooks (worktrees share them; the hooks
+# themselves only act in the live checkout).
+cd "$HOME/GodotProjects/duo-arena" || exit 1
+hooks=$(git rev-parse --git-common-dir)/hooks
+mkdir -p "$hooks"
+ln -sf ../../tools/git-hooks/post-commit "$hooks/post-commit"
+ln -sf ../../tools/git-hooks/post-commit "$hooks/post-merge"
+echo "installed post-commit + post-merge in $hooks"

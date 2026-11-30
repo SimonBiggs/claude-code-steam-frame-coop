@@ -512,7 +512,9 @@ def fix_wifi(deck):
 
 def fix_addr(deck):
     r = subprocess.run([f"{HOME}/.local/bin/deck-addr", "--fix", deck], capture_output=True, text=True, timeout=120)
-    return r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "; ")[:160]
+    out = (r.stdout + r.stderr).strip().replace("\n", "; ")[:160]
+    # "no change needed": the ssh name was already right (2026-11-30: said "auto-fixed" hourly while nothing changed)
+    return r.returncode == 0, out, "no change needed" not in out
 
 
 # kind -> (fixer, needs the Deck idle). deck-addr --fix only edits ssh config here, so a game doesn't matter.
@@ -665,8 +667,11 @@ class AutoFix:
         self._say(key, f"AUTOFIX {deck} {kind}: fixing ({why or kind}) with {fixer.__name__.replace('fix_', '')}", once=False)
 
         def run():
+            changed = True   # a fixer may return (ok, detail, changed); changed=False -> "no change needed"
             try:
-                ok, detail = fixer(deck)
+                res = fixer(deck)
+                ok, detail = res[0], res[1]
+                changed = res[2] if len(res) > 2 else True
             except Exception as e:  # noqa
                 ok, detail = False, f"{type(e).__name__}: {e}"
             finally:
@@ -675,7 +680,10 @@ class AutoFix:
             if ok:
                 if self.said.pop(key + ":fail", None) is not None:
                     self._save_said()
-                self._say(key, f"AUTOFIX {deck} {kind}: auto-fixed ({detail})", once=False)
+                if changed:
+                    self._say(key, f"AUTOFIX {deck} {kind}: auto-fixed ({detail})", once=False)
+                else:
+                    self._say(key, f"AUTOFIX {deck} {kind}: no change needed ({detail})")
             else:   # the same failure every hour (e.g. no living-room Wi-Fi saved) is said once, then only logged
                 self._say(key + ":fail", f"AUTOFIX {deck} {kind}: auto-fix failed: {detail}")
         if self.threaded:
@@ -820,6 +828,11 @@ def autofix_test():
     game[0] = "Outer Wilds"
     af.want("simon-deck", "addr")
     check(calls[-1] == "simon-deck" and len(calls) == 4, "deck-addr --fix (local only) must not wait for a game")
+    # a fixer that found nothing to change must not claim "auto-fixed" (deck-addr --fix, simon-deck 2026-11-30)
+    lines.clear()
+    af.fixers["noop"] = (lambda dk: (True, "esther-deck: no change needed (configured name right)", False), False)
+    af.want("esther-deck", "noop")
+    check(not any("auto-fixed" in l for l in lines) and any("no change needed" in l for l in lines), f"no-op fix lines: {lines}")
     af2 = AutoFix(out=lines.append, fixers={"install": (fx, True)}, busy=lambda dk: "", clock=lambda: t[0],
                   state=f"{d}/s.json", log=f"{d}/l.log", threaded=False, said=f"{d}/said.json")
     af2.want("simon-deck", "install")

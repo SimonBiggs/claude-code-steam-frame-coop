@@ -1,0 +1,271 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["faster-whisper", "numpy"]
+# ///
+"""deck-voice-bridge ALIAS: speech-to-text for one Steam Deck's own Claude (service deck-voice@ALIAS).
+
+Runs ~/.local/bin/deck-voice-link on the Deck over ssh: the Deck's default mic streams here (16 kHz s16 mono),
+an adaptive energy detector cuts it into utterances, faster-whisper small.en (int8, 2 threads, low priority)
+transcribes each, and the text goes back down the same ssh link into the Deck's ~/.cache/deck-voice/voice.log
+(read there with `deck-voice --print`). Made for Samuel's Deck (Simon, 2026-11-01).
+NOT speaker-filtered: the person at the Deck is a child, so children's speech is always kept. Rude words are
+masked with *** (childfilter, same as the room feed); nothing is dropped for who is talking.
+Noise: empty / [BLANK_AUDIO] / (music) results are dropped; Whisper's silence hallucinations ("Thank you.",
+"you", ...) are dropped only when the model itself was unsure; other unsure lines are kept, marked "?".
+Deck off/asleep: retries with backoff (10 s -> 2 min). Local copy: ~/GodotProjects/duo-arena/.dev/deck-voice/ALIAS.log
+Memory (2026-11-30, voice_idle): under memory pressure, after 5 min without speech, the model is released (~0.3-0.9 GB)
+and reloaded on the next utterance (~1 s); listening never stops, both are said in ALIAS.out and ALIAS-timing.log.
+Repo copy: ~/GodotProjects/duo-arena/tools/deck-voice-bridge (installed to ~/.local/bin).
+"""
+import os, queue, re, subprocess, sys, threading, time
+from pathlib import Path
+
+import numpy as np
+
+ALIAS = sys.argv[1] if len(sys.argv) > 1 else "samuel-deck"
+FILE = os.environ.get("DECK_VOICE_FILE")  # test mode: transcribe a raw/wav file instead of the live link
+MODEL = os.environ.get("DECK_VOICE_MODEL", "small.en")
+THREADS = int(os.environ.get("DECK_VOICE_THREADS", "2"))
+RATE, FRAME = 16000, 480  # 30 ms frames
+FLOOR = float(os.environ.get("DECK_VOICE_FLOOR", "250"))  # minimum RMS for speech
+END_SIL = 0.7   # seconds of quiet that end an utterance
+MAX_UTT = 20.0  # force a cut after this long
+MAX_AGE = 30.0  # skip clips older than this (transcriber fell behind) instead of building a backlog
+OUT = Path.home() / "GodotProjects/duo-arena/.dev/deck-voice"
+OUT.mkdir(parents=True, exist_ok=True)
+LOCAL_LOG = OUT / f"{ALIAS}.log"
+TIMING = OUT / f"{ALIAS}-timing.log"
+
+sys.path.insert(0, str(Path.home() / ".local/share/voice-bridge"))
+from childfilter import clean  # masks rude words only
+from saidecho import echo_match  # drops the mic hearing claude-say on the TV
+
+HALLU = {"", "you", "thank you", "thanks", "thank you very much", "thanks for watching", "thank you for watching",
+         "bye", "okay", "so", "uh", "um", "hmm", "oh", "ah", "i", "the", "silence", "please subscribe",
+         "subtitles by the amaraorg community", "music"}
+TAG = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+LOOP = re.compile(r"((?:\b[\w']+\W+){1,4}?)\1{3,}", re.I)
+VOCAB = [(re.compile(r"\b(?:claud|clawed|clawd|clod|cloud|clyde)\b(?=[,!?]|\s+(?:can|could|please|make|i|what|how|show|open|build|turn|play|help))", re.I), "Claude"),
+         (re.compile(r"^(?:Cloud|Clyde|Clod)\b"), "Claude"),
+         (re.compile(r"\bmine ?craft\b", re.I), "Minecraft"), (re.compile(r"\bgo ?dot\b", re.I), "Godot")]
+
+
+def norm(t):
+    return re.sub(r"[^a-z0-9 ]", "", t.lower()).strip()
+
+
+def timing(s):
+    with open(TIMING, "a") as f:
+        f.write(f"{time.time():.2f} {s}\n")
+
+
+from faster_whisper import WhisperModel
+from voice_idle import IdleModel
+
+
+def note(s):
+    print(s, flush=True)
+    timing(s)
+
+
+idle = IdleModel(f"deck-voice {ALIAS} ({MODEL})", lambda: WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=THREADS),
+                 say=note)
+idle.load()
+
+
+def transcribe(audio):
+    """-> (text, low_confidence) or None to drop."""
+    with idle.use() as model:
+        segs, _ = model.transcribe(audio, language="en", beam_size=2, vad_filter=True,
+                                   vad_parameters={"min_silence_duration_ms": 400},
+                                   condition_on_previous_text=False, without_timestamps=True)
+        segs = list(segs)
+    words = [s for s in segs if TAG.sub("", s.text).strip()]
+    if not words:
+        return None
+    text = LOOP.sub(r"\1\1\1… ", " ".join(TAG.sub("", s.text).strip() for s in words) + " ").strip()
+    if not norm(text):
+        return None
+    n = sum(max(1, len(s.text)) for s in words)
+    logp = sum(s.avg_logprob * max(1, len(s.text)) for s in words) / n
+    nsp = max(s.no_speech_prob for s in words)
+    comp = max(s.compression_ratio for s in words)
+    low = logp < -0.75 or nsp > 0.5 or comp > 2.4
+    if norm(text) in HALLU and (low or len(audio) < 1.2 * RATE or nsp > 0.2):
+        return None  # Whisper's favourite things to "hear" in noise
+    for pat, rep in VOCAB:
+        text = pat.sub(rep, text)
+    timing(f"conf logp={logp:.2f} nsp={nsp:.2f} comp={comp:.2f} low={low} {text[:40]!r}")
+    return clean(text), low
+
+
+class Link:
+    def __init__(self):
+        self.proc = None
+        self.lock = threading.Lock()
+
+    def send(self, line):
+        with open(LOCAL_LOG, "a") as f:
+            f.write(line + "\n")
+        if FILE:
+            print(line, flush=True)
+            return
+        with self.lock:
+            try:
+                self.proc.stdin.write((line + "\n").encode())
+                self.proc.stdin.flush()
+            except Exception:
+                pass
+
+
+link = Link()
+jobs: queue.Queue = queue.Queue()
+last = {"text": "", "t": 0.0}
+
+
+def worker():
+    while True:
+        t0, t_end, audio = jobs.get()
+        if audio is None:
+            break
+        age = time.time() - t_end
+        if age > MAX_AGE and not FILE:
+            timing(f"skip old clip age={age:.1f}")
+            continue
+        tb = time.time()
+        r = transcribe(audio)
+        tt = time.time() - tb
+        if r is None:
+            timing(f"drop dur={len(audio)/RATE:.1f} took={tt:.2f}")
+            continue
+        text, low = r
+        if norm(text) == last["text"] and time.time() - last["t"] < 20 and low:
+            continue  # the same unsure line again
+        said = echo_match(text)
+        if said:
+            timing(f"echo dropped {text[:60]!r} ~ claude-say {said[:40]!r}")
+            continue
+        last.update(text=norm(text), t=time.time())
+        stamp = time.strftime("%H:%M:%S", time.localtime(t0))
+        link.send(f"[voice {stamp}{' ?' if low else ''}] {text}")
+        timing(f"sent dur={len(audio)/RATE:.1f} took={tt:.2f} lag_after_speech={time.time()-t_end:.2f}")
+
+
+def segment(read_frame):
+    """Cut a stream of 30 ms frames into utterances; noise floor adapts to the room."""
+    hist = []          # recent frame RMS for the noise estimate
+    cur, pre = [], []  # utterance frames; short pre-roll
+    sil = 0
+    t_start = None
+    n = 0
+    hb = time.time()
+    while True:
+        fr = read_frame()
+        if fr is None:
+            if cur and len(cur) - sil >= 8:  # stream ended mid-utterance: still transcribe it
+                audio = np.frombuffer(b"".join(cur), dtype=np.int16).astype(np.float32) / 32768.0
+                jobs.put((t_start if FILE else time.time() - len(cur) * FRAME / RATE, time.time(), audio))
+            break
+        n += 1
+        now = time.time() if not FILE else n * FRAME / RATE
+        x = np.frombuffer(fr, dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+        hist.append(rms)
+        if len(hist) > 500:  # ~15 s, so a long sentence doesn't count as background noise
+            hist.pop(0)
+        noise = float(np.percentile(hist, 10)) if len(hist) > 30 else FLOOR
+        thr = max(FLOOR, noise * 2.5)
+        speech = rms > thr
+        if cur:
+            cur.append(fr)
+            sil = 0 if speech else sil + 1
+            dur = len(cur) * FRAME / RATE
+            if sil * FRAME / RATE >= END_SIL or dur >= MAX_UTT:
+                voiced = len(cur) - sil
+                if voiced * FRAME / RATE >= 0.25:
+                    audio = np.frombuffer(b"".join(cur), dtype=np.int16).astype(np.float32) / 32768.0
+                    t_end = time.time() if not FILE else now
+                    jobs.put((t_start if FILE else time.time() - dur, t_end, audio))
+                    timing(f"utt dur={dur:.1f} noise={noise:.0f}")
+                cur, sil = [], 0
+        elif speech:
+            cur = pre + [fr]
+            t_start = now
+        else:
+            pre = (pre + [fr])[-10:]
+        if not FILE and time.time() - hb > 30:
+            hb = time.time()
+            with link.lock:
+                try:
+                    link.proc.stdin.write(b"#hb\n"); link.proc.stdin.flush()
+                except Exception:
+                    pass
+
+
+threading.Thread(target=worker, daemon=True).start()
+
+if FILE:
+    data = open(FILE, "rb").read()
+    if FILE.endswith(".wav"):
+        data = data[44:]
+    pos = [0]
+
+    def rf():
+        if pos[0] >= len(data):
+            return None
+        fr = data[pos[0]:pos[0] + FRAME * 2]
+        pos[0] += FRAME * 2
+        return fr
+    segment(rf)
+    jobs.put((0, 0, None))
+    while not jobs.empty():
+        time.sleep(0.2)
+    time.sleep(0.5)
+    t = threading.enumerate()
+    for th in t:
+        if th is not threading.current_thread() and not th.daemon:
+            th.join()
+    time.sleep(1)
+    sys.exit(0)
+
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+       "-o", "ServerAliveCountMax=3", ALIAS, "exec ~/.local/bin/deck-voice-link"]
+backoff, online = 10, None
+while True:
+    link.proc = subprocess.Popen(SSH, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    got = [False]
+
+    def rf():
+        fr = link.proc.stdout.read(FRAME * 2)
+        if not fr or len(fr) < FRAME * 2:
+            return None
+        if not got[0]:
+            got[0] = True
+        return fr
+    with link.lock:
+        try:
+            link.proc.stdin.write(b"#hb\n"); link.proc.stdin.flush()
+        except Exception:
+            pass
+    first = link.proc.stdout.read(FRAME * 2)
+    if first and len(first) == FRAME * 2:
+        if online is not True:
+            print(f"deck-voice: {ALIAS} connected, listening", flush=True)
+        online, backoff = True, 10
+        buf = [first]
+
+        def rf2():
+            return buf.pop() if buf else rf()
+        segment(rf2)
+        print(f"deck-voice: {ALIAS} link closed", flush=True)
+    elif online is not False:
+        print(f"deck-voice: {ALIAS} not reachable; retrying quietly", flush=True)
+        online = False
+    try:
+        link.proc.kill()
+    except Exception:
+        pass
+    link.proc.wait()
+    time.sleep(backoff)
+    backoff = min(backoff * 2, 120) if not online else 10

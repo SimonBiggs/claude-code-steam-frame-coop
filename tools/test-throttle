@@ -6,6 +6,9 @@
 cores="$(( $(nproc) - 4 ))-$(( $(nproc) - 1 ))"
 while true; do
   for pid in $(pgrep -f -- 'godot.*(--headless|--audio-driver Dummy)|gamescope --backend headless|recsheet.py|ffmpeg -y -loglevel error|uv run --quiet --with pillow'); do
+    # earlyoom kills the highest oom_score: test Godots and helpers go first, never a family game (2026-11-30:
+    # Outer Wilds was killed at 03:52). Bridges have OOMScoreAdjust=500 (between these and games at 200).
+    [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = 1000 ] || echo 1000 > /proc/$pid/oom_score_adj 2>/dev/null
     [ "$(chrt -p "$pid" 2>/dev/null | grep -c SCHED_IDLE)" = 1 ] && continue
     for t in /proc/$pid/task/*; do tid=${t##*/}; chrt -i -p 0 "$tid" 2>/dev/null; taskset -cp "$cores" "$tid" >/dev/null 2>&1; done
   done

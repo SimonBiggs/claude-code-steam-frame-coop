@@ -20,6 +20,9 @@ Kids pick their Deck's name: never rename a Deck back without asking; point the 
   deck-addr --who IP            which paired Deck alias is at IP (by MAC, else ssh host key); empty if none
   deck-addr --add-mac ALIAS MAC record a MAC by hand (e.g. read off the router or `ip neigh`)
   deck-addr --fix ALIAS         set ~/.ssh/config HostName to the name the Deck advertises now (backup kept)
+  deck-addr --self-test         offline checks of the drift rules (dev.debt runs it)
+Drift needs: the configured name misses mDNS 3 times in a row, the Deck is really awake (fresh neighbour entry or its
+ssh port answers; a sleeping Deck's STALE entry doesn't count), and it calls itself something else.
 Data: ~/.config/duo-arena/deck-ids.json {alias: {hostname, macs, ip, seen, advertised}} (also read by play-record and
 dev.debt to map a Deck's hostname, e.g. "dino", to its alias). Log: ~/.cache/family-link/deck-addr.log.
 """
@@ -101,15 +104,33 @@ def mdns(names, timeout=1.5):
     return out
 
 
-def neigh():
-    """ip -> mac from the kernel neighbour table (usable entries only)."""
+def neigh_states():
+    """ip -> (mac, state) from the kernel neighbour table (usable entries only; STALE included)."""
     r = subprocess.run(["ip", "-4", "neigh"], capture_output=True, text=True)
     out = {}
     for line in r.stdout.splitlines():
         m = re.match(r"(\S+) dev \S+ lladdr (\S+) (\S+)", line)
         if m and m.group(3) not in ("FAILED", "INCOMPLETE"):
-            out[m.group(1)] = m.group(2).lower()
+            # an IP can be listed on two interfaces (wlan0 STALE + enp5s0 FAILED): keep the freshest
+            if m.group(1) not in out or m.group(3) in FRESH:
+                out[m.group(1)] = (m.group(2).lower(), m.group(3))
     return out
+
+
+def neigh():
+    """ip -> mac from the kernel neighbour table (usable entries only)."""
+    return {ip: mac for ip, (mac, _) in neigh_states().items()}
+
+
+# A STALE neighbour entry is only the kernel remembering a MAC: a sleeping Deck keeps one for hours. 2026-11-30:
+# asleep simon-deck (mDNS silent, wlan0 entry STALE) was reported hourly as "renamed, MAC on the network" and
+# family-link "auto-fixed" it with no change. Only these states mean the Deck answered recently.
+FRESH = ("REACHABLE", "DELAY", "PROBE", "PERMANENT")
+
+
+def awake(ip, state):
+    """Is the Deck at ip really there? Fresh neighbour entry, else its ssh port must answer."""
+    return state in FRESH or tcp_ok(ip)
 
 
 def ping_all(ips):
@@ -150,16 +171,21 @@ def by_mac(rec):
     macs = set(rec.get("macs", []))
     if not macs:
         return None
-    find = lambda nb: next((ip for ip, mac in nb.items() if mac in macs), None)
-    ip = find(neigh())
+
+    def find():
+        for ip, (mac, state) in neigh_states().items():
+            if mac in macs and awake(ip, state):
+                return ip
+        return None
+    ip = find()
     if ip:
         return ip
     ping_all([rec.get("ip")])
-    ip = find(neigh())
+    ip = find()
     if ip:
         return ip
     ping_all([a for _, a in browse()])
-    return find(neigh())
+    return find()
 
 
 def ssh_opt(alias, key):
@@ -273,6 +299,14 @@ def queue_learn(alias):
         os.chmod(job, 0o755)
 
 
+def resolves(name, tries=3):
+    """mDNS answers are lossy (one dropped packet = 'does not resolve'): drift needs several misses in a row."""
+    for i in range(tries):
+        if mdns([name], timeout=1.5 + i).get(name):
+            return True
+    return False
+
+
 def check_one(alias, ids):
     out = []
     rec = ids.get(alias, {})
@@ -281,14 +315,18 @@ def check_one(alias, ids):
         out.append({"kind": "deck-no-proxy", "deck": alias,
                     "what": f"{alias}: its ~/.ssh/config entry has no 'ProxyCommand ~/.local/bin/deck-addr --proxy %n %p', so a rename on the Deck makes it look offline",
                     "fix": f"add that ProxyCommand line under 'Host {alias}' (deck-pair writes it for new Decks)"})
-    if not mdns([conf]).get(conf):
+    if not resolves(conf):
         ip = by_mac(rec)
         how = "MAC"
         if not ip:
             ip, how = by_hostkey(alias), "ssh host key"
-        if ip:
-            names = [n for n, a in browse() if a == ip]
-            adv = names[0] if names else rec.get("advertised") or rec.get("hostname") or "?"
+        names = [n for n, a in browse() if a == ip] if ip else []
+        adv = names[0] if names else rec.get("advertised") or rec.get("hostname") or "?"
+        # The Deck still calls itself the configured name: nothing renamed, mDNS just didn't answer this time
+        # (avahi on a Deck waking up / Wi-Fi power save). deck-addr --fix would change nothing, so it isn't drift.
+        if ip and adv + ".local" == conf:
+            log(f"MDNS-MISS {alias}: {conf} didn't resolve (3 tries) but the Deck at {ip} still calls itself {adv}; not drift")
+        elif ip:
             out.append({"kind": "deck-name-drift", "deck": alias,
                         "what": f"{alias}: configured name {conf} does not resolve, but its {how} is on the network at {ip} "
                                 f"(the Deck now calls itself '{adv}'; ssh still works through deck-addr)",
@@ -321,7 +359,7 @@ def fix(alias):
     names = [n for n, a in browse(max_age=0) if a == ip]
     new = (names[0] if names else rec.get("hostname")) or ""
     if not new or (new + ".local") == conf:
-        print(f"{alias}: configured name {conf} already right" if new else f"{alias}: can't tell its new name")
+        print(f"{alias}: no change needed (configured name {conf} is what the Deck calls itself)" if new else f"{alias}: can't tell its new name")
         return 0 if new else 1
     if not mdns([new + ".local"]).get(new + ".local"):
         print(f"{alias}: {new}.local doesn't resolve either; not changing ssh config", file=sys.stderr)
@@ -340,10 +378,71 @@ def fix(alias):
     return 0
 
 
+def self_test():
+    """No network: fake mDNS / neighbour table / ssh port / devkit browse. Prints failures, exit 1 if any."""
+    import tempfile, io, contextlib
+    global STATE, LOG, IDS, mdns, neigh_states, tcp_ok, browse, by_hostkey, ssh_opt, known_hostkeys, queue_learn, ping_all, configured_name
+    d = tempfile.mkdtemp(prefix="deck-addr-test-")
+    STATE, LOG, IDS = d, f"{d}/log", f"{d}/ids.json"
+    fails = []
+    check = lambda cond, what: cond or fails.append(what)
+    net = {"mdns": {}, "neigh": {}, "port22": set(), "browse": []}
+
+    def fake_mdns(names, timeout=1.5):
+        r = net["mdns"]
+        v = (r.pop(0) if r else {}) if isinstance(r, list) else r   # a list = one answer per call (flaky)
+        return {n: v[n] for n in names if n in v}
+    mdns = fake_mdns
+    neigh_states = lambda: dict(net["neigh"])
+    tcp_ok = lambda ip, port=22, t=1.5: ip in net["port22"]
+    browse = lambda max_age=60: [list(x) for x in net["browse"]]
+    by_hostkey = lambda alias, skip=(): None
+    ssh_opt = lambda alias, key: "~/.local/bin/deck-addr --proxy %n %p" if key == "proxycommand" else None
+    known_hostkeys = lambda alias: ["k"]
+    queue_learn = lambda alias: None
+    ping_all = lambda ips: None
+    configured_name = lambda alias: "simon-steamdeck.local"
+    mac, ip = "00:9b:08:60:38:22", "192.168.0.243"
+    ids = {"simon-deck": {"hostname": "simon-steamdeck", "advertised": "simon-steamdeck", "macs": [mac], "ip": ip}}
+    json.dump(ids, open(IDS, "w"))
+    kinds = lambda: [i["kind"] for i in check_one("simon-deck", ids)]
+
+    # 1. the 2026-11-30 case: Deck asleep, mDNS silent, neighbour entry STALE, ssh port closed -> not drift
+    net.update(mdns={}, neigh={ip: (mac, "STALE")}, port22=set())
+    check(kinds() == [], f"asleep Deck (STALE MAC, port closed) reported as {kinds()}")
+    # 2. mDNS drops the first two answers -> retried, healthy
+    net.update(mdns=[{}, {}, {"simon-steamdeck.local": ip}], neigh={ip: (mac, "REACHABLE")})
+    check(kinds() == [], f"flaky mDNS (answers on try 3) reported as {kinds()}")
+    # 3. awake, mDNS dead, but the Deck still advertises the configured name -> not drift (nothing to fix)
+    net.update(mdns={}, browse=[("simon-steamdeck", ip)])
+    check(kinds() == [], f"mDNS miss with an unchanged name reported as {kinds()}")
+    # 4. a real rename (kid called it "dino"): awake, devkit advertises the new name -> drift
+    net.update(browse=[("dino", ip)])
+    check(kinds() == ["deck-name-drift"], f"renamed Deck not flagged: {kinds()}")
+    # 5. STALE entry but ssh answers (Wi-Fi power save) -> awake: a rename is still caught
+    net.update(neigh={ip: (mac, "STALE")}, port22={ip})
+    check(kinds() == ["deck-name-drift"], f"renamed Deck with a STALE-but-awake entry not flagged: {kinds()}")
+    # 6. by_mac ignores a sleeping Deck's STALE entry (the ssh proxy must not claim it is on the network)
+    net.update(port22=set())
+    check(by_mac(ids["simon-deck"]) is None, "by_mac returned a sleeping Deck's stale IP")
+    # 7. --fix with the name already right says "no change needed", not that it changed something
+    net.update(mdns={}, neigh={ip: (mac, "REACHABLE")}, browse=[("simon-steamdeck", ip)])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = fix("simon-deck")
+    check(rc == 0 and buf.getvalue().startswith("simon-deck: no change needed"), f"fix with nothing to change: rc={rc} {buf.getvalue()!r}")
+    for f in fails:
+        print("FAIL:", f)
+    print("deck-addr self-test:", "ok" if not fails else f"{len(fails)} failure(s)")
+    return 1 if fails else 0
+
+
 def main(a):
     if not a or a[0] in ("-h", "--help"):
         print(__doc__)
         return 0
+    if a[0] == "--self-test":
+        return self_test()
     if a[0] == "--proxy":
         alias, port = a[1], a[2]
         ip, how, conf = resolve(alias)

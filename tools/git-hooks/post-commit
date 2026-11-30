@@ -1,0 +1,14 @@
+#!/bin/bash
+# Keep the staging copy's tools/ equal to live's after every commit / merge on the LIVE checkout (2026-11-30).
+# dev.land rsyncs tools/ to staging, but agents often commit tools straight to live main (family-link, deck-addr,
+# game-deploy-deck ...), which left ~/GodotProjects/.duo-arena-stage/tools behind and dev.debt flagged "stage-tools"
+# again and again. Installed as .git/hooks/post-commit and post-merge (symlinks) by tools/git-hooks/install;
+# dev.debt checks they are installed. Commits in worktrees (wt-*) do nothing: only the live checkout is synced.
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+live="$HOME/GodotProjects/duo-arena"
+stage="$HOME/GodotProjects/.duo-arena-stage"
+[ "$(realpath "$top")" = "$(realpath "$live")" ] || exit 0
+[ "$(git rev-parse --abbrev-ref HEAD)" = main ] || exit 0
+[ -d "$stage/tools" ] || exit 0
+rsync -a --delete --exclude __pycache__ "$live/tools/" "$stage/tools/" 2>/dev/null || echo "post-commit: syncing tools/ to staging failed" >&2
+exit 0

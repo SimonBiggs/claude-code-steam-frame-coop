@@ -10,6 +10,9 @@ utterances with a simple energy detector, transcribes each with faster-whisper, 
 "[HH:MM:SS] text" lines to the game's voice log (watched by Claude).
 Two passes (Simon, 2026-10-17): a small fast model logs each line within ~2 s, then large-v3-turbo re-does the clip
 in a low-priority thread and appends "[HH:MM:SS] ~ Name: text" (same timestamp) when it heard something different.
+Memory (2026-11-30, voice_idle): under memory pressure, after 5 min without speech, the accurate model (~0.9 GB) is
+released and reloaded (~5 s, nice 19) for the next clip; the fast model always stays, so lines still log within ~2 s.
+Both are said in .dev/voice-bridge.out and voice-timing.log.
 """
 import datetime as dt
 import os
@@ -25,6 +28,9 @@ import json
 import numpy as np
 import sherpa_onnx
 from faster_whisper import WhisperModel
+
+sys.path.insert(0, str(Path.home() / ".local/share/voice-bridge"))
+from voice_idle import IdleModel
 
 KEY = str(Path.home() / ".config/steamos-devkit/devkit_rsa")
 HOST = "steamos@frame"
@@ -389,14 +395,21 @@ class Fixer(threading.Thread):
 
     def run(self) -> None:
         os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
-        model = WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=int(os.environ.get("VOICE_THREADS", "2")))
+        def note(s):
+            print(s, flush=True)
+            timing(s)
+        # loads happen in this thread (nice 19), so a reload's worker threads stay low priority too
+        idle = IdleModel(f"voice-bridge accurate pass ({MODEL})", lambda: WhisperModel(
+            MODEL, device="cpu", compute_type="int8", cpu_threads=int(os.environ.get("VOICE_THREADS", "2"))), say=note)
+        idle.load()
         overlap = Overlap() if os.environ.get("VOICE_SPLIT", "1") == "1" and SEG_MODEL.exists() and SEP_MODEL.exists() else None
         print(f"accurate pass ready ({MODEL})", flush=True)
         while True:
             j = self.next()
             t0 = time.time()
             try:
-                r = accurate(model, self.speakers, overlap, j["audio"], j["who"])
+                with idle.use() as model:
+                    r = accurate(model, self.speakers, overlap, j["audio"], j["who"])
             except Exception as e:
                 print(f"accurate pass failed: {e}", flush=True)
                 continue

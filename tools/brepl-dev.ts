@@ -340,6 +340,7 @@ export async function debt() {
   catch (e: any) { issues.push({ kind: "channel-replay", what: `channel-watch cases could not run: ${String(e?.message ?? e).split("\n")[0]}`, fix: "see channelCaseFailures in channel-watch.ts" }); }
   { const r = await sh(`timeout 30 ${BIN}/family-link channel-test 2>&1`); if (r.code !== 0) issues.push({ kind: "channel-replay", what: `family-link channel-test: ${r.out.trim().split("\n").pop()}`, fix: "fix follow_channel in ~/.local/bin/family-link (same rules as channel-watch.ts followChannel)" }); }
   // family-link watch fixes drift by itself (install / Wi-Fi / deck-addr --fix), once per Deck per hour, never mid-game.
+  { const r = await sh(`timeout 30 ${BIN}/deck-addr --self-test 2>&1`); if (r.code !== 0) issues.push({ kind: "family-autofix", what: `deck-addr --self-test: ${r.out.trim().split("\n").slice(0, 2).join("; ")}`, fix: "fix the drift rules in ~/.local/bin/deck-addr (tools/deck-addr)" }); }
   { const r = await sh(`timeout 30 ${BIN}/family-link autofix-test 2>&1`); if (r.code !== 0) issues.push({ kind: "family-autofix", what: `family-link autofix-test: ${r.out.trim().split("\n").pop()}`, fix: "fix AutoFix / drifts / GAME_CHECK in ~/.local/bin/family-link (tools/family-link)" }); }
   for (const f of await channelTailFollowers()) issues.push({ kind: "channel-replay", what: `${f} follows the brepl channel with tail -F (replays the whole file when brepl rewrites it)`, fix: "use followChannel (channel-watch.ts) / follow_channel (family-link): a seq cursor, never the file position" });
   // g.eval must run every statement (control.gd _eval): `a(); b()` used to run only a() (godot.evalCaseFailures).
@@ -486,6 +487,10 @@ export async function debt() {
   // tools/ is not in stage.diff (not game code) but dev.land rsyncs it from wt-merge: a direct commit to live leaves staging's copy behind.
   const toolDrift = (await sh(`diff -rq --exclude=__pycache__ ${LIVE}/tools ${STAGE}/tools | wc -l`)).out;
   if (+toolDrift > 0) issues.push({ kind: "stage-tools", what: `${toolDrift} tools/ files differ between live and staging`, fix: "rsync -a --delete --exclude __pycache__ ~/GodotProjects/duo-arena/tools/ ~/GodotProjects/.duo-arena-stage/tools/" });
+  // 2026-11-30: that drift came back after every direct commit of tools to live main. The live repo's post-commit +
+  // post-merge hooks (tools/git-hooks) now sync staging's tools/ automatically; they must stay installed.
+  const hooksOk = (await sh(`cd ${LIVE}; for h in post-commit post-merge; do [ "$(readlink .git/hooks/$h)" = ../../tools/git-hooks/post-commit ] || echo $h; done`)).out.trim();
+  if (hooksOk) issues.push({ kind: "stage-tools", what: `live repo git hook(s) missing: ${hooksOk.split("\n").join(", ")} (they keep staging's tools/ in sync)`, fix: "~/GodotProjects/duo-arena/tools/git-hooks/install" });
   const rootDrift = (await sh(`cd ${LIVE}; for f in ${STAGE_ROOT_FILES.join(" ")}; do [ -e $f ] && ! cmp -s $f ${STAGE}/$f && echo $f; done; diff -rq docs ${STAGE}/docs >/dev/null 2>&1 || echo docs/`)).out.trim();
   if (rootDrift) issues.push({ kind: "stage-root", what: `staging's root files differ from live: ${rootDrift.split("\n").join(", ")}`, fix: `cd ~/GodotProjects/duo-arena && rsync -a --delete docs/ ../.duo-arena-stage/docs/ && cp ${STAGE_ROOT_FILES.join(" ")} ../.duo-arena-stage/` });
   // Standalone games (game-deploy-deck): a commit to a game's repo after its last deploy to a Deck never reaches the

@@ -1,0 +1,23 @@
+[Unit]
+Description=Speech-to-text for %i's own Claude: Deck mic -> whisper here -> ~/.cache/deck-voice/voice.log on the Deck (Simon 2026-11-01)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/deck-voice-bridge %i
+StandardOutput=append:%h/GodotProjects/duo-arena/.dev/deck-voice/%i.out
+StandardError=append:%h/GodotProjects/duo-arena/.dev/deck-voice/%i.out
+Restart=always
+RestartSec=10
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+# Background work: the family's games come first (lowest nice, small CPU share, at most 2 cores).
+Nice=19
+CPUWeight=20
+CPUQuota=200%
+IOSchedulingClass=idle
+# earlyoom kills the highest oom_score first. 2026-11-30 03:52 it killed Outer Wilds (a family game, adj 200).
+# Order now: test Godots/helpers 1000 (test-throttle) -> speech bridges 500 (Restart=always brings one back in
+# seconds) -> games 200. Bridges also give their model back under memory pressure (voice_idle).
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=default.target
