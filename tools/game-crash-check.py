@@ -19,7 +19,14 @@ Collects (read-only, hourly from duo-catch-up) from the Steam Machine ("tv", loc
 Not family problems (shown in --report, never in dev.debt): crashes of processes Claude launched (User Unit
 brepl.service, test Godots), SteamVR's vrmonitor window (it segfaults when SteamVR closes), desktop programs.
 
-State: ~/.cache/game-crash-check/{events.json,acked.json,state.json}, log ~/.cache/game-crash-check.log.
+Game logs (2026-11-30, after Wobbly Life invite joins quit after ~40 s with no log left): every visit installs/updates
+tools/game-log-keep + its user service (game-log-keep.service, a pass every 15 s at idle priority) on that machine; it
+keeps each session's Unity Player.log, BepInEx LogOutput.log and SMAPI log (copies only, newest 20 per game). Then any
+family-problem event (failed launch, crash, OOM kill) of the last 14 days gets the copies that cover it fetched to
+~/.cache/game-crash-check/logs/<key>/ with one-line hints (exceptions + where, clean quit / crash / lost connection),
+shown in --report and dev.debt.
+
+State: ~/.cache/game-crash-check/{events.json,acked.json,state.json,logs/}, log ~/.cache/game-crash-check.log.
 dev.debt runs --self-test and --debt: one `game-crash|...` line per new (unacked, last 14 days) event.
 After looking into one: `game-crash-check --ack KEY` (KEY from --report / the debt line).
 """
@@ -53,7 +60,43 @@ done
 echo "##coredump"; coredumpctl list --since "@$S" --no-pager --json=short 2>/dev/null; echo
 echo "##coreinfo"; coredumpctl info --since "@$S" --no-pager 2>/dev/null | grep -E "^ +(PID|Command Line|Executable|User Unit|Control Group):"
 echo "##steamdumps"; for f in /tmp/dumps/crash_*.dmp; do [ -e "$f" ] && echo "$(stat -c %Y "$f") $(basename "$f")"; done
+echo "##gamelogs"; [ -x ~/.local/bin/game-log-keep ] && nice -n 19 python3 -I ~/.local/bin/game-log-keep --once --list 2>/dev/null
 echo "##end"
+'''
+
+KEEPER_UNIT = """[Unit]
+Description=Keep the last logs of every game session (game-log-keep: copies only; installed by game-crash-check)
+
+[Service]
+ExecStart=/usr/bin/env python3 -I %h/.local/bin/game-log-keep --loop 15
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def keeper_install():
+    """Bash that installs / updates game-log-keep + its service when they differ from ours (prints ##keeper ...)."""
+    import base64, hashlib
+    src = open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "game-log-keep"), "rb").read()
+    unit = KEEPER_UNIT.encode()
+    return f'''
+echo "##keeper"
+K=~/.local/bin/game-log-keep U=~/.config/systemd/user/game-log-keep.service
+export XDG_RUNTIME_DIR=${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}
+if [ "$(sha256sum $K 2>/dev/null | cut -c1-64)" != {hashlib.sha256(src).hexdigest()} ] || [ "$(sha256sum $U 2>/dev/null | cut -c1-64)" != {hashlib.sha256(unit).hexdigest()} ]; then
+  mkdir -p ~/.local/bin ~/.config/systemd/user
+  echo {base64.b64encode(src).decode()} | base64 -d > $K.tmp && chmod +x $K.tmp && mv $K.tmp $K
+  echo {base64.b64encode(unit).decode()} | base64 -d > $U
+  systemctl --user daemon-reload && systemctl --user enable game-log-keep.service >/dev/null 2>&1; systemctl --user restart game-log-keep.service
+  echo "installed"
+fi
+systemctl --user is-active --quiet game-log-keep.service || {{ systemctl --user start game-log-keep.service; echo "started"; }}
 '''
 
 
@@ -81,7 +124,7 @@ def fetch(machine, since):
     cmd = ["bash", "-s", "--", str(int(since))] if machine == "tv" else \
         ["ssh", "-o", "ConnectTimeout=6", "-o", "BatchMode=yes", machine, "bash", "-s", "--", str(int(since))]
     try:
-        r = subprocess.run(cmd, input=REMOTE, capture_output=True, text=True, timeout=90)
+        r = subprocess.run(cmd, input=keeper_install() + REMOTE, capture_output=True, text=True, timeout=90)
     except subprocess.TimeoutExpired:
         return None
     return r.stdout if "##end" in r.stdout else None
@@ -225,7 +268,7 @@ def short_launches(ss, nm, since):
     for (dev, appid), lst in by.items():
         for a, b in zip(lst, lst[1:]):
             if a["start"] >= since and a["end"] - a["start"] < SHORT_S and b["start"] - a["end"] < RETRY_S:
-                out.append({"kind": "short", "machine": dev, "t": a["start"], "pid": 0, "appid": appid, "game": nm.get(appid, f"App {appid}"),
+                out.append({"kind": "short", "machine": dev, "t": a["start"], "end": a["end"], "pid": 0, "appid": appid, "game": nm.get(appid, f"App {appid}"),
                             "person": a.get("person", ""), "alert": True, "why": "",
                             "detail": f"ran {int(a['end'] - a['start'])} s, relaunched {int((b['start'] - a['end']) / 60)} min later",
                             "key": f"{dev}:short:{int(a['start'])}:{appid}"})
@@ -261,6 +304,99 @@ def oom_gb(e):
     return round((e["score"] - e["adj"]) / 1000 * total, 1)
 
 
+def game_logs(raw):
+    """Kept log copies a machine listed (game-log-keep --list): dicts stream/appid/game/path/start/mtime/size."""
+    out = []
+    for l in sections(raw).get("gamelogs", []):
+        p = l.split("\t")
+        if len(p) == 7 and p[4].isdigit() and p[5].isdigit():
+            out.append({"stream": p[0], "appid": p[1], "game": p[2], "path": p[3], "start": int(p[4]), "mtime": int(p[5]), "size": int(p[6])})
+    return out
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def logs_for(e, gl):
+    """The kept copies that cover event e: same game (AppId, else name), session window overlapping the event."""
+    short = e["kind"] == "short"
+    if short:  # the session's own log: created between launch and exit (a relaunch seconds later has its own)
+        ran = re.match(r"ran (\d+) s", e.get("detail", ""))
+        end = e.get("end") or e["t"] + (int(ran.group(1)) if ran else SHORT_S)
+        lo, hi = e["t"] - 60, end + 5
+    else:
+        lo, hi = e["t"] - 120, e["t"] + 60
+    out = []
+    for c in gl:
+        same = (c["appid"] and c["appid"] == str(e.get("appid") or "")) or \
+            (not c["appid"] and norm(c["game"]) and (norm(c["game"]) in norm(e.get("game")) or norm(e.get("game")) in norm(c["game"])))
+        # a copy covers [start, mtime]; start is the log's creation (launch) or first sight
+        if same and c["start"] <= hi and c["mtime"] >= lo and (not short or c["start"] >= lo):
+            out.append(c)
+    return out
+
+
+def log_hints(text):
+    """One line from a game log: top exceptions (type + first game frame), how it ended, network trouble."""
+    counts = {}
+    for m in re.finditer(r"^(\w[\w.]*(?:Exception|Error)): [^\n]*\n((?:[ \t]+at [^\n]*\n?)*)", text, re.M):
+        frames = re.findall(r"at ([\w.`<>+]+) ?\(", m.group(2))
+        frame = next((f for f in frames if not f.startswith(("System.", "UnityEngine.", "Mono.", "(wrapper"))), frames[0] if frames else "")
+        k = m.group(1) + (f" in {frame}" if frame else "")
+        counts[k] = counts.get(k, 0) + 1
+    out = [f"{k} x{n}" if n > 1 else k for k, n in sorted(counts.items(), key=lambda kv: -kv[1])[:3]]
+    if "Lost connection to server host" in text or re.search(r"(?i)connection (lost|closed|timed out)", text):
+        out.append("lost connection to the host")
+    if "OnApplicationQuit" in text:
+        out.append("quit cleanly (OnApplicationQuit: window closed, Steam Exit Game or a quit button)")
+    elif re.search(r"Crash!!!|Received signal SIG|Fatal error|Unhandled exception", text):
+        out.append("crashed")
+    elif "Memory Statistics:" in text or "Input System module state changed to: Shutdown" in text:
+        out.append("exited cleanly")
+    elif "Mono path[0]" in text or "Initialize engine version" in text:
+        out.append("log stops mid-game (killed, frozen or still running)")
+    return "; ".join(out)
+
+
+def fetch_file(machine, path):
+    if machine == "tv":
+        try:
+            return open(path, "rb").read()
+        except OSError:
+            return None
+    try:
+        r = subprocess.run(["ssh", "-o", "ConnectTimeout=6", "-o", "BatchMode=yes", machine, "cat", "--", "'" + path.replace("'", "'\\''") + "'"],
+                           capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def attach_logs(events, machine, gl, fetch=fetch_file):
+    """Fetch the copies covering each recent family-problem event on this machine into STATE_DIR/logs/<key>/."""
+    for e in events:
+        if e["machine"] != machine or not e.get("alert") or e.get("logs") or e["t"] < time.time() - DEBT_DAYS * DAY:
+            continue
+        cs = logs_for(e, gl)
+        if not cs:
+            continue
+        d = os.path.join(STATE_DIR, "logs", re.sub(r"[^\w.-]", "_", e["key"]))
+        os.makedirs(d, exist_ok=True)
+        got, text = [], ""
+        for c in cs:
+            data = fetch(machine, c["path"])
+            if data is None:
+                continue
+            dst = os.path.join(d, f"{c['stream']}.{os.path.basename(c['path'])}")
+            open(dst, "wb").write(data)
+            got.append(dst)
+            text += data.decode("utf-8", "replace") + "\n"
+        if got:
+            e["logs"], e["log_hints"] = got, log_hints(text)
+            log(f"LOGS {e['key']} {e['game']}: {len(got)} file(s) in {d}: {e['log_hints'] or 'nothing notable'}")
+
+
 def machines():
     try:
         decks = [l.strip() for l in open(DECKS) if l.strip() and not l.startswith("#")]
@@ -273,13 +409,17 @@ def collect():
     st = load("state.json", {"since": {}})
     known = {e["key"]: e for e in load("events.json", [])}
     ss, nm = sessions(), names()
-    reached = []
+    reached, gls = [], {}
     for m in machines():
         since = st["since"].get(m, time.time() - 30 * DAY) - 3600
         raw = fetch(m, since)
         if raw is None:
             continue
         reached.append(m)
+        gls[m] = game_logs(raw)
+        for l in sections(raw).get("keeper", []):
+            if l.strip():
+                log(f"game-log-keep {l.strip()} on {m}")
         # dump folders list everything they hold: only look at what is new since the last visit (an old Steam dump whose
         # core dump is now outside the window would otherwise come back as a new, unmerged event)
         for e in merge([classify(e, ss, nm) for e in parse(m, raw) if e["t"] >= since]):
@@ -293,10 +433,13 @@ def collect():
         if e["key"] not in known:
             known[e["key"]] = e
             log(f"NEW {e['key']} {e['game']}: {e['detail']}")
+    for m in reached:
+        attach_logs(list(known.values()), m, gls[m])
     events = [e for e in known.values() if e["t"] > time.time() - KEEP_DAYS * DAY]
     save("events.json", sorted(events, key=lambda e: e["t"]))
     st["last"] = time.time()
     st["reached"] = reached
+    st["keepers"] = {m: len(gls[m]) for m in reached}
     st["hogs"] = hogs()
     for h in st["hogs"]:
         log(f"HOG tv: {h}")
@@ -310,7 +453,8 @@ WHAT = {"oom": "killed: out of memory", "core": "crashed", "minidump": "crashed"
 
 def line(e):
     return f"{time.strftime('%m-%d %H:%M', time.localtime(e['t']))} {e['machine']}: {e['game']} {WHAT.get(e['kind'], e['kind'])}" + \
-        (f" ({e['person']})" if e.get("person") else "") + f" - {e['detail']}"
+        (f" ({e['person']})" if e.get("person") else "") + f" - {e['detail']}" + \
+        (f" [log: {e['log_hints'] or 'nothing notable'}]" if e.get("logs") else "")
 
 
 def report(events):
@@ -319,6 +463,8 @@ def report(events):
     print(f"Game crashes, OOM kills and failed launches, last 30 days (collected {time.strftime('%m-%d %H:%M', time.localtime(st.get('last', 0)))}; reached: {', '.join(st.get('reached', [])) or '-'})")
     for h in st.get("hogs") or []:
         print(f"  background hog on tv now: {h}")
+    if st.get("keepers"):
+        print("  game logs kept (game-log-keep copies): " + ", ".join(f"{m} {n}" for m, n in st["keepers"].items()))
     by = {}
     for e in events:
         if e["t"] > time.time() - 30 * DAY:
@@ -330,6 +476,8 @@ def report(events):
             mark = "  " if not e["alert"] else ("ok" if e["key"] in acked else "!!")
             print(f"  {mark} {line(e)}" + (f" [not a family problem: {e['why']}]" if not e["alert"] else "") +
                   (f" [seen: {acked[e['key']]}]" if e["alert"] and acked.get(e["key"]) else "") + f"  key={e['key']}")
+            if e.get("logs"):
+                print(f"       logs: {os.path.dirname(e['logs'][0])}/ ({', '.join(os.path.basename(x) for x in e['logs'])})")
 
 
 def acks():
@@ -346,7 +494,8 @@ def debt(events):
         print(f"game-hog|tv: {h}|close it when no one needs it (never mid-game), find what started it and stop it recurring")
     for e in events:
         if e["alert"] and e["key"] not in acked and e["t"] > time.time() - DEBT_DAYS * DAY:
-            print(f"game-crash|{line(e)}|find the cause (game-crash-check --report; Steam/Proton logs on {e['machine']}), fix it so it stays fixed, then game-crash-check --ack {e['key']}")
+            where = f"its game logs in {os.path.dirname(e['logs'][0])}/" if e.get("logs") else f"Steam/Proton logs on {e['machine']}"
+            print(f"game-crash|{line(e)}|find the cause (game-crash-check --report; {where}), fix it so it stays fixed, then game-crash-check --ack {e['key']}")
 
 
 HOG_CPU, HOG_SECS, HOG_GB, TMP_GB = 0.15, 2 * 3600, 3.0, 1.0
@@ -447,7 +596,7 @@ def self_test():
     eq("game_of_path skips Proton helpers", game_of_path("/x/wine64-preloader", "C:\\windows\\system32\\explorer.exe"), None)
     eq("game_of_path Godot", game_of_path("/home/deck/.local/bin/godot"), "Godot game")
     # state round trip in a temp dir, never the real one
-    import tempfile
+    import tempfile, io, contextlib, shutil
     global STATE_DIR
     real, STATE_DIR = STATE_DIR, tempfile.mkdtemp()
     try:
@@ -470,6 +619,65 @@ def self_test():
               "2083262 90000 900 1400000 2200000 python"], tmp_gb=2.0, game_lines="888 /home/deck/.local/bin/godot --path x\n")
     eq("hogs: mod manager + its WebKit, a 3.4 GB python, a full /tmp; never Steam, games or young processes",
        [x.split(" (")[0] if not x.startswith("/tmp") else "/tmp" for x in h], ["owmods_gui", "WebKitWebProces", "python", "/tmp"])
+    # game logs (2026-11-28 Wobbly Life invite joins: the TV's Player-prev.log of the 16:23:32-16:24:44 join, trimmed)
+    wl = "\n".join([
+        "Mono path[0] = 'S:/steamapps/common/Wobbly Life/Wobbly Life_EOS_Data/Managed'", "STEAMCLIENT: Attemping to join lobby",
+        "Connected to Server", "STEAMCLIENT: Connected"] + [
+        "ArgumentException: Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.",
+        "  at System.Buffer.BlockCopy (System.Array src, System.Int32 srcOffset, System.Array dst, System.Int32 dstOffset, System.Int32 count) [0x0007e] in <1071a2cb>:0 ",
+        "  at HawkNetworking.ChunkedPacket.ReceiveChunk (System.Byte[] packetBuffer, System.Int32 chunkDataOffset, System.Int32 chunkDataCount, System.UInt16 chunkId) [0x00000] in <029c30f1>:0 ",
+        "  at HawkNetworking.EOSNetworkManager.Update () [0x00017] in <029c30f1>:0 ", ""] * 3 + [
+        "[EOS] [Warning] Leave all connections due to P2P network shutdown", "Lost connection to server host",
+        "NullReferenceException: Object reference not set to an instance of an object",
+        "  at HawkNetworking.EOSConnection.Close () [0x00005] in <029c30f1>:0 ",
+        "  at EOSSDKManager.OnApplicationQuit () [0x00019] in <a69d324a>:0 ", "", "Saving game", "Memory Statistics:"])
+    hint = log_hints(wl)
+    eq("hints: the chunk exception x3, where, lost connection, clean quit", [x in hint for x in (
+        "ArgumentException in HawkNetworking.ChunkedPacket.ReceiveChunk x3", "NullReferenceException in HawkNetworking.EOSConnection.Close",
+        "lost connection", "quit cleanly")], [True] * 4)
+    eq("hints: a log that just stops", log_hints("Mono path[0] = 'x'\nloading\n"), "log stops mid-game (killed, frozen or still running)")
+    gl = game_logs("##gamelogs\n" + "\n".join("\t".join(map(str, r)) for r in [
+        ("1211020-Player", "1211020", "Wobbly Life", "/c/1211020-Player/20261128-162335.Player.log", 1795883015, 1795883083, 90477),
+        ("1211020-Player", "1211020", "Wobbly Life", "/c/1211020-Player/20261128-162612.Player.log", 1795883172, 1795883895, 123564),
+        ("1211020-BepInEx", "1211020", "Wobbly Life", "/c/1211020-BepInEx/20261128-162615.LogOutput.log", 1795883175, 1795883175, 1729),
+        ("unity3d-Core_Keeper-Player", "", "Core Keeper", "/c/unity3d-Core_Keeper-Player/20261128-162400.Player.log", 1795883040, 1795883070, 50),
+        ("753640-Player", "753640", "Outer Wilds", "/c/753640-Player/20261128-162300.Player.log", 1795882980, 1795883090, 70)]) + "\n##end")
+    join = {"kind": "short", "machine": "tv", "t": 1795883012.0, "end": 1795883084.0, "appid": "1211020", "game": "Wobbly Life",
+            "alert": True, "key": "tv:short:1795883012:1211020", "detail": "ran 72 s, relaunched 1 min later", "person": "David"}
+    eq("logs_for: only the join's own Player.log (not the next session, not other games)",
+       [os.path.basename(c["path"]) for c in logs_for(join, gl)], ["20261128-162335.Player.log"])
+    eq("logs_for: a native Unity game matched by name", [c["stream"] for c in logs_for(
+        {"kind": "core", "t": 1795883060.0, "appid": "1621690", "game": "Core Keeper"}, gl)], ["unity3d-Core_Keeper-Player"])
+    eq("logs_for: the next launch's log (6 s later) is not this session's", [os.path.basename(c["path"]) for c in logs_for(
+        dict(join, t=1795882947.0, detail="ran 37 s, relaunched 0 min later", end=None), gl)], [])
+    global LOG
+    real, STATE_DIR = STATE_DIR, tempfile.mkdtemp()
+    real_log, LOG = LOG, os.path.join(STATE_DIR, "test.log")
+    try:
+        ev = [dict(join, t=time.time() - 100, end=time.time() - 28)]
+        g2 = [dict(gl[0], start=int(time.time() - 97), mtime=int(time.time() - 29))]
+        attach_logs(ev, "tv", g2, fetch=lambda m, p: wl.encode())
+        eq("attach: log fetched under logs/<key>/", [os.path.basename(x) for x in ev[0].get("logs", [])], ["1211020-Player.20261128-162335.Player.log"])
+        eq("attach: the copy is the log", open(ev[0]["logs"][0]).read() if ev[0].get("logs") else "", wl)
+        save("state.json", {"last": time.time(), "since": {}})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            debt(ev)
+        out = buf.getvalue()
+        eq("debt line carries the hints + log folder", ("ChunkedPacket.ReceiveChunk x3" in out, "/logs/tv_short_" in out), (True, True))
+        n = len(ev[0]["logs"])
+        attach_logs(ev, "tv", g2, fetch=lambda m, p: 1 / 0)
+        eq("attach: once per event", len(ev[0]["logs"]), n)
+    finally:
+        shutil.rmtree(STATE_DIR, ignore_errors=True)
+        STATE_DIR, LOG = real, real_log
+    script = keeper_install() + REMOTE
+    r = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
+    eq("collector + keeper install script is valid bash", r.returncode, 0)
+    eq("keeper install runs only when the copy differs", ("sha256sum" in script, "systemctl --user restart game-log-keep.service" in script), (True, True))
+    kp = os.path.join(os.path.dirname(os.path.realpath(__file__)), "game-log-keep")
+    r = subprocess.run([sys.executable, "-I", kp, "--self-test"], capture_output=True, text=True, timeout=60)
+    eq("game-log-keep self-test", r.stdout.strip().splitlines()[-1:] if r.stdout else r.stderr[-200:], ["game-log-keep self-test: PASS"])
     for f in fails:
         print("FAIL:", f)
     print("game-crash-check self-test:", "PASS" if not fails else f"{len(fails)} FAIL")

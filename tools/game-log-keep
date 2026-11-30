@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""game-log-keep: keep the last logs of every game session on this machine (2026-11-30). Copies only, never touches games.
+
+Run:  game-log-keep [--once] [--loop SECS] [--list] [--self-test]
+      systemd user service game-log-keep.service runs `--loop 15` (one pass every 15 s, idle priority)
+
+Why: Unity games overwrite Player.log on every launch (one Player-prev.log survives one more launch) and BepInEx
+truncates LogOutput.log; on 2026-11-28 five Wobbly Life invite joins in 8 min left one log on the TV, none on
+samuel-deck, and the crash check (hourly) could not say why they quit. This keeps each session's log as its own copy:
+
+  ~/.cache/game-logs/<stream>/<YYYYmmdd-HHMMSS>.<name>     <stream> = <appid>-Player | <appid>-BepInEx |
+                                                            unity3d-<Game>-Player | stardew-SMAPI
+  time in the name = when the session's log was created (file birth time, else first seen); the copy's mtime = the
+  log's last write, so a copy covers [name time, mtime] of that session. meta.json per stream names the game.
+
+Sources (every Steam library): Proton Unity games compatdata/<appid>/pfx/.../AppData/LocalLow/<co>/<game>/Player.log +
+Player-prev.log, native Unity ~/.config/unity3d/<co>/<game>/Player(-prev).log, BepInEx common/<game>/BepInEx/LogOutput.log,
+Stardew's SMAPI ~/.config/StardewValley/ErrorLogs/SMAPI-latest.txt + SMAPI-crash.txt.
+One session = one copy: a log that grows (or is renamed to Player-prev.log: same inode) updates its copy; a new file
+(other inode/birth) or a rewritten one (smaller, or its start differs from the copy) starts a new copy.
+Keeps the newest KEEP (20) copies per stream and at most CAP_MB (60) per stream (always the newest 2); skips logs over
+MAX_MB (50). Runs at idle CPU/IO priority. State: ~/.cache/game-logs/.state.json.
+game-crash-check installs/updates this script + service on every machine it reaches, lists the copies (--list) and
+attaches the ones that cover a failed launch / crash to that event.
+"""
+import glob, json, os, re, shutil, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+OUT = os.environ.get("GAME_LOGS", os.path.join(HOME, ".cache/game-logs"))
+KEEP, CAP_MB, MAX_MB = 20, 60, 50
+
+
+def libraries(home=HOME):
+    libs = [os.path.join(home, ".local/share/Steam")]
+    try:
+        for m in re.finditer(r'"path"\s+"([^"]+)"', open(os.path.join(libs[0], "steamapps/libraryfolders.vdf")).read()):
+            if m.group(1) not in libs:
+                libs.append(m.group(1))
+    except OSError:
+        pass
+    return [os.path.join(l, "steamapps") for l in libs]
+
+
+def installdirs(lib):
+    """installdir -> appid from appmanifest_*.acf"""
+    out = {}
+    for f in glob.glob(os.path.join(lib, "appmanifest_*.acf")):
+        try:
+            m = re.search(r'"installdir"\s+"([^"]+)"', open(f, errors="replace").read())
+        except OSError:
+            continue
+        if m:
+            out[m.group(1)] = re.search(r"appmanifest_(\d+)", f).group(1)
+    return out
+
+
+def safe(s):
+    return re.sub(r"[^\w.+-]+", "_", s).strip("_")
+
+
+def sources(home=HOME):
+    """[(path, stream, meta)] for every game log that exists now."""
+    out = []
+    for lib in libraries(home):
+        for p in glob.glob(os.path.join(lib, "compatdata/*/pfx/drive_c/users/steamuser/AppData/LocalLow/*/*/Player*.log")):
+            if os.path.basename(p) in ("Player.log", "Player-prev.log"):
+                parts = p.split(os.sep)
+                appid = parts[parts.index("compatdata") + 1]
+                out.append((p, f"{appid}-Player", {"appid": appid, "game": parts[-2], "kind": "Unity Player.log"}))
+        dirs = None
+        for p in glob.glob(os.path.join(lib, "common/*/BepInEx/LogOutput.log")):
+            dirs = dirs if dirs is not None else installdirs(lib)
+            game = p.split(os.sep)[-3]
+            appid = dirs.get(game, "")
+            out.append((p, f"{appid or safe(game)}-BepInEx", {"appid": appid, "game": game, "kind": "BepInEx LogOutput.log", "inplace": True}))
+    for p in glob.glob(os.path.join(home, ".config/unity3d/*/*/Player*.log")):
+        if os.path.basename(p) in ("Player.log", "Player-prev.log"):
+            game = p.split(os.sep)[-2]
+            out.append((p, f"unity3d-{safe(game)}-Player", {"appid": "", "game": game, "kind": "Unity Player.log (native)"}))
+    for n in ("SMAPI-latest.txt", "SMAPI-crash.txt"):
+        p = os.path.join(home, ".config/StardewValley/ErrorLogs", n)
+        if os.path.exists(p):
+            out.append((p, "stardew-SMAPI", {"appid": "413150", "game": "Stardew Valley", "kind": "SMAPI log", "inplace": True}))
+    return out
+
+
+def birth(p):
+    try:
+        b = int(subprocess.run(["stat", "-c", "%W", p], capture_output=True, text=True).stdout.strip() or 0)
+    except (OSError, ValueError):
+        b = 0
+    return b
+
+
+def same_start(copy, path, n):
+    """True when the first n bytes of path equal the first n bytes of copy (the copy is an earlier view of it)."""
+    try:
+        with open(copy, "rb") as a, open(path, "rb") as b:
+            while n > 0:
+                k = min(n, 1 << 16)
+                x, y = a.read(k), b.read(k)
+                if len(x) != k or x != y:
+                    return False
+                n -= k
+        return True
+    except OSError:
+        return False
+
+
+def copy_to(path, dst, st):
+    tmp = dst + ".tmp"
+    shutil.copyfile(path, tmp)
+    os.utime(tmp, (st.st_mtime, st.st_mtime))
+    os.replace(tmp, dst)
+
+
+def prune(sdir):
+    files = [f for f in os.listdir(sdir) if re.match(r"\d{8}-\d{6}(-\d+)?\.", f) and not f.endswith(".tmp")]
+    files.sort(key=lambda f: (f[:15], os.path.getmtime(os.path.join(sdir, f))), reverse=True)
+    total = 0
+    for i, f in enumerate(files):
+        p = os.path.join(sdir, f)
+        total += os.path.getsize(p)
+        if i >= KEEP or (i >= 2 and total > CAP_MB * 2**20):
+            os.remove(p)  # only our own copies
+
+
+def poll(home=HOME, out=OUT, now=None):
+    """One pass: copy new / grown logs. Returns the list of copies written (tests)."""
+    now = now or time.time()
+    os.makedirs(out, exist_ok=True)
+    sp = os.path.join(out, ".state.json")
+    try:
+        state = json.load(open(sp))
+    except (OSError, ValueError):
+        state = {}
+    paths, wrote, touched = state.setdefault("paths", {}), [], set()
+    old = {q: dict(v) for q, v in paths.items()}  # inode lookups use the last pass (this pass rewrites entries)
+    for path, stream, meta in sources(home):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        last = paths.get(path)
+        if last and last["ino"] == st.st_ino and last["size"] == st.st_size and last["mtime"] == st.st_mtime and \
+                os.path.exists(last.get("copy", "")):
+            continue
+        if st.st_size > MAX_MB * 2**20:
+            paths[path] = {"ino": st.st_ino, "size": st.st_size, "mtime": st.st_mtime, "copy": "", "skipped": "too big"}
+            continue
+        sdir = os.path.join(out, stream)
+        os.makedirs(sdir, exist_ok=True)
+        mp = os.path.join(sdir, "meta.json")
+        if not os.path.exists(mp):
+            json.dump(dict(meta, stream=stream), open(mp, "w"))
+        # the same session seen before, here or under another name (Player.log renamed to Player-prev.log keeps its inode)
+        prev = None
+        for q, v in old.items():
+            if v.get("ino") == st.st_ino and v.get("dev", st.st_dev) == st.st_dev and v.get("copy") and \
+                    os.path.dirname(q) == os.path.dirname(path) and os.path.exists(v["copy"]):
+                if q == path or prev is None:
+                    prev = v
+        if prev and (os.path.getsize(prev["copy"]) > st.st_size or not same_start(prev["copy"], path, os.path.getsize(prev["copy"]))):
+            prev = None  # rewritten in place (BepInEx truncates its log): a new session
+        if prev is None:
+            # start of the session: Unity makes a new file per launch (birth time = launch); BepInEx / SMAPI rewrite
+            # theirs in place (birth = first install), so for those: now, or the last write the first time we see it
+            b = (now if path in old else st.st_mtime) if meta.get("inplace") else (birth(path) or now)
+            name = time.strftime("%Y%m%d-%H%M%S", time.localtime(b)) + "." + os.path.basename(path).replace("Player-prev", "Player")
+            dst = os.path.join(sdir, name)
+            n = 1
+            while os.path.exists(dst) and not same_start(dst, path, os.path.getsize(dst)):
+                n += 1
+                dst = os.path.join(sdir, name.replace(".", f"-{n}.", 1))
+        else:
+            dst = prev["copy"]
+        if not (os.path.exists(dst) and os.path.getsize(dst) == st.st_size and os.path.getmtime(dst) == st.st_mtime):
+            copy_to(path, dst, st)
+            wrote.append(dst)
+        paths[path] = {"ino": st.st_ino, "dev": st.st_dev, "size": st.st_size, "mtime": st.st_mtime, "copy": dst}
+        touched.add(sdir)
+    for sdir in touched:
+        prune(sdir)
+    tmp = sp + ".tmp"
+    json.dump(state, open(tmp, "w"))
+    os.replace(tmp, sp)
+    return wrote
+
+
+def listing(out=OUT):
+    """stream<TAB>appid<TAB>game<TAB>path<TAB>start<TAB>mtime<TAB>size, one line per kept copy."""
+    lines = []
+    for sdir in sorted(glob.glob(os.path.join(out, "*"))):
+        try:
+            meta = json.load(open(os.path.join(sdir, "meta.json")))
+        except (OSError, ValueError):
+            meta = {}
+        for f in sorted(os.listdir(sdir)):
+            m = re.match(r"(\d{8}-\d{6})", f)
+            if not m or f.endswith(".tmp"):
+                continue
+            p = os.path.join(sdir, f)
+            start = time.mktime(time.strptime(m.group(1), "%Y%m%d-%H%M%S"))
+            lines.append("\t".join([os.path.basename(sdir), meta.get("appid", ""), meta.get("game", ""), p, str(int(start)),
+                                    str(int(os.path.getmtime(p))), str(os.path.getsize(p))]))
+    return lines
+
+
+def self_test():
+    import tempfile
+    fails = []
+
+    def eq(what, got, want):
+        if got != want:
+            fails.append(f"{what}: got {got!r}, want {want!r}")
+    root = tempfile.mkdtemp()
+    try:
+        home, out = os.path.join(root, "home"), os.path.join(root, "out")
+        lib = os.path.join(home, ".local/share/Steam/steamapps")
+        wl = os.path.join(lib, "compatdata/1211020/pfx/drive_c/users/steamuser/AppData/LocalLow/RubberBandGames/Wobbly Life")
+        bep = os.path.join(lib, "common/Wobbly Life/BepInEx")
+        for d in (wl, bep):
+            os.makedirs(d)
+        open(os.path.join(lib, "appmanifest_1211020.acf"), "w").write('"AppState"\n{\n\t"appid"\t"1211020"\n\t"installdir"\t"Wobbly Life"\n}\n')
+        pl, pp, lo = os.path.join(wl, "Player.log"), os.path.join(wl, "Player-prev.log"), os.path.join(bep, "LogOutput.log")
+
+        def w(p, text, mode="w"):
+            with open(p, mode) as f:
+                f.write(text)
+
+        def copies(stream):
+            d = os.path.join(out, stream)
+            return sorted(open(os.path.join(d, f)).read() for f in os.listdir(d) if re.match(r"\d{8}", f))
+        w(pl, "session A start\n")
+        w(lo, "[Message:   BepInEx] BepInEx 5.4.23.5\nrun 1\n")
+        poll(home, out)
+        w(pl, "session A more\n", "a")
+        poll(home, out)
+        eq("a growing log updates one copy", copies("1211020-Player"), ["session A start\nsession A more\n"])
+        os.replace(pl, pp)  # Unity's next launch: Player.log -> Player-prev.log, a new Player.log
+        w(pl, "session B: STEAMCLIENT: Attemping to join lobby\n")
+        poll(home, out)
+        eq("rename to Player-prev + new Player.log = two sessions", copies("1211020-Player"),
+           ["session A start\nsession A more\n", "session B: STEAMCLIENT: Attemping to join lobby\n"])
+        w(lo, "[Message:   BepInEx] BepInEx 5.4.23.5\nrun 2 is longer than run 1\n")  # truncated + rewritten, same inode
+        poll(home, out)
+        eq("BepInEx rewrite in place = a new copy, old kept", copies("1211020-BepInEx"),
+           ["[Message:   BepInEx] BepInEx 5.4.23.5\nrun 1\n", "[Message:   BepInEx] BepInEx 5.4.23.5\nrun 2 is longer than run 1\n"])
+        before = {p: open(p).read() for p in (pl, pp, lo)}
+        eq("unchanged logs: nothing copied", poll(home, out), [])
+        eq("sources never change", {p: open(p).read() for p in (pl, pp, lo)}, before)
+        meta = json.load(open(os.path.join(out, "1211020-BepInEx/meta.json")))
+        eq("BepInEx stream named by appmanifest", (meta["appid"], meta["game"]), ("1211020", "Wobbly Life"))
+        ls = listing(out)
+        eq("listing: 4 copies with appid", (len(ls), sorted({l.split("\t")[1] for l in ls})), (4, ["1211020"]))
+        global KEEP
+        real, KEEP = KEEP, 3
+        try:
+            for i in range(5):
+                d = os.path.join(out, "1211020-Player", f"2026010{i}-000000.Player.log")
+                w(d, f"old {i}\n")
+            prune(os.path.join(out, "1211020-Player"))
+            eq("keeps the newest KEEP copies", len([f for f in os.listdir(os.path.join(out, "1211020-Player")) if re.match(r"\d{8}", f)]), 3)
+        finally:
+            KEEP = real
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    for f in fails:
+        print("FAIL:", f)
+    print("game-log-keep self-test:", "PASS" if not fails else f"{len(fails)} FAIL")
+    return 0 if not fails else 1
+
+
+def main(a):
+    if "--self-test" in a:
+        return self_test()
+    if "--list" in a and "--once" not in a:
+        print("\n".join(listing()))
+        return 0
+    try:
+        os.nice(19)
+        subprocess.run(["ionice", "-c", "3", "-p", str(os.getpid())], capture_output=True)
+    except OSError:
+        pass
+    if "--loop" in a:
+        secs = float(a[a.index("--loop") + 1])
+        while True:
+            try:
+                poll()
+            except Exception as e:  # a vanished file mid-copy etc.: try again next pass, never die
+                print(f"game-log-keep: {e!r}", file=sys.stderr)
+            time.sleep(secs)
+    poll()
+    if "--list" in a:
+        print("\n".join(listing()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
