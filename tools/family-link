@@ -550,7 +550,7 @@ class AlertState:
     def __init__(self, out=None, path=None, clock=time.time):
         self.out = out or (lambda line: emit(line))
         self.path, self.clock = path or ALERT_STATE, clock
-        d = load_json(path)
+        d = load_json(self.path)
         self.alerts = d.get("alerts") if isinstance(d.get("alerts"), dict) else {}
         self.reminded = d.get("reminded") or clock()   # first run: no instant reminder of what it just announced
         self._save()
