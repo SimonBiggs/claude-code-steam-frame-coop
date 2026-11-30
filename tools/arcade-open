@@ -1,0 +1,42 @@
+#!/bin/bash
+# arcade-open GAME_ID: switch the running arcade to one game for everyone, live (VR host + TV/Deck machines), and
+# print the game's own verdict: "OPEN GAME: OK ..." once that game is really running, or "OPEN GAME: FAIL <why>".
+# Use it when the family asks by voice ("open the racing game"). Game ids: arcade-open --list
+# How: writes .dev/open_game_id and sends gdev `run tools/open_game.gd` to the running arcade (see that file for why:
+# 2026-11-19 the old helper said "started rhythm_band" while Paint and Guess was what really opened).
+# Exit 0 = OK, 1 = FAIL / no verdict, 2 = bad use. Never silent.
+set -u
+P="${ARCADE_PROJECT:-$HOME/GodotProjects/duo-arena}"
+LOG="$P/.dev/game.log"
+ids() { grep '"id": .*"scene": "res://' "$P/arcade/arcade.gd" | grep -o '"id": "[a-z_0-9]*"' | cut -d'"' -f4; }
+if [ "${1:-}" = "" ] || [ "${1:-}" = -h ] || [ "${1:-}" = --help ]; then
+	sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2
+fi
+if [ "$1" = --list ]; then ids | tr '\n' ' '; echo; exit 0; fi
+id="$1"
+if ! ids | grep -qx "$id"; then
+	echo "arcade-open: ✖ no arcade game called '$id'. Ids: $(ids | tr '\n' ' ')"; exit 2
+fi
+pid=$(cat "$P/.dev/pid" 2>/dev/null)
+if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+	echo "arcade-open: ✖ the arcade isn't running (start it first: Steam's Duo Arena, or arcade-vr for the Frame)"; exit 1
+fi
+mkdir -p "$P/.dev"
+from=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+echo "$id" > "$P/.dev/open_game_id"
+echo "run $P/tools/open_game.gd" > "$P/.dev/cmd"
+echo "arcade-open: asked the arcade to open $id; waiting for its verdict (up to 60 s)..."
+for _ in $(seq 120); do
+	sleep 0.5
+	new=$(tail -c +"$((from + 1))" "$LOG" 2>/dev/null)
+	if grep -q "run: can't compile\|has no func run" <<<"$new"; then
+		echo "arcade-open: ✖ $(grep -m1 "run: " <<<"$new")"; exit 1
+	fi
+	if [ -z "${told:-}" ] && grep -q "OPEN GAME: waiting" <<<"$new"; then grep -m1 "OPEN GAME: waiting" <<<"$new"; told=1; fi
+	v=$(grep -m1 -E "OPEN GAME: (OK|FAIL)" <<<"$new")
+	if [ -n "$v" ]; then
+		echo "$v"
+		[[ "$v" == *"OPEN GAME: OK"* ]] && exit 0 || exit 1
+	fi
+done
+echo "arcade-open: ✖ no verdict from the arcade in 60 s (is gdev's command file read? see $LOG)"; exit 1
