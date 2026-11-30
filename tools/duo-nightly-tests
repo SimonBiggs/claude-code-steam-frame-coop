@@ -79,7 +79,10 @@ for line in open(os.path.join(out, ".results")):
     if t.startswith("standalone_"):  # a game's tests/run.sh decides by its exit code
         ok = code == "0"
         verdict = [l for l in lines if re.search(r"passed|FAIL", l)]
-    tests[t] = {"pass": ok, "secs": int(s), "code": int(code), "tail": "\n".join(verdict[-3:])[:600]}
+        if not ok:  # name the failing step and check (11-30 the tail was "quit-game passed / hot-reload passed / FAILED")
+            verdict = [l for l in lines if re.search(r"FAIL", l)] or verdict
+    tail = verdict[-3:] if ok or not t.startswith("standalone_") else list(dict.fromkeys(verdict))[:4]
+    tests[t] = {"pass": ok, "secs": int(s), "code": int(code), "tail": "\n".join(tail)[:600]}
 res = {"date": datetime.datetime.now().isoformat(timespec="minutes"), "commit": commit, "secs": secs, "tests": tests}
 json.dump(res, open(os.path.join(out, sys.argv[4]), "w"), indent=1)
 fails = sorted(t for t, r in tests.items() if not r["pass"])
