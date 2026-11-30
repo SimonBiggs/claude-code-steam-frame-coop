@@ -1,0 +1,35 @@
+#!/bin/bash
+# stardew-galaxy-fix [game-dir]: make Stardew's GOG Galaxy libs loadable on glibc >= 2.41.
+# Cause: libGalaxy64.so + libGalaxyCSharpGlue.so are marked "executable stack" (GNU_STACK RWE); new glibc
+# refuses to dlopen them ("cannot enable executable stack"), which .NET reports as DllNotFoundException.
+# Fix 1: clear the flag in the .so files (backups *.execstack-bak). Reverted by game updates, so
+# Fix 2: the SMAPI launcher also sets GLIBC_TUNABLES=glibc.rtld.execstack=2 (ignored by older glibc).
+# Idempotent; safe while the game runs (atomic rename; the libs never loaded). Applies at next launch.
+G="${1:-$HOME/.local/share/Steam/steamapps/common/Stardew Valley}"
+cd "$G" || exit 1
+for f in libGalaxy64.so libGalaxyCSharpGlue.so; do
+  [ -f "$f" ] || continue
+  python3 -I - "$f" <<'EOF' || exit 1
+import struct, sys, os, shutil
+p = sys.argv[1]; b = bytearray(open(p, 'rb').read())
+assert b[:4] == b'\x7fELF' and b[4] == 2, 'not ELF64'
+phoff = struct.unpack_from('<Q', b, 0x20)[0]; phentsize, phnum = struct.unpack_from('<HH', b, 0x36)
+for i in range(phnum):
+    o = phoff + i * phentsize
+    if struct.unpack_from('<I', b, o)[0] == 0x6474e551:  # PT_GNU_STACK
+        fl = struct.unpack_from('<I', b, o + 4)[0]
+        if fl & 1:
+            if not os.path.exists(p + '.execstack-bak'): shutil.copy2(p, p + '.execstack-bak')
+            struct.pack_into('<I', b, o + 4, fl & ~1)
+            open(p + '.tmp', 'wb').write(b); shutil.copymode(p, p + '.tmp'); os.replace(p + '.tmp', p)
+            print('cleared execstack:', p)
+        else: print('already ok:', p)
+EOF
+done
+L=StardewValley
+if [ -f StardewModdingAPI ] && [ -f "$L" ] && grep -q 'Launch SMAPI' "$L" && ! grep -q 'glibc.rtld.execstack' "$L"; then
+  cp -p "$L" "$L.galaxyfix-bak"
+  sed -i '0,/^cd "\$(dirname "\$0")" || exit \$?$/s//&\n# GOG Galaxy libs need an executable stack; glibc >= 2.41 refuses unless allowed (stardew-galaxy-fix)\nexport GLIBC_TUNABLES="${GLIBC_TUNABLES:+$GLIBC_TUNABLES:}glibc.rtld.execstack=2"/' "$L"
+  grep -q 'glibc.rtld.execstack' "$L" || { echo "launcher patch did not apply"; mv "$L.galaxyfix-bak" "$L"; exit 1; }
+  echo "launcher patched: $G/$L"
+fi

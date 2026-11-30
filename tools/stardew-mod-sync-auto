@@ -1,0 +1,37 @@
+#!/bin/bash
+# stardew-mod-sync-auto: run by stardew-mod-sync.service when stardew-mod-sync.path sees a change in
+# ~/incoming/stardew-from-laptop (the laptop scp's a mod in). Waits until nothing in the folder has changed
+# for 20 s (so a half-copied mod is never shipped), then runs stardew-mod-sync. Output -> ~/.cache/stardew-mod-sync.log
+IN=~/incoming/stardew-from-laptop
+LOG=~/.cache/stardew-mod-sync.log
+SETTLE=20
+snap() { find "$IN" -printf '%P %s %T@\n' 2>/dev/null | LC_ALL=C sort | md5sum; }
+exec >> "$LOG" 2>&1
+# keep one PathChanged= per mod folder (inotify isn't recursive): a re-sent mod overwrites manifest.json inside its
+# folder without touching the top folder. Reload only when the list changes.
+watch_mods() {
+  local D=~/.config/systemd/user/stardew-mod-sync.path.d new d
+  new="[Path]"$'\n'
+  for d in "$IN"/*/; do [ -d "$d" ] && new+="PathChanged=${d%/}"$'\n'; done
+  new=${new//%/%%}
+  [ "$new" = "$(cat "$D/mods.conf" 2>/dev/null)"$'\n' ] && return
+  mkdir -p "$D" && printf '%s' "$new" > "$D/mods.conf" && systemctl --user daemon-reload && echo "watching: $(ls "$IN" | paste -sd, -)"
+}
+echo "=== $(date '+%F %T') change seen in $IN - waiting until it's unchanged for ${SETTLE} s"
+while :; do
+  last=$(snap); still=0; waited=0
+  while [ "$still" -lt "$SETTLE" ]; do
+    sleep 5; waited=$((waited + 5))
+    now=$(snap)
+    if [ "$now" = "$last" ]; then still=$((still + 5)); else still=0; last=$now; fi
+    [ "$waited" -ge 1800 ] && { echo "still changing after 30 min - syncing anyway"; break; }
+  done
+  echo "--- $(date '+%F %T') running stardew-mod-sync"
+  ~/.local/bin/stardew-mod-sync; rc=$?
+  # something arrived while it ran (the path unit doesn't re-fire for that): go round again
+  [ "$(snap)" = "$last" ] && break
+  echo "--- more changes arrived during the sync - waiting again"
+done
+watch_mods
+echo "=== $(date '+%F %T') done (exit $rc)"
+exit 0

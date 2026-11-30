@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch ~/incoming/stardew-from-laptop for Stardew mods from the laptop
+
+[Path]
+# the folder itself (new mod folders); stardew-mod-sync-auto adds each mod folder in path.d/mods.conf so a
+# re-sent mod (files overwritten inside an existing folder) triggers too
+PathChanged=%h/incoming/stardew-from-laptop
+MakeDirectory=yes
+Unit=stardew-mod-sync.service
+
+[Install]
+WantedBy=default.target

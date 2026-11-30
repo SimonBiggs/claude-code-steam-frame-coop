@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+# stardew-launch-options check|set [game-dir]  (run ON the Deck: ssh deck python3 -I - check DIR < this file)
+# Steam launch options for Stardew (413150) under Proton must be  "<game>/StardewModdingAPI.exe" %command%
+# so Steam starts SMAPI instead of the game. They live in userdata/<id>/config/localconfig.vdf
+# (UserLocalConfigStore > Software > Valve > Steam > apps > 413150 > LaunchOptions).
+# check: prints LAUNCH=1 if the most recent Steam user has it, else LAUNCH=0.
+# set:   writes it for every Steam user that has played Stardew (+ the most recent user). Refuses while Steam
+#        runs, because Steam keeps localconfig.vdf in memory and overwrites edits when it saves. Backs up first.
+import os, re, sys, glob, shutil, subprocess, time
+
+STEAM = os.path.expanduser('~/.local/share/Steam')
+APP = '413150'
+mode = sys.argv[1] if len(sys.argv) > 1 else 'check'
+game = sys.argv[2] if len(sys.argv) > 2 else STEAM + '/steamapps/common/Stardew Valley'
+# Proton: swap SMAPI in for the game exe INSIDE Steam's Proton command. (The older form '"<game>/StardewModdingAPI.exe"
+# %command%' makes /bin/sh exec the .exe as a Linux program -> instant exit; broke Stardew on esther-deck 2026-11-01.)
+WANT = "bash -c 'exec \"${@/Stardew Valley.exe/StardewModdingAPI.exe}\"' -- %command%"
+
+def parse(text):
+    toks = re.findall(r'"((?:[^"\\]|\\.)*)"|([{}])', re.sub(r'(?m)^\s*//.*$', '', text))
+    pos = 0
+    def block():
+        nonlocal pos
+        items = []
+        while pos < len(toks):
+            s, br = toks[pos]; pos += 1
+            if br == '}': return items
+            k = s.replace('\\"', '"').replace('\\\\', '\\')
+            s2, br2 = toks[pos]; pos += 1
+            if br2 == '{': items.append([k, block()])
+            else: items.append([k, s2.replace('\\"', '"').replace('\\\\', '\\')])
+        return items
+    return block()
+
+def dump(items, ind=0):
+    q = lambda s: '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    out = ''
+    for k, v in items:
+        if isinstance(v, list): out += '\t' * ind + q(k) + '\n' + '\t' * ind + '{\n' + dump(v, ind + 1) + '\t' * ind + '}\n'
+        else: out += '\t' * ind + q(k) + '\t\t' + q(v) + '\n'
+    return out
+
+def child(items, key, create=False):
+    for kv in items:
+        if kv[0].lower() == key.lower() and isinstance(kv[1], list): return kv[1]
+    if not create: return None
+    items.append([key, []]); return items[-1][1]
+
+def app_block(root, create=False):
+    b = child(root, 'UserLocalConfigStore', create)
+    for k in ('Software', 'Valve', 'Steam', 'apps', APP):
+        if b is None: return None
+        b = child(b, k, create)
+    return b
+
+def most_recent():
+    try: lu = parse(open(STEAM + '/config/loginusers.vdf', encoding='utf-8').read())
+    except OSError: return None
+    users = child(lu, 'users') or []
+    best = None
+    for sid, kv in users:
+        if not isinstance(kv, list): continue
+        d = {k.lower(): v for k, v in kv if not isinstance(v, list)}
+        uid = str(int(sid) - 76561197960265728)
+        if d.get('mostrecent') == '1': return uid
+        ts = int(d.get('timestamp', '0') or 0)
+        if best is None or ts > best[0]: best = (ts, uid)
+    return best and best[1]
+
+recent = most_recent()
+files = {p.split('/')[-3]: p for p in glob.glob(STEAM + '/userdata/*/config/localconfig.vdf') if p.split('/')[-3].isdigit()}
+
+def has(uid):
+    p = files.get(uid)
+    if not p: return False
+    b = app_block(parse(open(p, encoding='utf-8', errors='surrogateescape').read()))
+    return bool(b) and dict((k, v) for k, v in b if not isinstance(v, list)).get('LaunchOptions', '') == WANT
+
+if mode == 'check':
+    print('LAUNCH=%d' % (1 if recent and has(recent) else 0)); print('STEAM_USER=%s' % recent); sys.exit(0)
+if mode != 'set': sys.exit('usage: check|set [game-dir]')
+if subprocess.run(['pgrep', '-x', 'steam'], stdout=subprocess.DEVNULL).returncode == 0:
+    sys.exit('Steam is running - not editing localconfig.vdf (Steam would overwrite it)')
+for uid, p in files.items():
+    text = open(p, encoding='utf-8', errors='surrogateescape').read()
+    root = parse(text)
+    b = app_block(root, create=(uid == recent))
+    if b is None: continue
+    for kv in b:
+        if kv[0] == 'LaunchOptions': kv[1] = WANT; break
+    else: b.append(['LaunchOptions', WANT])
+    bak = p + '.bak-smapi-' + time.strftime('%Y%m%d-%H%M%S')
+    shutil.copy2(p, bak)
+    open(p + '.tmp', 'w', encoding='utf-8', errors='surrogateescape').write(dump(root))
+    shutil.copymode(p, p + '.tmp'); os.replace(p + '.tmp', p)
+    print('set launch options for user', uid, '(backup', bak + ')')

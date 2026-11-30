@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# stardew-mod-deps MODS_DIR LIST_FILE: warn (loudly, on stderr) when a mod in the list needs a mod
+# (manifest Dependencies with IsRequired != false, or ContentPackFor) that isn't provided by any mod
+# in the list or in MODS_DIR. Also warns for list entries missing from MODS_DIR. Always exits 0.
+import json, os, re, sys
+
+mods_dir, list_file = sys.argv[1], sys.argv[2]
+SMAPI_BUILTIN = {"smapi", "pathoschild.smapi"}
+
+def load(path):
+    try:
+        t = open(path, encoding="utf-8-sig").read()
+    except OSError:
+        return None
+    # SMAPI manifests allow // and /* */ comments (outside strings)
+    t = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or '', t, flags=re.S)
+    t = re.sub(r',(\s*[}\]])', r'\1', t)           # and trailing commas
+    try:
+        d = json.loads(t)
+    except ValueError as e:
+        print(f"WARNING: {path}: can't parse manifest ({e})", file=sys.stderr)
+        return None
+    return {k.lower(): v for k, v in d.items()} if isinstance(d, dict) else None
+
+wanted = [l.strip() for l in open(list_file, encoding="utf-8") if l.strip() and not l.lstrip().startswith("#")]
+# provided = everything in MODS_DIR; listed = what Decks get (listed mods + SMAPI's bundled ones)
+provided, listed, manifests = set(SMAPI_BUILTIN), set(SMAPI_BUILTIN), {}
+for name in sorted(set(os.listdir(mods_dir)) | set(wanted)) if os.path.isdir(mods_dir) else wanted:
+    m = load(os.path.join(mods_dir, name, "manifest.json"))
+    if m is None:
+        continue
+    manifests[name] = m
+    if m.get("uniqueid"):
+        provided.add(str(m["uniqueid"]).lower())
+        if name in wanted or name in ("ConsoleCommands", "SaveBackup"):
+            listed.add(str(m["uniqueid"]).lower())
+
+bad = 0
+for name in wanted:
+    m = manifests.get(name)
+    if m is None:
+        print(f"!!! WARNING: '{name}' is in {list_file} but has no manifest in {mods_dir}", file=sys.stderr); bad += 1
+        continue
+    needs = []
+    for dep in m.get("dependencies") or []:
+        dep = {k.lower(): v for k, v in dep.items()} if isinstance(dep, dict) else {}
+        if dep.get("uniqueid") and dep.get("isrequired", True) is not False:
+            needs.append(str(dep["uniqueid"]))
+    cpf = m.get("contentpackfor")
+    if isinstance(cpf, dict):
+        cpf = {k.lower(): v for k, v in cpf.items()}
+        if cpf.get("uniqueid"):
+            needs.append(str(cpf["uniqueid"]))
+    for u in needs:
+        if u.lower() not in provided:
+            print(f"!!! WARNING: '{name}' needs mod {u}, which is not installed in {mods_dir} - "
+                  f"it won't load anywhere until that mod is installed and added to {list_file}", file=sys.stderr); bad += 1
+        elif u.lower() not in listed:
+            print(f"!!! WARNING: '{name}' needs mod {u}: it's in {mods_dir} but its folder is not in {list_file}, "
+                  f"so the Decks won't get it - add the folder name to {list_file}", file=sys.stderr); bad += 1
+sys.exit(0)

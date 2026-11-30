@@ -1,0 +1,8 @@
+[Unit]
+Description=Ship Stardew mods scp'd in from the laptop to the Steam Machine and every Deck (log: ~/.cache/stardew-mod-sync.log)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/stardew-mod-sync-auto
+TimeoutStartSec=45min
+Nice=10

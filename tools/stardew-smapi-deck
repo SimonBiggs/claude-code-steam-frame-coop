@@ -9,13 +9,54 @@
 # then Steam's launch options must swap SMAPI into the Proton command (see stardew-launch-options WANT).
 # Steam overwrites localconfig.vdf while running, so they're only written when Steam is closed; until they're
 # set (by that or by hand in Steam > Stardew Valley > Properties) the Proton job exits 1 and retries.
-D="$1"; [ -n "$D" ] || { echo "usage: $0 deck-alias"; exit 2; }
+# A game update puts the vanilla files back: native -> the StardewValley launcher (SMAPI not started, mods silently
+# off), Proton -> a new "Stardew Valley.deps.json" that StardewModdingAPI.deps.json must equal. Both count as "not
+# installed" here, so the next run repairs them (2026-11-30; before, DLL + mods matching said "already had").
+#
+#   stardew-smapi-deck tv            the Steam Machine itself (the mods' source): only SMAPI + Galaxy fix are checked
+#   stardew-smapi-deck --check M     read-only health of machine M (tv or a Deck): PROBLEM / WARN / INFO lines and
+#                                    RESULT ok|problem|offline (exit 0 ok, 1 problem or offline). Also reads the newest
+#                                    SMAPI-latest.txt / SMAPI-crash.txt (errors, skipped mods, updates, early stop).
+#   stardew-smapi-deck --check-all [--if-due MIN]   --check every machine -> ~/.cache/stardew-health/<m>.txt, and
+#                                    repairs what a run can fix (tv: now; a Deck: queues its duo-catch-up job).
+#   stardew-smapi-deck --debt        dev.debt lines "kind|what|fix" from those files.
+HEALTH=~/.cache/stardew-health
+if [ "$1" = --check-all ]; then
+  if [ "$2" = --if-due ]; then [ -n "$(find "$HEALTH/.stamp" -mmin -"$3" 2>/dev/null)" ] && exit 0; fi
+  mkdir -p "$HEALTH"; touch "$HEALTH/.stamp"
+  for m in tv $(grep -v '^\s*\(#\|$\)' ~/.config/duo-arena/decks 2>/dev/null); do
+    out=$("$0" --check "$m" 2>&1)
+    if echo "$out" | grep -q '^RESULT offline'; then touch "$HEALTH/$m.offline"; continue; fi
+    rm -f "$HEALTH/$m.offline"; { echo "checked $(date '+%F %T')"; echo "$out"; } > "$HEALTH/$m.txt"
+    echo "$out" | grep -q '^PROBLEM' || continue
+    if [ "$m" = tv ]; then "$0" tv >/dev/null 2>&1
+    elif [ ! -e ~/.cache/duo-pending-cmds/"$m"-stardew-smapi.sh ]; then
+      mkdir -p ~/.cache/duo-pending-cmds
+      printf '#!/bin/bash\n# One-off (duo-catch-up): repair Stardew SMAPI/mods on %s (queued by stardew-smapi-deck --check-all %s: %s). Idempotent.\n# catch-up-timeout: 300\nexec ~/.local/bin/stardew-smapi-deck %s\n' \
+        "$m" "$(date '+%F %T')" "$(echo "$out" | grep -m1 '^PROBLEM' | cut -c9-100)" "$m" > ~/.cache/duo-pending-cmds/"$m"-stardew-smapi.sh
+      echo "$(date '+%F %T') $m: health check found a problem - repair job queued" >> ~/.cache/stardew-smapi-decks.log
+    fi
+  done
+  exit 0
+fi
+if [ "$1" = --debt ]; then
+  [ -n "$(find "$HEALTH/.stamp" -mmin -360 2>/dev/null)" ] || echo "stardew|the Stardew health check has not run for 6 h|duo-catch-up runs stardew-smapi-deck --check-all --if-due 60; install tools/duo-catch-up"
+  for f in "$HEALTH"/*.txt; do [ -f "$f" ] || continue; m=$(basename "$f" .txt)
+    grep '^PROBLEM' "$f" | cut -c9- | while read -r l; do echo "stardew|$m: $l|stardew-smapi-deck $m (queued for Decks by --check-all; log ~/.cache/stardew-smapi-decks.log)"; done
+    grep '^WARN' "$f" | cut -c6- | while read -r l; do echo "stardew-log|$m: $l|read the log named there; a broken or outdated mod: update it via stardew-mod-sync, never remove it without asking"; done
+  done; exit 0
+fi
+CHECK=; [ "$1" = --check ] && { CHECK=1; shift; }
+D="$1"; [ -n "$D" ] || { echo "usage: $0 [--check] deck-alias|tv | --check-all | --debt"; exit 2; }
 LOG=~/.cache/stardew-smapi-decks.log
 SRC=~/Downloads/smapi-4.5.2
 LG="/home/deck/.local/share/Steam/steamapps/common/Stardew Valley"
 MODLIST=~/.config/stardew-mods.list
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5)
 RSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
+# "tv" = this machine: the same remote scripts run in a local bash
+tv_run() { shift; bash -c "$*"; }
+[ "$D" = tv ] && SSH=(tv_run)
 say() { echo "$(date '+%F %T') $D: $*" | tee -a "$LOG"; }
 # modvers GAME_DIR MOD...: "name=version:hash;" per mod (hash of every file except config.json) - same code
 # runs here and on the Deck, so equal strings = identical mods.
@@ -43,9 +84,11 @@ DEPWARN=$(~/.local/bin/stardew-mod-deps "$LG/Mods" "$MODLIST" 2>&1)
 [ ${#MODS[@]} -gt 0 ] || { echo "$D: no listed mod found in $LG/Mods ($MODLIST) - will retry"; exit 1; }
 QMODS=$(printf '%q ' "${MODS[@]}")
 # one run per Deck at a time (stardew-mod-sync and duo-catch-up can both start one)
-exec 9>~/.cache/stardew-smapi-"$D".lock
-flock -n 9 || { echo "$D: another stardew-smapi-deck run is in progress - will retry"; exit 1; }
-"${SSH[@]}" "$D" true 2>/dev/null || { echo "$D offline"; exit 1; }
+if [ -z "$CHECK" ]; then
+  exec 9>~/.cache/stardew-smapi-"$D".lock
+  flock -n 9 || { echo "$D: another stardew-smapi-deck run is in progress - will retry"; exit 1; }
+fi
+"${SSH[@]}" "$D" true 2>/dev/null || { echo "$D offline"; [ -n "$CHECK" ] && echo "RESULT offline"; exit 1; }
 
 # 1-3: find the game, free space, running check, current state
 LOCAL_DLL=$(md5sum "$LG/StardewModdingAPI.dll" | cut -d' ' -f1)
@@ -66,6 +109,24 @@ pgrep -f -i 'Stardew Valley|StardewModdingAPI|StardewValley' >/dev/null && echo 
 echo "DLL=$(md5sum "$G/StardewModdingAPI.dll" 2>/dev/null | cut -d' ' -f1)"
 echo "MODVERS=$(modvers "$G" "$@")"
 pgrep -x steam >/dev/null && echo STEAM=1 || echo STEAM=0
+# did a game update undo SMAPI? native: the launcher must start SMAPI; Proton: SMAPI's deps.json = the game's
+grep -qs StardewModdingAPI "$G/StardewValley" && echo LAUNCHER=1 || echo LAUNCHER=0
+cmp -s "$G/Stardew Valley.deps.json" "$G/StardewModdingAPI.deps.json" && echo DEPS=1 || echo DEPS=0
+# newest SMAPI log (read-only): native ~/.config/StardewValley, Proton the prefix in the game's library
+if [ -f "$G/Stardew Valley.exe" ]; then LD="${G%/steamapps/common/*}/steamapps/compatdata/413150/pfx/drive_c/users/steamuser/AppData/Roaming/StardewValley/ErrorLogs"
+else LD="$HOME/.config/StardewValley/ErrorLogs"; fi
+L="$LD/SMAPI-latest.txt"; echo "LOGFILE=$L"
+if [ -f "$L" ]; then
+  echo "LOG_AT=$(date -r "$L" '+%F %T')"; echo "LOG_AGE_D=$(( ($(date +%s) - $(date -r "$L" +%s)) / 86400 ))"
+  echo "LOG_ERRORS=$(grep -c '^\[[0-9:]* ERROR ' "$L")"
+  grep '^\[[0-9:]* ERROR ' "$L" | head -2 | cut -c1-160 | sed 's/^/LOG_ERR=/'
+  grep -q 'Loaded [0-9]* mods' "$L" && echo LOG_LOADED=1 || echo LOG_LOADED=0
+  grep -q 'Disposing' "$L" && echo LOG_CLEAN=1 || echo LOG_CLEAN=0
+  grep -A6 'Skipped mods' "$L" | grep -E '^\[[^]]*\] +- ' | head -4 | cut -c1-160 | sed 's/^/LOG_SKIP=/'
+  grep -A4 'You can update' "$L" | grep -v TRACE | head -5 | cut -c1-160 | sed 's/^/LOG_UPD=/'
+fi
+[ -f "$LD/SMAPI-crash.txt" ] && [ ! "$LD/SMAPI-crash.txt" -ot "$L" ] && echo "CRASH_AT=$(date -r "$LD/SMAPI-crash.txt" '+%F %T')"
+exit 0
 EOF
 } | "${SSH[@]}" "$D" "bash -s -- $QMODS") || { echo "$D probe failed"; exit 1; }
 get() { echo "$PROBE" | grep "^$1=" | head -1 | cut -d= -f2-; }
@@ -73,6 +134,49 @@ G=$(get GAME); KIND=$(get KIND); FREE=$(get FREE_MB); HFREE=$(get HOME_FREE_MB)
 [ -n "$G" ] || { say "Stardew Valley not installed - skipped"; exit 0; }
 if [ "$KIND" != native ] && [ -n "$WAIT_NATIVE" ]; then echo "$D: Stardew is $KIND - waiting for the native build"; exit 1; fi
 [ "$KIND" = native ] || [ "$KIND" = proton ] || { say "Stardew is $KIND (neither native Linux nor Windows/Proton) at $G - skipped"; exit 0; }
+# the unpacked Windows SMAPI bundle (install.dat, 5 MB) for Proton Decks
+WB=~/.cache/smapi-4.5.2-windows
+winbundle() {
+  [ -f "$WB/StardewModdingAPI.exe" ] && return 0
+  rm -rf "$WB.tmp"; mkdir -p "$WB.tmp" && unzip -q "$SRC/SMAPI 4.5.2 installer/internal/windows/install.dat" -d "$WB.tmp" && mv "$WB.tmp" "$WB"
+}
+LO() { "${SSH[@]}" "$D" python3 -I - "$1" "$(printf %q "$G")" < ~/.local/bin/stardew-launch-options; }
+
+check_body() {
+  [ -n "$G" ] || { echo "INFO Stardew Valley is not installed"; return; }
+  echo "INFO $KIND game at $G; SMAPI log $(get LOGFILE) ($(get LOG_AT))"
+  if [ "$KIND" = proton ]; then
+    winbundle && [ "$(get DLL)" = "$(md5sum "$WB/StardewModdingAPI.dll" | cut -d' ' -f1)" ] || echo "PROBLEM SMAPI 4.5.2 (Windows) files missing or different"
+    [ "$(get DEPS)" = 1 ] || echo "PROBLEM StardewModdingAPI.deps.json differs from the game's (game updated?) - SMAPI may not start"
+    [ "$(LO check | grep '^LAUNCH=' | cut -d= -f2)" = 1 ] || echo "PROBLEM Steam launch options do not start SMAPI"
+  elif [ "$KIND" = native ]; then
+    [ "$(get DLL)" = "$LOCAL_DLL" ] || echo "PROBLEM StardewModdingAPI.dll is not SMAPI 4.5.2"
+    [ "$(get LAUNCHER)" = 1 ] || echo "PROBLEM the StardewValley launcher does not start SMAPI (game updated?) - mods are off"
+  fi
+  if [ "$D" != tv ]; then
+    have=$(get MODVERS); want=$(modvers "$LG" "${MODS[@]}")
+    if [ "$have" != "$want" ]; then
+      diffs=$(comm -3 <(echo "$want" | tr ';' '\n' | sed '/^$/d' | sort) <(echo "$have" | tr ';' '\n' | sed '/^$/d' | sort) | awk -F'\t' '{ if ($1 == "") print "this Deck: " $2; else print "Steam Machine: " $1 }' | paste -sd';' -)
+      echo "PROBLEM mods differ from the Steam Machine's (co-op needs the same): $diffs"
+    fi
+  fi
+  la=$(get LOG_AGE_D)
+  if [ -n "$la" ] && [ "$la" -le 14 ]; then
+    [ "$(get LOG_ERRORS)" -gt 0 ] && echo "WARN $(get LOG_ERRORS) ERROR lines in SMAPI-latest.txt ($(get LOG_AT)): $(echo "$PROBE" | grep '^LOG_ERR=' | cut -d= -f2- | paste -sd'|' -)"
+    echo "$PROBE" | grep '^LOG_SKIP=' | cut -d= -f2- | sed 's/^/WARN SMAPI skipped a mod: /'
+    echo "$PROBE" | grep '^LOG_UPD=' | cut -d= -f2- | sed 's/^/WARN update available: /'
+    [ "$(get LOG_LOADED)" = 0 ] && [ "$(get RUNNING)" = 0 ] && echo "WARN SMAPI-latest.txt ($(get LOG_AT)) stops before mods loaded (closed at once, or SMAPI died starting)"
+    [ -n "$(get CRASH_AT)" ] && echo "WARN SMAPI-crash.txt from $(get CRASH_AT) (the game crashed)"
+  fi
+  [ "$(get RUNNING)" = 1 ] && echo "INFO Stardew is running now"
+  echo "$PROBE" | grep -q '^MODVERS=' && echo "INFO mods: $(get MODVERS | tr ';' ' ')"
+}
+if [ -n "$CHECK" ]; then
+  out=$(check_body); echo "$out"
+  # PROBLEM lines are what a repair run fixes; WARN lines need a person to look (logs)
+  if echo "$out" | grep -q '^PROBLEM'; then echo "RESULT problem"; exit 1; fi
+  echo "RESULT ok"; exit 0
+fi
 [ "$(get RUNNING)" = 1 ] && { echo "$D: Stardew is running - will retry later"; exit 1; }
 # Wanted versions = whatever the Steam Machine has (update a mod here and every Deck follows).
 WANT_MODS=$(modvers "$LG" "${MODS[@]}")
@@ -152,24 +256,19 @@ EOF
 }
 
 if [ "$KIND" = proton ]; then
-  WB=~/.cache/smapi-4.5.2-windows   # unpacked Windows install.dat (5 MB)
-  if [ ! -f "$WB/StardewModdingAPI.exe" ]; then
-    rm -rf "$WB.tmp"; mkdir -p "$WB.tmp" && unzip -q "$SRC/SMAPI 4.5.2 installer/internal/windows/install.dat" -d "$WB.tmp" \
-      && mv "$WB.tmp" "$WB" || { say "could not unpack the Windows SMAPI bundle"; exit 1; }
-  fi
+  winbundle || { say "could not unpack the Windows SMAPI bundle"; exit 1; }
   WIN_DLL=$(md5sum "$WB/StardewModdingAPI.dll" | cut -d' ' -f1)
-  LO() { "${SSH[@]}" "$D" python3 -I - "$1" "$(printf %q "$G")" < ~/.local/bin/stardew-launch-options; }
   LAUNCH=$(LO check | grep '^LAUNCH=' | cut -d= -f2)
   WANT_LO="bash -c 'exec \"\${@/Stardew Valley.exe/StardewModdingAPI.exe}\"' -- %command%"   # = WANT in stardew-launch-options
-  if [ "$(get DLL)" = "$WIN_DLL" ] && [ "$(get MODVERS)" = "$WANT_MODS" ] && [ "$LAUNCH" = 1 ]; then
+  if [ "$(get DLL)" = "$WIN_DLL" ] && [ "$(get DEPS)" = 1 ] && [ "$(get MODVERS)" = "$WANT_MODS" ] && [ "$LAUNCH" = 1 ]; then
     say "already had SMAPI 4.5.2 (Proton) + mods $WANT_SHOW + launch options ($G)"; exit 0; fi
   CHANGED=0
-  if [ "$(get DLL)" != "$WIN_DLL" ] || [ "$(get MODVERS)" != "$WANT_MODS" ]; then
+  if [ "$(get DLL)" != "$WIN_DLL" ] || [ "$(get DEPS)" != 1 ] || [ "$(get MODVERS)" != "$WANT_MODS" ]; then
     CHANGED=1
     if [ "${FREE:-0}" -lt 60 ] || [ "${HFREE:-0}" -lt 60 ]; then say "too little space (game disk ${FREE} MB, home ${HFREE} MB free) - skipped"; exit 0; fi
   fi
-  if [ "$(get DLL)" != "$WIN_DLL" ]; then
-    # installer step: remove previous SMAPI files (keeping the user's SMAPI config), copy the bundle minus Mods
+  if [ "$(get DLL)" != "$WIN_DLL" ] || [ "$(get DEPS)" != 1 ]; then
+    # installer step (also after a game update: the new "Stardew Valley.deps.json" must be copied again): remove previous SMAPI files (keeping the user's SMAPI config), copy the bundle minus Mods
     "${SSH[@]}" "$D" "cd $QG && { [ -f smapi-internal/config.user.json ] && cp smapi-internal/config.user.json /tmp/smapi-config.user.json; true; } && rm -rf StardewModdingAPI StardewModdingAPI.deps.json StardewModdingAPI.dll StardewModdingAPI.exe StardewModdingAPI.exe.config StardewModdingAPI.exe.mdb StardewModdingAPI.pdb StardewModdingAPI.runtimeconfig.json StardewModdingAPI.xml smapi-internal steam_appid.txt Mods/.cache Mods/ErrorHandler Mods/TrainerMod Mono.Cecil.Rocks.dll" \
       || { echo "$D: could not remove old SMAPI files - will retry"; exit 1; }
     rsync -a -s --exclude=/Mods -e "$RSH" "$WB/" "$D:$G/" || { echo "$D: SMAPI copy interrupted - will retry"; exit 1; }
@@ -196,13 +295,22 @@ fi
 
 # Galaxy libs vs glibc >= 2.41 (exec stack) - see ~/.local/bin/stardew-galaxy-fix
 galaxyfix() { "${SSH[@]}" "$D" bash -s -- "$(printf %q "$G")" < ~/.local/bin/stardew-galaxy-fix >> "$LOG" 2>&1 || say "galaxy fix failed"; }
-if [ "$(get DLL)" = "$LOCAL_DLL" ] && [ "$(get MODVERS)" = "$WANT_MODS" ]; then galaxyfix; say "already had SMAPI 4.5.2 + mods $WANT_SHOW ($G)"; exit 0; fi
+# the Steam Machine is the mods' source: only SMAPI itself (launcher put back by a game update) + the Galaxy fix
+if [ "$D" = tv ]; then
+  if [ "$(get DLL)" = "$LOCAL_DLL" ] && [ "$(get LAUNCHER)" = 1 ]; then galaxyfix; echo "tv: SMAPI 4.5.2 OK ($G)"; exit 0; fi
+  (cd "$SRC/SMAPI 4.5.2 installer" && ./internal/linux/SMAPI.Installer --install --game-path "$G" --no-prompt </dev/null) > ~/.cache/stardew-smapi-tv-installer.log 2>&1 \
+    || { say "SMAPI installer failed (see ~/.cache/stardew-smapi-tv-installer.log)"; exit 1; }
+  galaxyfix
+  grep -qs StardewModdingAPI "$G/StardewValley" && [ -f "$G/StardewValley-original" ] || { say "verify failed after the SMAPI installer"; exit 1; }
+  say "re-installed SMAPI 4.5.2 on the Steam Machine (the game's launcher had lost it)"; exit 0
+fi
+if [ "$(get DLL)" = "$LOCAL_DLL" ] && [ "$(get LAUNCHER)" = 1 ] && [ "$(get MODVERS)" = "$WANT_MODS" ]; then galaxyfix; say "already had SMAPI 4.5.2 + mods $WANT_SHOW ($G)"; exit 0; fi
 if [ "${FREE:-0}" -lt 400 ] || [ "${HFREE:-0}" -lt 400 ]; then say "too little space (game disk ${FREE} MB, home ${HFREE} MB free) - skipped"; exit 0; fi
 
 # 4: copy installer (resumable), run it non-interactively with this Deck's game path
 "${SSH[@]}" "$D" 'mkdir -p ~/Downloads/smapi-4.5.2' || exit 1
 rsync -a --partial -e "$RSH" "$SRC/" "$D:Downloads/smapi-4.5.2/" || { echo "$D: copy interrupted - will retry"; exit 1; }
-if [ "$(get DLL)" != "$LOCAL_DLL" ]; then
+if [ "$(get DLL)" != "$LOCAL_DLL" ] || [ "$(get LAUNCHER)" != 1 ]; then
   "${SSH[@]}" "$D" "cd ~/Downloads/smapi-4.5.2/'SMAPI 4.5.2 installer' && ./internal/linux/SMAPI.Installer --install --game-path $(printf %q "$G") --no-prompt </dev/null" \
     > ~/.cache/stardew-smapi-"$D"-installer.log 2>&1 \
     || { say "SMAPI installer failed (see ~/.cache/stardew-smapi-$D-installer.log)"; exit 1; }
@@ -213,7 +321,7 @@ for m in "${MODS[@]}"; do
 done
 galaxyfix
 # verify
-V=$("${SSH[@]}" "$D" "cd $QG && test -x StardewModdingAPI && test -d smapi-internal && test -f StardewValley-original && md5sum StardewModdingAPI.dll | cut -d' ' -f1"; remote_mods)
+V=$("${SSH[@]}" "$D" "cd $QG && test -x StardewModdingAPI && test -d smapi-internal && test -f StardewValley-original && grep -q StardewModdingAPI StardewValley && md5sum StardewModdingAPI.dll | cut -d' ' -f1"; remote_mods)
 if echo "$V" | grep -q "$LOCAL_DLL" && echo "$V" | grep -qxF "MODVERS=$WANT_MODS"; then
   say "installed SMAPI 4.5.2 + mods $WANT_SHOW ($G)"; exit 0
 fi
