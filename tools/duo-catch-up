@@ -52,6 +52,11 @@ rsb=~/.local/bin/retroarch-save-backup
 # is running; a newly popular game without a table line is flagged in dev.debt.
 gsb=~/.local/bin/game-save-backup
 [ -x "$gsb" ] && { timeout 900 "$gsb" --if-due 60 >/dev/null 2>&1; [ $? = 124 ] && echo "game-save-backup TIMED OUT after 900 s (log ~/.cache/game-save-backup.log)"; }
+# Game crashes / OOM kills / failed launches of family games on every reachable machine + background hogs on the Steam
+# Machine (2026-11-30, after earlyoom killed Outer Wilds unnoticed): read-only, hourly; dev.debt shows new ones
+# (game-crash / game-hog). Report: game-crash-check --report.
+gcc=~/.local/bin/game-crash-check
+[ -x "$gcc" ] && { timeout 600 "$gcc" --if-due 60 >/dev/null 2>&1; [ $? = 124 ] && echo "game-crash-check TIMED OUT after 600 s (log ~/.cache/game-crash-check.log)"; }
 ssd=~/.local/bin/stardew-smapi-deck
 [ -x "$ssd" ] && { timeout 300 "$ssd" --check-all --if-due 60 >/dev/null 2>&1 || echo "stardew health check failed or timed out (stardew-smapi-deck --check-all)"; }
 exit 0

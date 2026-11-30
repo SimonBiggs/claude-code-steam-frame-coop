@@ -1,0 +1,41 @@
+#!/bin/bash
+# mem-gate: wait until the Steam Machine has memory to spare before starting background test work (2026-11-30).
+# The nightly sweep (duo-nightly-tests, 03:30) started its LAN update suite at 03:50 on 11-30 while Outer Wilds, left
+# running since 16:10 with 9 GB in swap, had memory at 1 GB available and swap full; the suite's copies tipped it into
+# earlyoom, which killed Outer Wilds. brepl's own test games already wait below 2.5 GB; timers did not.
+#
+#   mem-gate [--min MB] [--wait SECS] [--what LABEL]
+#       exit 0 as soon as MemAvailable >= MB (default 3072); exit 1 after SECS (default 0 = check once) still short.
+#       Prints one line when it has to wait and one when it gives up (never silent: the caller logs/skips visibly).
+#   mem-gate --self-test
+#   MEM_GATE_MEMINFO=file  read this instead of /proc/meminfo (tests)
+set -u
+MIN=3072 WAIT=0 WHAT="background work"
+avail_mb() { awk '/^MemAvailable:/{print int($2/1024)}' "${MEM_GATE_MEMINFO:-/proc/meminfo}"; }
+
+if [ "${1:-}" = --self-test ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; fail=0
+  printf 'MemTotal: 16000000 kB\nMemAvailable: 1048576 kB\n' >"$d/low"
+  printf 'MemTotal: 16000000 kB\nMemAvailable: 8388608 kB\n' >"$d/ok"
+  MEM_GATE_MEMINFO=$d/ok "$0" --min 3072 >/dev/null || { echo "FAIL: 8 GB available did not pass a 3 GB gate"; fail=1; }
+  MEM_GATE_MEMINFO=$d/low "$0" --min 3072 >/dev/null && { echo "FAIL: 1 GB available passed a 3 GB gate"; fail=1; }
+  out=$(MEM_GATE_INTERVAL=1 MEM_GATE_MEMINFO=$d/low "$0" --min 3072 --wait 2 --what x 2>&1); rc=$?
+  [ $rc = 1 ] && grep -q "gave up" <<<"$out" || { echo "FAIL: a timed-out wait must exit 1 and say 'gave up' (rc=$rc: $out)"; fail=1; }
+  # memory frees up while waiting -> passes
+  cp "$d/low" "$d/m"; (sleep 1; cp "$d/ok" "$d/m") &
+  MEM_GATE_INTERVAL=1 MEM_GATE_MEMINFO=$d/m "$0" --min 3072 --wait 10 >/dev/null || { echo "FAIL: did not pass once memory freed up"; fail=1; }
+  wait
+  [ $fail = 0 ] && echo "mem-gate self-test: PASS"; exit $fail
+fi
+while [ $# -gt 0 ]; do
+  case $1 in --min) MIN=$2; shift 2 ;; --wait) WAIT=$2; shift 2 ;; --what) WHAT=$2; shift 2 ;; *) echo "mem-gate: unknown $1" >&2; exit 2 ;; esac
+done
+a=$(avail_mb); [ "${a:-0}" -ge "$MIN" ] && exit 0
+end=$(( $(date +%s) + WAIT )); said=0
+while :; do
+  a=$(avail_mb)
+  [ "${a:-0}" -ge "$MIN" ] && { [ $said = 1 ] && echo "mem-gate: $WHAT can start ($a MB available)"; exit 0; }
+  [ "$(date +%s)" -ge "$end" ] && { echo "mem-gate: gave up waiting for $WHAT: only $a MB available (needs $MIN MB)"; exit 1; }
+  [ $said = 0 ] && { echo "mem-gate: $WHAT waits: $a MB available, needs $MIN MB (up to ${WAIT}s)"; said=1; }
+  sleep "${MEM_GATE_INTERVAL:-60}"
+done

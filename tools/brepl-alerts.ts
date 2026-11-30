@@ -214,6 +214,24 @@ async function newErrors(path: string): Promise<string[]> {
 
 // --- Built-in alerts ----------------------------------------------------------------------------
 const meminfo = async () => Object.fromEntries((await Bun.file("/proc/meminfo").text()).split("\n").map((l) => l.split(/:\s+/)).map(([k, v]) => [k, parseInt(v) / 1024 / 1024]));
+/** Who holds the memory, for the memory alerts (2026-11-30: the 11-29 20:46 -> 11-30 03:52 squeeze that ended in earlyoom
+ *  killing Outer Wilds posted "low memory" 20 times and never said what held it; oom_score later showed Outer Wilds
+ *  itself at ~10 GB, mostly swapped out, plus 2 GB of leaked lan-update-test copies in the /tmp tmpfs). RSS + swap per
+ *  program name (threads/children of one program summed), biggest 3, and /tmp when it holds over 0.5 GB. */
+export async function memHogs(): Promise<string> {
+  const by = new Map<string, number>();
+  for (const pid of await readdir("/proc").catch(() => [] as string[])) {
+    if (!/^\d+$/.test(pid)) continue;
+    const st = await Bun.file(`/proc/${pid}/status`).text().catch(() => "");
+    const name = /^Name:\s+(.*)$/m.exec(st)?.[1]; if (!name) continue;
+    const kb = (parseInt(/^VmRSS:\s+(\d+)/m.exec(st)?.[1] ?? "0") || 0) + (parseInt(/^VmSwap:\s+(\d+)/m.exec(st)?.[1] ?? "0") || 0);
+    if (kb) by.set(name, (by.get(name) ?? 0) + kb);
+  }
+  const top = [...by].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, kb]) => `${n} ${(kb / 1048576).toFixed(1)} GB`);
+  const tmp = parseInt((await $`df -BM --output=used /tmp`.nothrow().quiet()).stdout.toString().split("\n")[1]);
+  if (tmp > 512) top.push(`/tmp tmpfs ${(tmp / 1024).toFixed(1)} GB`);
+  return top.length ? ` (top: ${top.join(", ")})` : "";
+}
 
 // --- Freeze watchdog: say WHAT blocked the event loop -------------------------------------------------------
 // brepl is one process for every agent: synchronous code anywhere (spawnSync, execSync, readFileSync over a big
@@ -373,12 +391,12 @@ export function startAll() {
   meminfo().then((m) => { memTotal = m.MemTotal; }).catch(() => {});
   threshold("memory", 10, availGB, {
     dir: "below", fire: 1.5, clear: 2.5, worse: 0.5, coolMin: 30,
-    text: (v, e) => `${e === "fire" ? "low memory" : e === "worse" ? "low memory, getting worse" : "still low memory"}: ${v.toFixed(1)} GB available of ${memTotal.toFixed(0)} GB`,
+    text: async (v, e) => `${e === "fire" ? "low memory" : e === "worse" ? "low memory, getting worse" : "still low memory"}: ${v.toFixed(1)} GB available of ${memTotal.toFixed(0)} GB${await memHogs()}`,
     recovered: (v) => `memory ok again: ${v.toFixed(1)} GB available`,
   });
   threshold("memory-trend", 30, availGB, {
     dir: "below", fire: 3, clear: 4, worse: 1, coolMin: 60,
-    text: (v, e) => `${e === "remind" ? "memory still tight" : "memory getting tight"}: ${v.toFixed(1)} GB available (new test games wait below 2.5 GB)`,
+    text: async (v, e) => `${e === "remind" ? "memory still tight" : "memory getting tight"}: ${v.toFixed(1)} GB available (new test games wait below 2.5 GB)${await memHogs()}`,
     recovered: (v) => `memory headroom back: ${v.toFixed(1)} GB available`,
   });
 

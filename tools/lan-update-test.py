@@ -11,7 +11,12 @@ import hashlib, json, os, random, re, shutil, signal, subprocess, sys, time
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(TOOLS)
 PORT = int(os.environ.get("DUO_PORT", random.randint(20000, 29990)))
-W = f"/tmp/lanupd-{PORT}"
+# Work dir on DISK, removed after a passing run (2026-11-30): it used to be /tmp/lanupd-<port> (the /tmp tmpfs = RAM)
+# and was never removed, so every nightly run left ~1 GB of game copies in memory. Two of them (11-29, 11-30) plus a
+# fresh copy at 03:50 tipped the Steam Machine into earlyoom, which killed Outer Wilds. A failing run keeps its dir for
+# a look (pruned after 3 days); LANUPD_KEEP=1 keeps a passing one too.
+LANUPD_ROOT = os.environ.get("LANUPD_ROOT", os.path.expanduser("~/.cache/lanupd"))
+W = os.path.join(LANUPD_ROOT, str(PORT))
 NOW = int(time.time())
 results = []
 OLD_FILE = "games/duo_arena/lan_update_old_note.md"
@@ -135,7 +140,16 @@ def script_errors(p):
 
 # --- Fixtures -------------------------------------------------------------------
 
+def prune_old(root=None, days=3):
+    root = root or LANUPD_ROOT
+    for f in os.listdir(root) if os.path.isdir(root) else []:
+        d = os.path.join(root, f)
+        if f.isdigit() and os.path.isdir(d) and time.time() - os.path.getmtime(d) > days * 86400:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def setup():
+    prune_old()
     if os.path.exists(W):
         shutil.rmtree(W)
     os.makedirs(W)
@@ -485,6 +499,10 @@ if __name__ == "__main__":
     finally:
         stop(*list(procs))
     bad = [r for r in results if not r[1]]
+    if bad or os.environ.get("LANUPD_KEEP") == "1":
+        print(f"work dir kept: {W}" + (" (failing run; pruned after 3 days)" if bad else ""))
+    else:
+        shutil.rmtree(W, ignore_errors=True)
     print(f"\nBOT RESULT: {'PASS' if not bad else 'FAIL'} ({len(results) - len(bad)}/{len(results)} checks)")
     for r in bad:
         print("  FAILED:", r[0], r[2])

@@ -16,6 +16,12 @@ OUT=~/.cache/duo-arena/nightly
 mkdir -p "$SRC" "$OUT/logs"
 # Not while a family game is on the TV/Decks is NOT required (tests are SCHED_IDLE), but skip if a sweep already runs.
 exec 9>"$OUT/.lock"; flock -n 9 || { echo "duo-nightly-tests: already running"; exit 0; }
+# Memory first (2026-11-30): on 11-30 this sweep's LAN suite started at 03:50 with 1 GB available and swap full (Outer
+# Wilds left running with 9 GB swapped out) and tipped the machine into earlyoom, which killed Outer Wilds. Wait up to
+# 3 h for 3 GB available before starting, and before each test (mem_ok); a test that still can't start is recorded as
+# failed with code 97 and the mem-gate line, so it shows in dev.debt instead of vanishing.
+MEMGATE=~/.local/bin/mem-gate; [ -x "$MEMGATE" ] || MEMGATE="$LIVE/tools/mem-gate"
+"$MEMGATE" --min 3072 --wait 10800 --what "the nightly sweep"
 rsync -a --delete --exclude .git --exclude '.godot/editor' "$LIVE"/ "$SRC"/
 sed -i 's|^config/name="Duo Arena"$|config/name="Duo Arena Nightly"|' "$SRC/project.godot"
 COMMIT=$(git -C "$LIVE" rev-parse --short HEAD)
@@ -28,12 +34,13 @@ run_one() {
   local t=$1 how t0 code
   if [ -f "tests/$t.tscn" ]; then how="--fixed-fps 60 res://tests/$t.tscn"; else how="-s res://tests/$t.gd"; fi
   t0=$(date +%s)
+  if ! "$MEMGATE" --min 3072 --wait 1200 --what "$t" >"$OUT/logs/$t.log" 2>&1; then echo "$t 97 0" >>"$OUT/.results"; return; fi
   local ok_env=0; [ "$t" = lan_update_test ] && ok_env=1  # (godot-test exits 1 on any SCRIPT ERROR unless told)
   GODOT_TEST_ERRORS_OK=$ok_env DUO_PORT=$((20000 + RANDOM % 10000)) timeout 1800 godot-test --headless --path . $how >"$OUT/logs/$t.log" 2>&1
   code=$?
   echo "$t $code $(( $(date +%s) - t0 ))" >>"$OUT/.results"
 }
-export -f run_one; export OUT
+export -f run_one; export OUT MEMGATE
 rm -f "$OUT/.results"
 T0=$(date +%s)
 [ ${#TESTS[@]} -gt 0 ] && printf '%s\n' "${TESTS[@]}" | xargs -P 2 -I{} bash -c 'run_one {}'
@@ -41,8 +48,10 @@ T0=$(date +%s)
 # rollback, a machine leaving mid-transfer) had no automatic run at all (2026-11-26); "lan_update_multi" in the json.
 if [ $# -eq 0 ] || printf '%s\n' "$@" | grep -qx lan_update_multi; then
   t0=$(date +%s)
-  DUO_PORT=$((20000 + RANDOM % 10000)) timeout 1500 tools/lan-update-test >"$OUT/logs/lan_update_multi.log" 2>&1
-  echo "lan_update_multi $? $(( $(date +%s) - t0 ))" >>"$OUT/.results"
+  if "$MEMGATE" --min 3072 --wait 1200 --what lan_update_multi >"$OUT/logs/lan_update_multi.log" 2>&1; then
+    DUO_PORT=$((20000 + RANDOM % 10000)) timeout 1500 tools/lan-update-test >>"$OUT/logs/lan_update_multi.log" 2>&1
+    echo "lan_update_multi $? $(( $(date +%s) - t0 ))" >>"$OUT/.results"
+  else echo "lan_update_multi 97 0" >>"$OUT/.results"; fi
 fi
 # The standalone games (~/GodotProjects/<game>/tests/run.sh, e.g. Sheepdog Scramble, Sprout Hop) get their FULL run here
 # too (no GEN_QUICK): landings run them quick, and nothing else ran the full sweeps (2026-11-26: Sheepdog's full field
@@ -56,7 +65,8 @@ for rs in ~/GodotProjects/*/tests/run.sh; do
   mkdir -p "$snap"
   rsync -a --delete --exclude .git --exclude .godot "$(dirname "$(dirname "$rs")")"/ "$snap"/
   t0=$(date +%s)
-  (cd "$snap" && timeout 5400 sh tests/run.sh) >"$OUT/logs/$t.log" 2>&1
+  if ! "$MEMGATE" --min 3072 --wait 1200 --what "$t" >"$OUT/logs/$t.log" 2>&1; then echo "$t 97 0" >>"$OUT/.results"; continue; fi
+  (cd "$snap" && timeout 5400 sh tests/run.sh) >>"$OUT/logs/$t.log" 2>&1
   echo "$t $? $(( $(date +%s) - t0 ))" >>"$OUT/.results"
 done
 # A run of named tests (dev.nightly(["x"])) writes partial.json: only a whole sweep is "the nightly" dev.debt reads.
@@ -81,6 +91,8 @@ for line in open(os.path.join(out, ".results")):
         verdict = [l for l in lines if re.search(r"passed|FAIL", l)]
         if not ok:  # name the failing step and check (11-30 the tail was "quit-game passed / hot-reload passed / FAILED")
             verdict = [l for l in lines if re.search(r"FAIL", l)] or verdict
+    if code == "97":  # mem-gate gave up: not a test failure, but never hidden
+        ok, verdict = False, [l for l in lines if "mem-gate" in l][-1:] or ["SKIPPED: not enough memory (mem-gate)"]
     tail = verdict[-3:] if ok or not t.startswith("standalone_") else list(dict.fromkeys(verdict))[:4]
     tests[t] = {"pass": ok, "secs": int(s), "code": int(code), "tail": "\n".join(tail)[:600]}
 res = {"date": datetime.datetime.now().isoformat(timespec="minutes"), "commit": commit, "secs": secs, "tests": tests}
