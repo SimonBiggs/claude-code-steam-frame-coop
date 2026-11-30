@@ -1,0 +1,232 @@
+#!/bin/bash
+# retroarch-save-backup: rolling backups of every machine's RetroArch saves (battery .srm + save states), kept on the
+# Steam Machine. Sibling of stardew-save-backup; both use save-backup-lib.sh (snapshot / prune / list / put back).
+#
+#   retroarch-save-backup [--if-due MIN] [MACHINE...]   snapshot (default: tv + every Deck in ~/.config/duo-arena/decks)
+#   retroarch-save-backup --list [MACHINE]              snapshots + the save files in the newest one
+#   retroarch-save-backup restore MACHINE FILE [SNAPSHOT|latest] [LOC] [TARGET_LOC]
+#                     put one save file back on a machine, from the Steam Machine (nobody touches the device). FILE =
+#                     its path in the snapshot, its file name, or a unique part of it ("Minish Cap (USA).srm").
+#                     Refuses while RetroArch runs there, snapshots that machine first, moves the current file aside
+#                     to ~/.cache/retroarch-restore-aside/ on it (never deletes). From a cloud-<id> snapshot it goes
+#                     to the machine's live saves/states folder (TARGET_LOC if it has several).
+#   retroarch-save-backup --ack                         blanking warnings seen: hide the current ones from dev.debt
+#   retroarch-save-backup --debt                        dev.debt lines "kind|what|fix" (exit 0)
+#   retroarch-save-backup --self-test                   fixtures: snapshot / unchanged / links / blanking / restore
+#
+# Where: ~/Backups/retroarch-saves/<machine>/<loc>/<YYYY-MM-DD_HHMMSS>/. locs (whatever exists on that machine):
+#   steam-saves, steam-states    Steam RetroArch (app 1118310), folders from its retroarch.cfg (":/saves" = install
+#                                dir); "steam-2-*" for a second Steam library
+#   flatpak-saves, flatpak-states   org.libretro.RetroArch (~/.var/app/.../config/retroarch, e.g. samuel-deck)
+#   native-saves, native-states     ~/.config/retroarch (distro RetroArch)
+#   emudeck-saves, emudeck-states   ~/Emulation/saves/retroarch (only when not the same folder as one above)
+#   proton-<appid>-saves/-states    a Windows RetroArch inside a Proton prefix (its retroarch.cfg found there)
+#   cloud-<steam account id>        Steam Cloud's local copy userdata/<id>/1118310/ac (per account: on a machine with
+#                                   several accounts this holds the other accounts' saves; it also lags the live
+#                                   one, which is how the 11-23 Minish Cap save came back)
+# Saves kept next to the ROMs (savefiles_in_content_dir / an empty save folder) can't be found here: that is a WARN
+# line in the run and in dev.debt, never silently skipped.
+# Blanking: after each new snapshot every .srm/.sav/.state that is now 0 bytes, all 0x00/0xFF, (battery saves) lost
+# over half its meaningful bytes (11-23: ~360 -> ~130), or vanished, is written to <machine>/.blank-warnings and shown
+# by dev.debt (14 days, until --ack). Nothing is ever restored by itself.
+# It only READS saves on the devices and never changes RetroArch or Steam Cloud settings; `restore` is the one
+# command that writes a save, and only when asked.
+# History: 2026-11-30, after the 11-23 Minish Cap blanking (rescued only from Steam Cloud's lagging copy).
+BK=${RETROARCH_BK:-$HOME/Backups/retroarch-saves}
+KEEP=${KEEP:-30}
+LOG=${LOG:-$HOME/.cache/retroarch-save-backup.log}
+SB_NAME=retroarch-save-backup SB_WHAT=RetroArch
+. "$(dirname "$(realpath "$0")")/save-backup-lib.sh" || { echo "retroarch-save-backup: save-backup-lib.sh missing next to it"; exit 1; }
+WARN_DAYS=14
+
+probe() {
+  [ -n "$RSB_FAKE_PROBE" ] && { cat "$RSB_FAKE_PROBE"; return; }   # self-test only
+  { gamecheck_src; cat <<'EOF'
+seen=""
+emit() { [ -d "$2" ] || return 0; local r; r=$(realpath "$2"); case " $seen " in *" $r "*) return 0 ;; esac; seen="$seen $r"; printf '%s\t%s\n' "$1" "$2"; }
+warn() { printf 'WARN\t%s\n' "$*"; }
+# a retroarch.cfg *_directory value -> a folder. ":/x" or ":\x" = RetroArch's own folder, "~/x" = home.
+# Empty / "default" = next to the ROM, which we can't find: prints nothing.
+radir() {
+  local v; v=$(sed -n "s/^$2 = \"\(.*\)\"\r\{0,1\}$/\1/p" "$1" | tail -1)
+  case "$v" in ""|default) ;; ":/"*|":\\"*) printf '%s/%s' "$3" "$(printf '%s' "${v#:?}" | tr '\\' '/')" ;;
+    "~/"*) printf '%s/%s' "$HOME" "${v#\~/}" ;; /*) printf '%s' "$v" ;; [A-Za-z]:*) printf 'WIN:%s' "$v" ;; *) printf '%s/%s' "$3" "$v" ;; esac
+}
+# check_cfg NAME BASE: the saves + states folders of the RetroArch whose retroarch.cfg is in BASE
+check_cfg() {
+  local name="$1" base="$2" cfg="$2/retroarch.cfg" kind key sub inkey d
+  for kind in saves states; do
+    if [ $kind = saves ]; then key=savefile_directory inkey=savefiles_in_content_dir; else key=savestate_directory inkey=savestates_in_content_dir; fi
+    if [ ! -f "$cfg" ]; then emit "$name-$kind" "$base/$kind"; continue; fi
+    grep -q "^$inkey = \"true\"" "$cfg" && { warn "$name RetroArch keeps $kind next to the ROMs ($inkey) - those are NOT backed up"; continue; }
+    d=$(radir "$cfg" $key "$base")
+    case "$d" in "") warn "$name RetroArch has no $key (= next to the ROMs) - those $kind are NOT backed up" ;;
+      WIN:*) warn "$name RetroArch $key is a Windows path ${d#WIN:} - NOT backed up" ;;
+      *) [ -d "$d" ] && emit "$name-$kind" "$d" ;; esac
+  done
+}
+libs=$(grep -o '"path"[[:space:]]*"[^"]*"' ~/.local/share/Steam/steamapps/libraryfolders.vdf 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/')
+n=1; lseen=""
+for lib in $HOME/.local/share/Steam $libs; do
+  [ -d "$lib/steamapps" ] || continue
+  r=$(realpath "$lib"); case " $lseen " in *" $r "*) continue ;; esac; lseen="$lseen $r"
+  if [ -d "$lib/steamapps/common/RetroArch" ]; then
+    if [ $n = 1 ]; then check_cfg steam "$lib/steamapps/common/RetroArch"; else check_cfg "steam-$n" "$lib/steamapps/common/RetroArch"; fi; n=$((n + 1))
+  fi
+  # a Windows RetroArch inside any Proton prefix
+  for c in $(find "$lib/steamapps/compatdata" -mindepth 1 -maxdepth 1 -type d 2>/dev/null); do
+    [ -d "$c/pfx/drive_c" ] || continue
+    find "$c/pfx/drive_c" -maxdepth 5 -iname retroarch.cfg ! -path '*/windows/*' 2>/dev/null | while read -r f; do check_cfg "proton-${c##*/}" "$(dirname "$f")"; done
+  done
+done
+[ -d ~/.var/app/org.libretro.RetroArch/config/retroarch ] && check_cfg flatpak ~/.var/app/org.libretro.RetroArch/config/retroarch
+[ -d ~/.config/retroarch ] && check_cfg native ~/.config/retroarch
+[ -d ~/Emulation/saves/retroarch ] && { emit emudeck-saves ~/Emulation/saves/retroarch/saves; emit emudeck-states ~/Emulation/saves/retroarch/states; }
+for a in ~/.local/share/Steam/userdata/*/1118310/ac; do
+  [ -n "$(find "$a" -type f -print -quit 2>/dev/null)" ] || continue
+  id=${a%/1118310/ac}; emit "cloud-${id##*/}" "$a"
+done
+g=""; type deck_game >/dev/null 2>&1 && g=$(deck_game | grep -i -E 'retroarch|AppId=1118310( |$)')
+[ -n "$g" ] || g=$(pgrep -a -i -x 'retroarch|retroarch\.exe')
+[ -n "$g" ] && echo RUNNING=1 || echo RUNNING=0
+EOF
+  } | on "$1"
+}
+
+is_save() { case "$1" in *.png|*.vdf) return 1 ;; *.srm|*.sav|*.state|*.state[0-9]*|*.state.auto) return 0 ;; esac; return 1; }
+is_battery() { case "$1" in *.srm|*.sav) return 0 ;; esac; return 1; }
+meaningful() { tr -d '\000\377' < "$1" | wc -c; }   # bytes that are not 0x00 / 0xFF
+
+# blank_check PREV NEW: "rel<TAB>reason" per save file that looks blanked in NEW compared with PREV
+blank_check() {
+  local prev="$1" new="$2" f rel n ps ns pb nb
+  [ -d "$prev" ] && [ -d "$new" ] || return 0
+  while IFS= read -r -d '' f; do
+    rel=${f#"$prev"/}; is_save "$rel" || continue; n="$new/$rel"
+    if [ ! -e "$n" ]; then is_battery "$rel" && printf '%s\tvanished (was %s bytes)\n' "$rel" "$(stat -c %s "$f")"; continue; fi
+    [ "$(stat -c %i "$f")" = "$(stat -c %i "$n")" ] && continue          # hard link = unchanged
+    ps=$(stat -c %s "$f"); ns=$(stat -c %s "$n")
+    if [ "$ns" = 0 ]; then [ "$ps" -gt 0 ] && printf '%s\tnow 0 bytes (was %s)\n' "$rel" "$ps"; continue; fi
+    pb=$(meaningful "$f"); nb=$(meaningful "$n")
+    if [ "$nb" = 0 ]; then [ "$pb" -gt 0 ] && printf '%s\tnow all zeros (%s bytes; was %s meaningful bytes)\n' "$rel" "$ns" "$pb"
+    elif is_battery "$rel" && [ "$pb" -ge 64 ] && [ $((nb * 2)) -lt "$pb" ]; then printf '%s\tmostly blank now (%s meaningful bytes, was %s)\n' "$rel" "$nb" "$pb"; fi
+  done < <(find "$prev" -type f -print0)
+}
+
+sb_after_snapshot() {   # MACHINE LOC PREV NEW
+  local rel why
+  [ -n "$3" ] || return 0
+  while IFS=$'\t' read -r rel why; do
+    [ -n "$rel" ] || continue
+    printf '%s|%s|%s|%s|%s|%s\n' "$(date +%s)" "$2" "$rel" "$(basename "$3")" "$(basename "$4")" "$why" >> "$BK/$1/.blank-warnings"
+    echo "$1/$2: WARNING $rel looks BLANKED: $why - the good copy is snapshot $(basename "$3") (not restored by itself)"
+  done < <(blank_check "$3" "$4")
+}
+sb_summary() { echo "$(find "$1" -type f -name '*.srm' | wc -l) .srm, $(find "$1" -type f -name '*.state*' ! -name '*.png' | wc -l) states"; }
+sb_list_items() { find "$1/" -type f \( -name '*.srm' -o -name '*.sav' -o -name '*.state*' \) ! -name '*.png' -printf '%P  (%s bytes)\n' 2>/dev/null | sort | head -40; }
+
+case "$1" in
+--self-test)
+  T=$(mktemp -d); trap 'chmod -R u+w "$T"; rm -rf "$T"' EXIT; fail=0
+  ok() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+  BK="$T/bk"; S="$T/src"; mkdir -p "$S/mGBA" "$S/Mupen"
+  head -c 8192 /dev/urandom > "$S/mGBA/Zelda.srm"; head -c 4096 /dev/urandom > "$S/Mupen/Oot.srm"; echo png > "$S/mGBA/Zelda.state.png"
+  head -c 2000 /dev/urandom > "$S/mGBA/Zelda.state"; head -c 512 /dev/zero > "$S/mGBA/Empty.srm"
+  snapshot_one tv steam-saves "$S" >/dev/null; s1=$(readlink "$T/bk/tv/steam-saves/latest")
+  ok "first snapshot" '[ -n "$s1" ] && cmp -s "$S/mGBA/Zelda.srm" "$T/bk/tv/steam-saves/$s1/mGBA/Zelda.srm"'
+  ok "snapshot files are read-only" '[ ! -w "$T/bk/tv/steam-saves/$s1/mGBA/Zelda.srm" ]'
+  ok "unchanged -> no new snapshot" 'snapshot_one tv steam-saves "$S" | grep -q unchanged && [ $(ls -d "$T"/bk/tv/steam-saves/20* | wc -l) = 1 ]'
+  # blanking: Zelda.srm -> all zeros, Oot.srm -> mostly blank, the state -> 0 bytes, a still-empty save stays quiet
+  sleep 1.1; head -c 8192 /dev/zero > "$S/mGBA/Zelda.srm"; { head -c 1000 /dev/urandom; head -c 3096 /dev/zero; } > "$S/Mupen/Oot.srm"; : > "$S/mGBA/Zelda.state"
+  out=$(snapshot_one tv steam-saves "$S"); s2=$(readlink "$T/bk/tv/steam-saves/latest")
+  ok "change -> new snapshot" '[ "$s2" != "$s1" ]'
+  ok "unchanged files are hard links" '[ "$(stat -c %i "$T/bk/tv/steam-saves/$s1/mGBA/Empty.srm")" = "$(stat -c %i "$T/bk/tv/steam-saves/$s2/mGBA/Empty.srm")" ]'
+  ok "all-zero .srm is warned" 'grep -q "mGBA/Zelda.srm|$s1|$s2|now all zeros" "$T/bk/tv/.blank-warnings"'
+  ok "mostly blank .srm is warned" 'grep -q "Mupen/Oot.srm|.*mostly blank" "$T/bk/tv/.blank-warnings"'
+  ok "0-byte state is warned" 'grep -q "mGBA/Zelda.state|.*now 0 bytes" "$T/bk/tv/.blank-warnings"'
+  ok "png / always-empty save not warned" '! grep -q -e "png|" -e "Empty.srm" "$T/bk/tv/.blank-warnings"'
+  ok "the run says so" 'echo "$out" | grep -q "WARNING mGBA/Zelda.srm looks BLANKED"'
+  ok "source untouched" '[ -w "$S/mGBA/Zelda.srm" ]'
+  sleep 1.1; rm "$S/Mupen/Oot.srm"; snapshot_one tv steam-saves "$S" >/dev/null
+  ok "vanished .srm is warned" 'grep -q "Mupen/Oot.srm|.*vanished" "$T/bk/tv/.blank-warnings"'
+  ok "--debt shows the warnings" '[ $(RETROARCH_BK="$T/bk" DECKS_FILE=/dev/null "$0" --debt | grep -c "^retroarch-save|") = 4 ]'
+  RETROARCH_BK="$T/bk" "$0" --ack >/dev/null
+  ok "--ack hides them" '! RETROARCH_BK="$T/bk" DECKS_FILE=/dev/null "$0" --debt | grep -q "^retroarch-save|"'
+  for i in 1 2 3; do sleep 1.1; echo $i >> "$S/mGBA/Empty.srm"; KEEP=2 snapshot_one tv steam-saves "$S" >/dev/null; done
+  ok "prune keeps the newest KEEP" '[ $(ls -d "$T"/bk/tv/steam-saves/20* | wc -l) = 2 ]'
+  # restore against a fake machine: live saves folder + a cloud copy; HOME -> temp for the aside folder
+  L="$T/live"; C="$T/cloud"; mkdir -p "$L/mGBA" "$C/GameInstall/saves/mGBA"; echo broken > "$L/mGBA/Zelda.srm"
+  head -c 8192 /dev/urandom > "$C/GameInstall/saves/mGBA/Zelda.srm"
+  printf 'steam-saves\t%s\ncloud-123\t%s\nRUNNING=0\n' "$L" "$C" > "$T/probe"
+  RSB_FAKE_PROBE="$T/probe" BK="$T/bk2" backup_machine tv >/dev/null
+  E="HOME=$T RSB_FAKE_PROBE=$T/probe RETROARCH_BK=$T/bk2 LOG=$T/log"
+  ok "ambiguous FILE -> asks for LOC" '! env $E "$0" restore tv Zelda.srm >/dev/null 2>&1'
+  env $E "$0" restore tv "Zelda.srm" latest cloud-123 >"$T/r.out" 2>&1
+  ok "restore from cloud copy -> live saves folder" 'cmp -s "$L/mGBA/Zelda.srm" "$C/GameInstall/saves/mGBA/Zelda.srm" && [ -w "$L/mGBA/Zelda.srm" ]'
+  ok "restore keeps the replaced file aside" 'grep -q broken "$T"/.cache/retroarch-restore-aside/Zelda.srm-*'
+  ok "restore snapshots first (broken file is in a snapshot)" 'grep -rlq broken "$T/bk2/tv/steam-saves/"'
+  ok "cloud folder untouched" '[ $(find "$C" -type f | wc -l) = 1 ]'
+  printf 'steam-saves\t%s\nRUNNING=1\n' "$L" > "$T/probe"
+  ok "restore refuses while RetroArch runs" '! env $E "$0" restore tv Zelda.srm latest steam-saves >/dev/null 2>&1'
+  # probe: retroarch.cfg folders (":/" relative, "~/" home), content-dir -> WARN, Steam cloud copy
+  H="$T/home"; RA="$H/.local/share/Steam/steamapps/common/RetroArch"; mkdir -p "$RA/saves" "$H/my/states" "$H/.config/retroarch/s" "$H/.local/share/Steam/userdata/42/1118310/ac/GameInstall"
+  printf 'savefile_directory = ":/saves"\nsavestate_directory = "~/my/states"\n' > "$RA/retroarch.cfg"; touch "$H/.local/share/Steam/userdata/42/1118310/ac/GameInstall/x.srm"
+  printf 'savefile_directory = "%s"\nsavefiles_in_content_dir = "true"\nsavestate_directory = ""\n' "$H/.config/retroarch/s" > "$H/.config/retroarch/retroarch.cfg"
+  pr=$(HOME="$H" probe tv)
+  ok "probe: steam saves via :/" 'echo "$pr" | grep -qx "steam-saves	$RA/saves"'
+  ok "probe: steam states via ~/" 'echo "$pr" | grep -qx "steam-states	$H/my/states"'
+  ok "probe: cloud copy" 'echo "$pr" | grep -qx "cloud-42	$H/.local/share/Steam/userdata/42/1118310/ac"'
+  ok "probe: ROM-folder saves -> WARN, not skipped silently" '[ $(echo "$pr" | grep -c "^WARN	native RetroArch") = 2 ]'
+  ok "probe: RUNNING line" 'echo "$pr" | grep -q "^RUNNING=[01]$"'
+  [ $fail = 0 ] && echo "retroarch-save-backup self-test: PASS" || echo "retroarch-save-backup self-test: FAIL"
+  exit $fail ;;
+--list) list_snapshots "${@:2}"; exit 0 ;;
+--ack) date +%s > "$BK/.ack"; echo "blanking warnings up to now hidden from dev.debt (they stay in $BK/*/.blank-warnings)"; exit 0 ;;
+--debt)
+  last_check_debt retroarch-backup retroarch-save-backup RetroArch
+  now=$(date +%s); ack=$(cat "$BK/.ack" 2>/dev/null || echo 0)
+  for m in $(machines; ls "$BK" 2>/dev/null); do echo "$m"; done | sort -u | while read -r m; do
+    [ -d "$BK/$m" ] || continue
+    [ -s "$BK/$m/.probe-warnings" ] && while read -r w; do echo "retroarch-backup|$m: $w|ask Simon (never change RetroArch settings by yourself)"; done < "$BK/$m/.probe-warnings"
+    [ -f "$BK/$m/.blank-warnings" ] && while IFS='|' read -r t loc rel prev new why; do
+      [ "$t" -gt "$ack" ] && [ $(( (now - t) / 86400 )) -lt $WARN_DAYS ] || continue
+      echo "retroarch-save|$m/$loc: $rel looks BLANKED in snapshot $new: $why (good copy: snapshot $prev)|never auto-restore: tell Simon; if he wants it back: retroarch-save-backup restore $m '$rel' $prev $loc ; seen and fine: retroarch-save-backup --ack"
+    done < "$BK/$m/.blank-warnings"
+  done
+  [ -x ~/.local/bin/retroarch-save-backup ] && grep -q retroarch-save-backup ~/.local/bin/duo-catch-up || echo "retroarch-backup|retroarch-save-backup is not run by duo-catch-up|install tools/retroarch-save-backup + tools/save-backup-lib.sh + tools/duo-catch-up to ~/.local/bin"
+  exit 0 ;;
+restore)
+  m="$2"; file="$3"; snap="${4:-latest}"; want_loc="$5"; target="$6"
+  [ -n "$m" ] && [ -n "$file" ] || { echo "usage: $0 restore MACHINE FILE [SNAPSHOT|latest] [LOC] [TARGET_LOC]"; exit 2; }
+  hits=()
+  for d in "$BK/$m"/*/; do d=${d%/}; l=$(basename "$d"); [ -z "$want_loc" ] || [ "$l" = "$want_loc" ] || continue
+    [ -d "$d/$snap" ] || continue; base=$(readlink -f "$d/$snap")
+    if [ -f "$base/$file" ]; then hits+=("$l|$file"); continue; fi
+    while IFS= read -r -d '' f; do r=${f#"$base"/}; case "$r" in *.png|*.vdf) continue ;; esac
+      if [ "$(basename "$r")" = "$file" ] || [[ "${r,,}" == *"${file,,}"* ]]; then hits+=("$l|$r"); fi
+    done < <(find "$base" -type f -print0)
+  done
+  [ ${#hits[@]} = 1 ] || { echo "'$file' in snapshot $snap of $m: ${#hits[@]} matches - name the LOC or a longer FILE:"; printf '  %s\n' "${hits[@]/|/  }"; exit 2; }
+  loc=${hits[0]%%|*}; rel=${hits[0]#*|}; from="$(readlink -f "$BK/$m/$loc/$snap")/$rel"
+  p=$(probe "$m") || { echo "$m offline"; exit 1; }
+  echo "$p" | grep -q '^RUNNING=1' && { echo "RetroArch is running on $m - not restoring now (never close a running game)"; exit 1; }
+  # where it goes: the same folder; from a cloud-<id> copy (never written to: it is Steam's) the live saves/states folder
+  trel=$rel
+  if [ -n "$target" ]; then tl=$target
+  elif [ "${loc#cloud-}" = "$loc" ]; then tl=$loc
+  else
+    case "$rel" in GameInstall/saves/*) kind=saves; trel=${rel#GameInstall/saves/} ;; GameInstall/states/*) kind=states; trel=${rel#GameInstall/states/} ;;
+      *) echo "$rel is not under GameInstall/saves or GameInstall/states - name TARGET_LOC"; exit 2 ;; esac
+    tls=$(echo "$p" | cut -f1 | grep -E "^[a-z0-9-]+-$kind\$"); [ "$(echo "$tls" | grep -c .)" = 1 ] || { echo "$m has $kind folders: $(echo $tls) - name TARGET_LOC"; exit 2; }; tl=$tls
+  fi
+  [ -n "$target" ] && [ "${loc#cloud-}" != "$loc" ] && trel=${rel#GameInstall/saves/} && trel=${trel#GameInstall/states/}
+  [ "${tl#cloud-}" = "$tl" ] || { echo "never restoring into Steam Cloud's own folder ($tl) - pick a live saves/states loc"; exit 2; }
+  path=$(echo "$p" | awk -F'\t' -v l="$tl" '$1 == l {print $2}')
+  [ -n "$path" ] || { echo "$m has no $tl folder"; exit 1; }
+  say "restore: snapshotting $m first"; backup_machine "$m" RetroArch | tee -a "$LOG"
+  put_back "$m" "$from" "$path/$trel" .cache/retroarch-restore-aside || exit 1
+  say "restored $trel on $m ($tl) from $from"
+  echo "Steam Cloud may still hold an older copy: if Steam asks about a RetroArch cloud conflict on $m, pick the LOCAL copy."; exit 0 ;;
+esac
+
+run_backups "$@"

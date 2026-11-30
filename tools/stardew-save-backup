@@ -23,23 +23,14 @@
 BK=${STARDEW_BK:-$HOME/Backups/stardew-saves}
 KEEP=${KEEP:-30}
 LOG=${LOG:-$HOME/.cache/stardew-save-backup.log}
-DECKS_FILE=~/.config/duo-arena/decks
-GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
-RSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5)
-mkdir -p "$BK" ~/.cache
-say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
-
-# on MACHINE run stdin as a bash script ("tv" = here)
-on() { local m="$1"; shift; if [ "$m" = tv ]; then bash -s -- "$@"; else "${SSH[@]}" "$m" "bash -s -- $(printf '%q ' "$@")"; fi; }
-# rsync source/target spelling for a path on MACHINE
-rpath() { if [ "$1" = tv ]; then printf '%s' "$2"; else printf '%s:%s' "$1" "$2"; fi; }
+SB_NAME=stardew-save-backup SB_WHAT=Stardew
+. "$(dirname "$(realpath "$0")")/save-backup-lib.sh" || { echo "stardew-save-backup: save-backup-lib.sh missing next to it"; exit 1; }
 
 # Prints "loc<TAB>path" per Saves folder on the machine, then RUNNING=0|1 (Stardew running: deck-game-check's rule,
 # plus any SMAPI / Windows Stardew process).
 probe() {
   [ -n "$SSB_FAKE_PROBE" ] && { cat "$SSB_FAKE_PROBE"; return; }   # self-test only
-  { [ -r "$GAMECHECK" ] && cat "$GAMECHECK"; cat <<'EOF'
+  { gamecheck_src; cat <<'EOF'
 n=1
 libs=$(grep -o '"path"[[:space:]]*"[^"]*"' ~/.local/share/Steam/steamapps/libraryfolders.vdf 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/')
 [ -d ~/.config/StardewValley/Saves ] && printf 'native\t%s\n' "$HOME/.config/StardewValley/Saves"
@@ -63,41 +54,8 @@ EOF
   } | on "$1"
 }
 
-# snapshot_one MACHINE LOC SRC_SPEC: new snapshot if SRC differs from LOC/latest. Prints what it did.
-snapshot_one() {
-  local m="$1" loc="$2" src="$3" dir="$BK/$1/$2" ts new changed latest
-  mkdir -p "$dir"
-  latest=$(readlink -f "$dir/latest" 2>/dev/null); [ -d "$latest" ] || latest=
-  if [ -n "$latest" ]; then
-    changed=$(rsync -rtn -i -s --delete -e "$RSH" "$src/" "$latest/" 2>&1) || { echo "$m/$loc: compare failed: ${changed:0:200}"; return 1; }
-    [ -z "$changed" ] && { echo "$m/$loc: unchanged since $(basename "$latest")"; return 0; }
-  fi
-  ts=$(date +%F_%H%M%S); new="$dir/$ts"
-  rm -rf "$new.tmp"
-  rsync -rt -s --chmod=D755,F444 ${latest:+--link-dest="$latest"} -e "$RSH" "$src/" "$new.tmp/" 2>"$dir/.rsync.err" \
-    || { echo "$m/$loc: copy failed: $(head -c 300 "$dir/.rsync.err")"; chmod -R u+w "$new.tmp" 2>/dev/null; rm -rf "$new.tmp"; return 1; }
-  # verify: the copy must equal the source now (a save written during the copy -> try again next run)
-  changed=$(rsync -rtn -i -s --delete -e "$RSH" "$src/" "$new.tmp/" 2>&1)
-  if [ -n "$changed" ]; then echo "$m/$loc: saves changed during the copy - discarded, next run tries again"; chmod -R u+w "$new.tmp"; rm -rf "$new.tmp"; return 1; fi
-  mv "$new.tmp" "$new" && ln -sfn "$ts" "$dir/latest"
-  echo "$m/$loc: new snapshot $ts ($(find "$new" -type f ! -name '*.vdf' ! -path '*/JsonAssets/*' -printf '%h\n' | sort -u | wc -l) farms with files, $(du -sh "$new" | cut -f1) of which new: $(find "$new" -type f -links 1 | wc -l) files)"
-  # prune: newest KEEP stay
-  local old; for old in $(ls -1d "$dir"/20??-??-??_?????? 2>/dev/null | sort | head -n -"$KEEP"); do chmod -R u+w "$old"; rm -rf "$old"; echo "$m/$loc: pruned $(basename "$old")"; done
-}
-
-backup_machine() {
-  local m="$1" p st=ok any=0 out
-  p=$(probe "$m" 2>/dev/null) || { echo "$m: offline - next run"; return 1; }
-  if echo "$p" | grep -q '^RUNNING=1'; then echo "$m: Stardew is running - backed up after it closes"; return 1; fi
-  while IFS=$'\t' read -r loc path; do
-    [ -n "$path" ] || continue; any=1
-    out=$(snapshot_one "$m" "$loc" "$(rpath "$m" "$path")") || st=fail
-    echo "$out"
-  done < <(echo "$p" | grep -v '^RUNNING=')
-  mkdir -p "$BK/$m"
-  if [ $any = 0 ]; then echo "none $(date +%s)" > "$BK/$m/.last-check"; echo "$m: no Stardew saves on this machine"
-  elif [ $st = ok ]; then echo "ok $(date +%s)" > "$BK/$m/.last-check"; else return 1; fi
-}
+sb_summary() { echo "$(find "$1" -type f ! -name '*.vdf' ! -path '*/JsonAssets/*' -printf '%h\n' | sort -u | wc -l) farms with files"; }
+sb_list_items() { echo "farms in newest: $(ls "$1/" 2>/dev/null | grep -v '\.vdf$' | paste -sd' ' -)"; }
 
 # save_health SNAPSHOT_DIR: one line per farm that looks broken (main file missing / empty / not ending in </SaveGame>).
 # A farm folder with no files at all is not broken: Steam empties other accounts' folders (their copy is cloud-<id>).
@@ -110,8 +68,6 @@ save_health() {
     elif ! tail -c 64 "$f" | tr -d '\r\n\t ' | grep -q '</SaveGame>$'; then echo "$(basename "$s"): main save file does not end in </SaveGame> (cut short?)"; fi
   done < <(find "$1" -mindepth 1 -type d -name '*_[0-9]*' ! -path '*/JsonAssets*' | sort)
 }
-
-machines() { if [ $# -gt 0 ]; then printf '%s\n' "$@"; else echo tv; grep -v '^\s*\(#\|$\)' "$DECKS_FILE" 2>/dev/null; fi; }
 
 case "$1" in
 --self-test)
@@ -145,19 +101,10 @@ case "$1" in
   [ $fail = 0 ] && echo "stardew-save-backup self-test: PASS" || echo "stardew-save-backup self-test: FAIL"
   exit $fail ;;
 --list)
-  for m in $(machines "${@:2}"); do
-    for d in "$BK/$m"/*/; do [ -d "$d" ] || continue
-      echo "== $m/$(basename "$d"): $(ls -1d "$d"20* 2>/dev/null | wc -l) snapshots, newest $(readlink "$d/latest")"
-      ls -1d "$d"20* 2>/dev/null | tail -5 | sed 's|.*/|   |'
-      echo "   farms in newest: $(ls "$d/latest/" 2>/dev/null | grep -v '\.vdf$' | paste -sd' ' -)"
-    done
-  done; exit 0 ;;
+  list_snapshots "${@:2}"; exit 0 ;;
 --debt)
-  now=$(date +%s)
+  last_check_debt stardew-backup stardew-save-backup Stardew
   for m in $(machines); do
-    lc=$(cat "$BK/$m/.last-check" 2>/dev/null)
-    if [ -z "$lc" ]; then echo "stardew-backup|$m: its Stardew saves have never been backed up (offline every time so far?)|stardew-save-backup $m (duo-catch-up retries hourly)"
-    elif [ "${lc%% *}" = ok ] && [ $(( (now - ${lc##* }) / 86400 )) -ge 3 ]; then echo "stardew-backup|$m: Stardew saves last backed up $(( (now - ${lc##* }) / 86400 )) days ago|is $m online? stardew-save-backup $m"; fi
     for d in "$BK/$m"/*/latest; do [ -d "$d" ] || continue
       save_health "$d" | while read -r l; do echo "stardew-save|$m/$(basename "$(dirname "$d")") $(readlink "$d"): $l|look at it, don't change it: ask Simon (older snapshots: stardew-save-backup --list $m)"; done
     done
@@ -178,23 +125,10 @@ restore)
   else tls=$(echo "$p" | cut -f1 | grep -E '^(native|proton)'); [ "$(echo "$tls" | wc -l)" = 1 ] || { echo "$m has Saves folders: $(echo $tls) - name TARGET_LOC"; exit 2; }; tl=$tls; fi
   path=$(echo "$p" | awk -F'\t' -v l="$tl" '$1 == l {print $2}')
   [ -n "$path" ] && [ "${tl#cloud-}" = "$tl" ] || { echo "$m has no $tl Saves folder"; exit 1; }
-  say "restore: snapshotting $m first"; backup_machine "$m" | tee -a "$LOG"
-  ts=$(date +%F_%H%M%S)
-  on "$m" "$path" "$save" "$ts" <<'EOF' || { echo "could not move the current folder aside"; exit 1; }
-[ -d "$1/$2" ] || exit 0
-mkdir -p ~/.cache/stardew-restore-aside && mv "$1/$2" ~/.cache/stardew-restore-aside/"$2-$3" && echo "old folder kept at ~/.cache/stardew-restore-aside/$2-$3"
-EOF
-  rsync -rt -s --chmod=Du+rwx,Fu+rw -e "$RSH" "$from/" "$(rpath "$m" "$path/$save")/" || { echo "copy failed"; exit 1; }
+  say "restore: snapshotting $m first"; backup_machine "$m" Stardew | tee -a "$LOG"
+  put_back "$m" "$from" "$path/$save" .cache/stardew-restore-aside || exit 1
   say "restored $save on $m ($tl) from $from"
   echo "If Steam Cloud offers a choice for Stardew on $m, pick the local copy. On a machine with several Steam accounts, log in as the farm's owner first."; exit 0 ;;
 esac
 
-if [ "$1" = --if-due ]; then
-  st=~/.cache/stardew-save-backup.stamp
-  [ -n "$(find "$st" -mmin -"$2" 2>/dev/null)" ] && exit 0
-  touch "$st"; shift 2
-fi
-exec 9>~/.cache/stardew-save-backup.lock; flock -n 9 || { echo "another stardew-save-backup is running"; exit 0; }
-rc=0
-for m in $(machines "$@"); do backup_machine "$m" 2>&1 | while read -r l; do say "$l"; done; [ "${PIPESTATUS[0]}" = 0 ] || rc=1; done
-exit $rc
+run_backups "$@"

@@ -42,6 +42,11 @@ fgs=~/.local/bin/family-games-sync
 # (~/.cache/stardew-health) that repairs the Steam Machine and queues a repair job for a Deck. dev.debt reports both.
 ssb=~/.local/bin/stardew-save-backup
 [ -x "$ssb" ] && { timeout 900 "$ssb" --if-due 60 >/dev/null 2>&1; [ $? = 124 ] && echo "stardew-save-backup TIMED OUT after 900 s (log ~/.cache/stardew-save-backup.log)"; }
+# RetroArch (2026-11-30, after the 11-23 Minish Cap blanking): hourly rolling snapshots of every machine's battery saves
+# + save states + Steam Cloud's local copies in ~/Backups/retroarch-saves (reads only; skips a machine while RetroArch
+# runs there; warns in dev.debt when a save turns blank, never restores by itself). Shares save-backup-lib.sh.
+rsb=~/.local/bin/retroarch-save-backup
+[ -x "$rsb" ] && { timeout 900 "$rsb" --if-due 60 >/dev/null 2>&1; [ $? = 124 ] && echo "retroarch-save-backup TIMED OUT after 900 s (log ~/.cache/retroarch-save-backup.log)"; }
 ssd=~/.local/bin/stardew-smapi-deck
 [ -x "$ssd" ] && { timeout 300 "$ssd" --check-all --if-due 60 >/dev/null 2>&1 || echo "stardew health check failed or timed out (stardew-smapi-deck --check-all)"; }
 exit 0
