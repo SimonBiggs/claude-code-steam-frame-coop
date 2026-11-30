@@ -928,9 +928,7 @@ class Flap:
                    if d in self.state and d in self.prev and self.prev[d] != self.state[d]]
         emit("family-link watch: up: " + (", ".join(up) or "none") + f"; asleep: {len(down)}"
              + (f"; unknown: {', '.join(unknown)}" if unknown else "")
-             + (f"; changed since last watch: {', '.join(changed)}" if changed else "")
-             + (f"; {n} standing alert(s) already shown (not repeated; REMINDER every {REMIND_S // 3600} h)"
-                if (n := len(load_json(ALERT_STATE).get("alerts") or {})) else ""))
+             + (f"; changed since last watch: {', '.join(changed)}" if changed else ""))
 
     def __call__(self, dev, up, why=""):
         if self.state.get(dev) == up:
