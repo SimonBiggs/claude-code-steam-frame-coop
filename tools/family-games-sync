@@ -1,0 +1,117 @@
+#!/bin/bash
+# family-games-sync [--if-due MIN] [--status] [MACHINE...]: our home-made games in every Steam library, with art and a
+# "Family Games" collection, on the TV (local) and every Deck. Run by duo-catch-up (every 2 min, --if-due 15).
+#   machines: "local" (the TV / Steam Machine) and the Decks in ~/.config/duo-arena/decks (default: all)
+# 1. TV: every game in ~/.config/family-games/games.tsv (Title<TAB>project dir) gets ~/Games/<Slug>/{run.sh,
+#    <slug>.desktop, game -> project}. run.sh only starts the game: the project's launch.sh if it has one, else Godot
+#    on the live project folder (hot reload as before). Decks get their games from game-deploy-deck.
+# 2. Art: each game's art/ (rendered by game-art) -> ~/.local/share/game-art/<Slug>/ here and on every Deck.
+#    Living Room Arcade: ~/GodotProjects/duo-arena/art or ~/.local/share/game-art/LivingRoomArcade.
+# 3. steam-library sync on each machine: shortcut + art + collection for every Steam account that is not logged in
+#    right now (files only; Steam is never closed). The logged-in account gets missing shortcuts through
+#    steamos-add-to-steam, only while no game is running; otherwise it waits for the next run.
+#    "Someone is playing" = deck_busy from deck-game-check (the one rule: a game now, or one closed < 10 min ago; an
+#    idle SteamVR or a leftover wineserver is not a game). The old pgrep regex here held off simon-deck 83 runs running.
+# Log: ~/.cache/family-games-sync.log. Offline Decks are simply tried again next time (duo-catch-up runs this every
+# 15 min: that is the queue). Each machine's last answer is kept in ~/.cache/family-games-sync/state/<machine>.
+#   --debt: one line per gap, for dev.debt (read-only): unlisted|DIR  noart|DIR|TITLE
+#           steam|MACHINE|<account line>   (any machine, from its last answer; the logged-in account too)
+#           never|MACHINE                  (a Deck whose Steam library has never been checked)
+set -u
+if [ "${1:-}" = --debt ]; then
+  T=~/.config/family-games/games.tsv
+  for p in ~/GodotProjects/*/project.godot; do
+    d=$(dirname "$p"); b=$(basename "$d")
+    case "$b" in wt-*|*-backup|*-build|smoke-test|play-record|duo-arena*) continue ;; esac
+    grep -qE "GodotProjects/$b(\s|$)" "$T" 2>/dev/null || echo "unlisted|$d"
+  done
+  grep -v '^#' "$T" 2>/dev/null | while IFS=$'\t' read -r t d; do
+    [ -n "$t" ] || continue; d=${d/#\~/$HOME}
+    for a in grid portrait hero logo icon; do [ -f "$d/art/$a.png" ] || { echo "noart|$d|$t"; break; }; done
+  done
+  ~/.local/bin/steam-library status 2>/dev/null | grep -v '(active)' | grep -E 'MISSING|art missing|no art|collection: [0-9]' | sed 's/^ */steam|local|/'
+  ST=~/.cache/family-games-sync/state
+  for m in $(grep -v '^\s*#' ~/.config/duo-arena/decks 2>/dev/null | grep .); do
+    [ -f "$ST/$m" ] || { echo "never|$m"; continue; }
+    # the logged-in account counts here too: its missing shortcuts are exactly what a kid does not see
+    when=$(date -r "$ST/$m" '+%b %d %H:%M')
+    grep -E 'MISSING|art missing|no art|collection: [0-9]' "$ST/$m" | sed "s/^ */steam|$m|/; s/\$/ (as of $when)/"
+  done
+  exit 0
+fi
+LOG=~/.cache/family-games-sync.log; STAMP=~/.cache/family-games-sync.last
+if [ "${1:-}" = --if-due ]; then
+  [ -e "$STAMP" ] && [ $(( $(date +%s) - $(stat -c %Y "$STAMP") )) -lt $(( ${2:-15} * 60 )) ] && exit 0
+  shift 2; exec >>"$LOG" 2>&1; echo "== $(date '+%F %T')"
+fi
+MODE=sync; [ "${1:-}" = --status ] && { MODE=status; shift; }
+touch "$STAMP"
+SL=~/.local/bin/steam-library
+"$SL" --selftest >/dev/null || { echo "⚠ steam-library --selftest failed: nothing touched"; exit 2; }
+machines=("$@"); [ ${#machines[@]} -eq 0 ] && { machines=(local); mapfile -t -O 1 machines < <(grep -v '^\s*#' ~/.config/duo-arena/decks 2>/dev/null | grep .); }
+slug() { echo "$1" | tr -cd '[:alnum:]'; }
+ST=~/.cache/family-games-sync/state; mkdir -p "$ST"
+GC=~/.local/bin/deck-game-check
+
+# --- 1 + 2 on the TV ---
+mkdir -p ~/.local/share/game-art
+while IFS=$'\t' read -r title proj; do
+  [ -z "$title" ] || [ "${title:0:1}" = "#" ] && continue
+  proj=${proj/#\~/$HOME}; S=$(slug "$title"); G=~/Games/$S; dsk=$(echo "$title" | tr '[:upper:] ' '[:lower:]-').desktop
+  [ -f "$proj/project.godot" ] || { echo "⚠ $title: $proj is not a Godot project"; continue; }
+  if [ "$MODE" = sync ]; then
+    mkdir -p "$G"; ln -sfn "$proj" "$G/game"
+    if [ -x "$proj/launch.sh" ]; then start="exec \"$proj/launch.sh\" \"\$@\""
+    else start="exec \"\$HOME/.local/bin/session-env\" \"\$HOME/.local/bin/godot\" --path \"$proj\" \"\$@\""; fi
+    new=$(printf '#!/bin/bash\n# %s on the Steam Machine (family-games-sync): only starts the game on the live project folder.\n%s\n' "$title" "$start")
+    [ "$(cat "$G/run.sh" 2>/dev/null)" = "$new" ] || { echo "$new" > "$G/run.sh"; chmod +x "$G/run.sh"; }
+    icon=applications-games; [ -f "$proj/art/icon.png" ] && icon=$proj/art/icon.png
+    printf '[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nIcon=%s\nTerminal=false\nCategories=Game;\n' "$title" "$G/run.sh" "$icon" > "$G/$dsk"
+  fi
+  [ -f "$proj/art/grid.png" ] && rsync -a --delete --include='*.png' --exclude='*' "$proj/art/" ~/.local/share/game-art/"$S"/
+done < ~/.config/family-games/games.tsv
+for a in ~/GodotProjects/duo-arena/art; do [ -f "$a/grid.png" ] && rsync -a --include='*.png' --exclude='*' "$a/" ~/.local/share/game-art/LivingRoomArcade/; done
+# Arcade VR (TV only, launch-vr.sh): art/vr = game-art ~/GodotProjects/duo-arena "Arcade VR" --out art/vr --collage arcade/thumbs/*.jpg
+for a in ~/GodotProjects/duo-arena/art/vr; do [ -f "$a/grid.png" ] && rsync -a --include='*.png' --exclude='*' "$a/" ~/.local/share/game-art/ArcadeVR/; done
+# Deck-deployed games' art too (game-deploy-deck copies art/ inside the game; this keeps game-art complete everywhere)
+for f in ~/.cache/game-deployed/*.*-deck; do
+  [ -f "$f" ] || continue; p=$(sed -n 2p "$f"); S=$(basename "${f%.*}")
+  [ -f "$p/art/grid.png" ] && rsync -a --delete --include='*.png' --exclude='*' "$p/art/" ~/.local/share/game-art/"$S"/
+done
+
+# --- 3 on every machine ---
+for m in "${machines[@]}"; do
+  if [ "$m" = local ]; then r() { bash -c "$1"; }; busy() { "$GC" --busy; }
+  else
+    ssh -o ConnectTimeout=4 -o BatchMode=yes "$m" true 2>/dev/null || { echo "$m: offline, next time"; continue; }
+    r() { ssh -o BatchMode=yes "$m" "$1"; }
+    busy() { ssh -o BatchMode=yes "$m" bash -s <<BUSY
+$(cat "$GC")
+g=\$(deck_busy); [ -n "\$g" ] && printf '%s\n' "\$g"; exit 0
+BUSY
+    }
+    rsync -a "$SL" "$m:.local/bin/steam-library" 2>/dev/null || { ssh -o BatchMode=yes "$m" 'mkdir -p ~/.local/bin'; rsync -a "$SL" "$m:.local/bin/steam-library"; }
+    rsync -a ~/.local/share/game-art/ "$m:.local/share/game-art/" 2>/dev/null || { ssh -o BatchMode=yes "$m" 'mkdir -p ~/.local/share/game-art'; rsync -a ~/.local/share/game-art/ "$m:.local/share/game-art/"; }
+  fi
+  out=$(r "~/.local/bin/steam-library $MODE" 2>&1); echo "## $m"; echo "$out"
+  echo "$out" > "$ST/$m"
+  [ "$MODE" = sync ] || continue
+  # the logged-in account: add missing shortcuts the way Steam itself does, only while nothing is being played
+  if echo "$out" | grep -q 'MISSING (wait-active)'; then
+    g=$(busy 2>/dev/null | head -1)
+    if [ -n "$g" ]; then echo "$m: someone is playing (${g:0:100}): the logged-in account's shortcuts wait"; continue; fi
+    titles=$(echo "$out" | grep '(active)' | grep -o '[^:;]*: MISSING (wait-active)' | sed 's/: MISSING.*//; s/^ *//')
+    while read -r t; do
+      [ -n "$t" ] || continue; S=$(slug "$t")
+      case "$S" in  # the arcade has no ~/Games/<Slug>/*.desktop: write one just for Steam to read
+        LivingRoomArcade) exe='$([ -x ~/DuoArena/run.sh ] && echo ~/DuoArena/run.sh || echo ~/GodotProjects/duo-arena/launch.sh)' ;;
+        ArcadeVR) exe='$(echo ~/GodotProjects/duo-arena/launch-vr.sh)' ;;
+        *) exe= ;;
+      esac
+      mk=; [ -n "$exe" ] && mk="mkdir -p ~/.cache/family-games; printf '[Desktop Entry]\\nType=Application\\nName=$t\\nExec=%s\\nTerminal=false\\nCategories=Game;\\n' \"$exe\" > ~/.cache/family-games/$S.desktop;"
+      r "$mk f=\$(ls ~/Games/$S/*.desktop ~/.cache/family-games/$S.desktop 2>/dev/null | head -1); [ -n \"\$f\" ] && XDG_SESSION_TYPE=x11 steamos-add-to-steam \"\$f\" >/dev/null 2>&1; sleep 4" \
+        && echo "$m: asked Steam to add $t"
+    done <<< "$titles"
+    sleep 4; r "~/.local/bin/steam-library sync" 2>&1 | grep '(active)'
+  fi
+done

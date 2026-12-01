@@ -183,4 +183,7 @@ EOF
     *) echo "$d: $TITLE installed (menu, Desktop); Steam shortcut waits (${out#steam-}): queued" >&2; queue "$d"; rc=1 ;;
   esac
 done
+# every Steam account on those Decks (the kid's logged-in one too, when nobody is playing): shortcut, art, Family
+# Games collection. Shortcuts above only reach one account; family-games-sync does them all (2026-12-01).
+[ ${#decks[@]} -gt 0 ] && ~/.local/bin/family-games-sync "${decks[@]}" 2>&1 | grep -E 'ADDED|MISSING|SET|asked Steam|playing|offline'
 exit $rc

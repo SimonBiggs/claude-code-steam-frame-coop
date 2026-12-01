@@ -527,12 +527,14 @@ async function debtScan() {
     issues.push({ kind: "standalone-behind", what: `${title} on ${deck} is behind its repo (${dir.replace(HOME, "~")})`, fix: `test it (tests/run.sh), then game-deploy-deck ${dir} "${title}" ${deck}` }); }
   // Our games in every Steam library (family-games-sync, 2026-11-25): every game project is listed in
   // ~/.config/family-games/games.tsv (or on a '# skip: ~/GodotProjects/x' line), has Steam art (game-art), and every
-  // TV Steam account that is not logged in right now has its shortcut + art. Lines come from family-games-sync --debt.
+  // Steam account on the TV and every Deck (last answer per machine, logged-in account too: 2026-12-01) has its
+  // shortcut + art + Family Games collection. Lines come from family-games-sync --debt.
   const fg = (await sh(`~/.local/bin/family-games-sync --debt`)).out.trim();
   for (const l of fg ? fg.split("\n") : []) { const [k, a, b] = l.split("|");
     if (k === "unlisted") issues.push({ kind: "family-game-unlisted", what: `${a.replace(HOME, "~")} is not in ~/.config/family-games/games.tsv (not in the TV's Steam libraries)`, fix: "add 'Title<TAB>dir' (or '# skip: dir'), then family-games-sync" });
     else if (k === "noart") issues.push({ kind: "game-art-missing", what: `${b} has no Steam library art (${a.replace(HOME, "~")}/art)`, fix: `game-art ${a} "${b}", commit art/, then family-games-sync` });
-    else issues.push({ kind: "steam-library-gap", what: `TV Steam account ${a}`, fix: "family-games-sync local (duo-catch-up runs it every 15 min; log ~/.cache/family-games-sync.log)" }); }
+    else if (k === "never") issues.push({ kind: "steam-library-gap", what: `${a}: its Steam library has never been checked (family games may be missing there)`, fix: "nothing to do while it is offline: duo-catch-up runs family-games-sync every 15 min and fixes it when it is back" });
+    else issues.push({ kind: "steam-library-gap", what: `${a === "local" ? "TV" : a} Steam account ${b}`, fix: `family-games-sync ${a} (duo-catch-up runs it every 15 min, offline Decks when they are back; the logged-in account waits until nobody is playing; log ~/.cache/family-games-sync.log)` }); }
   // Staging must run like the TV: addons/boot (services) and project.godot (autoloads) match live (2026-10-31: no Boot in staging).
   const bootDrift = (await sh(`diff -rq --exclude=*.uid --exclude=*.import ${LIVE}/addons/boot ${STAGE}/addons/boot 2>&1 | wc -l; diff <(sed 's|^config/name=.*||' ${LIVE}/project.godot) <(sed 's|^config/name=.*||' ${STAGE}/project.godot) | wc -l`)).out.split("\n").map(Number);
   if (bootDrift.some(n => n > 0)) issues.push({ kind: "stage-boot", what: "staging's addons/boot or project.godot differs from live (bots there run without the TV's services)", fix: "rsync -a ~/GodotProjects/duo-arena/addons/boot/ ~/GodotProjects/.duo-arena-stage/addons/boot/; sed 's|^config/name=\"Duo Arena\"$|config/name=\"Duo Arena Stage\"|' ~/GodotProjects/duo-arena/project.godot > ~/GodotProjects/.duo-arena-stage/project.godot" });

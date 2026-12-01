@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""steam-library: make the family's home-made games look and sit like real Steam games in every Steam account's
+library on THIS machine (the TV / Steam Machine or a Deck; family-games-sync runs it everywhere).
+
+  steam-library status            what each account has: shortcut, art, collection (read-only)
+  steam-library sync [--dry-run]  fix what is safe to fix right now, print what had to wait
+  steam-library --selftest        made-up Steam folder: add, art, collection, idempotence, active account untouched
+
+Games = every ~/Games/<Slug>/run.sh with a ~/Games/<Slug>/*.desktop (Name= is the title), plus Living Room Arcade
+(~/DuoArena/run.sh on a Deck, ~/GodotProjects/duo-arena/launch.sh on the TV) and, on the TV, Arcade VR
+(~/GodotProjects/duo-arena/launch-vr.sh). Art = ~/.local/share/game-art/<Slug>/
+or ~/Games/<Slug>/game/art/ : grid.png 920x430, portrait.png 600x900, hero.png 1920x620, logo.png, icon.png.
+
+Per Steam account (userdata/<id>):
+  * shortcut: added to shortcuts.vdf when missing (matched by Exe containing Games/<Slug>/run.sh or by name).
+  * art: copied into config/grid/ as <appid>.png, <appid>p.png, <appid>_hero.png, <appid>_logo.png, <appid>_icon.png.
+  * collection "Family Games": all our games, in config/cloudstorage/cloud-storage-namespace-1.json (+ .modified.json
+    so Steam uploads it). Written for the logged-in account too: Steam picks it up the next time it starts.
+The account Steam is logged in to RIGHT NOW is never written (Steam keeps its own copy in memory and would overwrite
+or ignore us): its missing shortcuts are reported as "wait-active" (family-games-sync then adds the shortcut with
+steamos-add-to-steam when no game is running). Art files are safe for every account and always copied. Steam is never
+closed or restarted. A backup of every file changed goes to ~/.cache/steam-library/backup/ first.
+"""
+import glob, json, os, re, shutil, struct, sys, time, zlib, filecmp
+
+HOME = os.path.expanduser("~")
+COLL_ID = "uc-familygames"
+COLL_NAME = "Family Games"
+ART = {"grid.png": "%d.png", "portrait.png": "%dp.png", "hero.png": "%d_hero.png", "logo.png": "%d_logo.png",
+       "icon.png": "%d_icon.png"}
+
+
+# ---------- binary VDF (shortcuts.vdf) ----------
+def vdf_parse(b, i=0):
+    d = {}
+    while True:
+        t = b[i]; i += 1
+        if t == 8:
+            return d, i
+        e = b.index(b"\0", i); k = b[i:e].decode("utf-8", "replace"); i = e + 1
+        if t == 0:
+            d[k], i = vdf_parse(b, i)
+        elif t == 1:
+            e = b.index(b"\0", i); d[k] = b[i:e].decode("utf-8", "replace"); i = e + 1
+        elif t == 2:
+            d[k] = ("i32", struct.unpack("<I", b[i:i + 4])[0]); i += 4
+        elif t == 7:
+            d[k] = ("i64", struct.unpack("<Q", b[i:i + 8])[0]); i += 8
+        else:
+            raise ValueError("vdf type %d" % t)
+
+
+def vdf_dump(d):
+    out = b""
+    for k, v in d.items():
+        kb = k.encode() + b"\0"
+        if isinstance(v, dict):
+            out += b"\0" + kb + vdf_dump(v)
+        elif isinstance(v, tuple) and v[0] == "i64":
+            out += b"\x07" + kb + struct.pack("<Q", v[1] & 0xffffffffffffffff)
+        elif isinstance(v, tuple):
+            out += b"\x02" + kb + struct.pack("<I", v[1] & 0xffffffff)
+        else:
+            out += b"\x01" + kb + str(v).encode() + b"\0"
+    return out + b"\x08"
+
+
+def get(s, key, default=None):
+    for k, v in s.items():
+        if k.lower() == key.lower():
+            return v[1] if isinstance(v, tuple) else v
+    return default
+
+
+# ---------- this machine ----------
+def games(home=HOME):
+    """[(title, slug, exe, art_dir)] of the games installed here."""
+    out = []
+    for run in sorted(glob.glob(os.path.join(home, "Games/*/run.sh"))):
+        g = os.path.dirname(run); slug = os.path.basename(g); title = None
+        for dsk in glob.glob(os.path.join(g, "*.desktop")):
+            m = re.search(r"^Name=(.+)$", open(dsk, errors="replace").read(), re.M)
+            if m: title = m.group(1).strip()
+        if not title:
+            continue  # not one of ours (game-deploy-deck / family-games-sync always write the .desktop)
+        out.append((title, slug, run, art_dir(home, slug, os.path.join(g, "game/art"))))
+    for exe in (os.path.join(home, "DuoArena/run.sh"), os.path.join(home, "GodotProjects/duo-arena/launch.sh")):
+        if os.path.isfile(exe):
+            out.append(("Living Room Arcade", "LivingRoomArcade", exe, art_dir(home, "LivingRoomArcade", None)))
+            break
+    vr = os.path.join(home, "GodotProjects/duo-arena/launch-vr.sh")  # the TV only: Steam Frame headset (arcade-vr)
+    if os.path.isfile(vr):
+        out.append(("Arcade VR", "ArcadeVR", vr, art_dir(home, "ArcadeVR", None)))
+    return out
+
+
+def art_dir(home, slug, fallback):
+    for d in (os.path.join(home, ".local/share/game-art", slug), fallback):
+        if d and os.path.isfile(os.path.join(d, "grid.png")):
+            return d
+    return None
+
+
+def active_user(steam):
+    """Account id Steam is logged in to now, or None when Steam is not running."""
+    try:
+        running = any(open("/proc/%s/comm" % p).read().strip() == "steam" for p in os.listdir("/proc") if p.isdigit())
+    except OSError:
+        running = True
+    if not running:
+        return None
+    try:
+        log = open(os.path.join(steam, "logs/connection_log.txt"), errors="replace").read()
+        ids = re.findall(r"\[U:1:(\d+)\] RecvMsgClientLogOnResponse\(\) : processing complete", log)
+        if ids: return ids[-1]
+    except OSError:
+        pass
+    return "unknown"  # running but can't tell: treat every account as active (write nothing but art)
+
+
+def new_appid(exe, name):
+    return (zlib.crc32((exe + name).encode()) & 0xffffffff) | 0x80000000
+
+
+def backup(path):
+    if not os.path.exists(path): return
+    d = os.path.join(HOME, ".cache/steam-library/backup", time.strftime("%Y%m%d"))
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, path.strip("/").replace("/", "__"))
+    if not os.path.exists(dst): shutil.copy2(path, dst)
+
+
+def write_atomic(path, data):
+    backup(path); tmp = path + ".steam-library.tmp"
+    open(tmp, "wb").write(data); os.replace(tmp, path)
+
+
+def ours(s, title, slug):
+    exe = (get(s, "Exe", "") or "") + " " + (get(s, "LaunchOptions", "") or "")
+    return ("Games/%s/run.sh" % slug) in exe or (get(s, "AppName", "") or "").strip().lower() == title.lower()
+
+
+# ---------- collection (cloud-storage-namespace-1) ----------
+def collection(cfg):
+    p = os.path.join(cfg, "cloudstorage/cloud-storage-namespace-1.json")
+    try: items = json.load(open(p))
+    except (OSError, ValueError): return p, None, None
+    for k, v in items:
+        if k == "user-collections." + COLL_ID and v.get("value") and not v.get("is_deleted"):
+            try: return p, items, set(json.loads(v["value"]).get("added", []))
+            except ValueError: pass
+    return p, items, set()
+
+
+def set_collection(cfg, p, items, appids, dry):
+    key = "user-collections." + COLL_ID
+    ver = max([int(v.get("version", 0)) for _, v in items if str(v.get("version", "0")).isdigit()] + [0]) + 1
+    val = json.dumps({"id": COLL_ID, "name": COLL_NAME, "added": sorted(appids), "removed": []}, separators=(",", ":"))
+    ent = {"key": key, "timestamp": int(time.time()), "value": val, "version": str(ver)}
+    items = [it for it in items if it[0] != key] + [[key, ent]]
+    if dry: return
+    write_atomic(p, json.dumps(items, separators=(",", ":")).encode())
+    mp = p.replace(".json", ".modified.json")
+    try: mod = json.load(open(mp))
+    except (OSError, ValueError): mod = []
+    if key not in mod:
+        write_atomic(mp, json.dumps(mod + [key]).encode())
+
+
+# ---------- main ----------
+def run(cmd, steam, home=HOME, dry=False):
+    gl = games(home); act = active_user(steam); problems = 0
+    print("games: " + ", ".join(t for t, *_ in gl) if gl else "games: none installed here")
+    for vdf_dir in sorted(glob.glob(os.path.join(steam, "userdata/*/config"))):
+        user = vdf_dir.split(os.sep)[-2]
+        if not user.isdigit() or user == "0" or not os.path.exists(os.path.join(vdf_dir, "localconfig.vdf")):
+            continue
+        is_active = act is not None and act in (user, "unknown")
+        p = os.path.join(vdf_dir, "shortcuts.vdf")
+        try:
+            lib = vdf_parse(open(p, "rb").read())[0] if os.path.getsize(p) > 2 else {"shortcuts": {}}
+        except FileNotFoundError:
+            lib = {"shortcuts": {}}
+        except Exception as e:
+            print("  %s: BAD shortcuts.vdf (%s): skipped" % (user, e)); problems += 1; continue
+        sc = lib.setdefault("shortcuts", {})
+        changed = False; ids = []; line = []
+        for title, slug, exe, art in gl:
+            hit = [s for s in sc.values() if isinstance(s, dict) and ours(s, title, slug)]
+            if not hit:
+                if is_active or cmd == "status":
+                    line.append("%s: MISSING%s" % (title, " (wait-active)" if is_active and cmd == "sync" else ""))
+                    if not is_active: problems += 1
+                    continue
+                q = '"%s"' % exe
+                appid = new_appid(q, title)
+                icon = os.path.join(art, "icon.png") if art and os.path.isfile(os.path.join(art, "icon.png")) else ""
+                s = {"appid": ("i32", appid), "AppName": title, "Exe": q, "StartDir": '"%s/"' % os.path.dirname(exe),
+                     "icon": icon, "ShortcutPath": "", "LaunchOptions": "", "IsHidden": ("i32", 0),
+                     "AllowDesktopConfig": ("i32", 1), "AllowOverlay": ("i32", 1), "OpenVR": ("i32", 0),
+                     "Devkit": ("i32", 0), "DevkitGameID": "", "DevkitOverrideAppID": ("i32", 0),
+                     "LastPlayTime": ("i32", 0), "FlatpakAppID": "", "sortas": "", "tags": {}}
+                n = 0
+                while str(n) in sc: n += 1
+                sc[str(n)] = s; hit = [s]; changed = True
+                line.append("%s: ADDED" % title)
+            for s in hit:
+                appid = get(s, "appid", 0) & 0xffffffff
+                if not appid: continue
+                ids.append(appid)
+                if not art:
+                    line.append("%s: no art" % title); continue
+                grid = os.path.join(vdf_dir, "grid"); n = 0; missing = 0
+                for src, pat in ART.items():
+                    a, b = os.path.join(art, src), os.path.join(grid, pat % appid)
+                    if not os.path.isfile(a): continue
+                    if os.path.isfile(b) and filecmp.cmp(a, b, shallow=False): continue
+                    if cmd == "status": missing += 1; continue
+                    if not dry:
+                        os.makedirs(grid, exist_ok=True); shutil.copyfile(a, b + ".tmp"); os.replace(b + ".tmp", b)
+                    n += 1
+                if n: line.append("%s: art +%d" % (title, n))
+                if missing: line.append("%s: art missing %d" % (title, missing)); problems += 1
+        if changed and not dry:
+            write_atomic(p, b"\0shortcuts\0" + vdf_dump(sc) + b"\x08")
+        cp, items, have = collection(vdf_dir)
+        want = set(ids)
+        if items is None:
+            line.append("collection: no cloud storage file yet")
+        elif not want <= have:
+            if cmd == "status":
+                line.append("collection: %d/%d" % (len(want & have), len(want))); problems += 1
+            else:  # the logged-in account too: Steam reads it at its next start (or drops it; we write it again)
+                set_collection(vdf_dir, cp, items, want | have, dry)
+                line.append("collection: SET %d games%s" % (len(want | have), " (shows after Steam restarts)" if is_active else ""))
+        print("  %s%s: %s" % (user, " (active)" if is_active else "", "; ".join(line) or "ok"))
+    return problems
+
+
+def selftest():
+    import tempfile
+    t = tempfile.mkdtemp(prefix="steamlib-")
+    try:
+        h = os.path.join(t, "home"); st = os.path.join(t, "Steam")
+        for slug, title in (("SnakeX", "Snake X"), ("HopX", "Hop X")):
+            g = os.path.join(h, "Games", slug); os.makedirs(g + "/game/art")
+            open(g + "/run.sh", "w").write("#!/bin/sh\n"); open(g + "/x.desktop", "w").write("Name=%s\n" % title)
+            for a in ART: open(g + "/game/art/" + a, "w").write(slug + a)
+        os.makedirs(os.path.join(h, "Games/Other")); open(os.path.join(h, "Games/Other/run.sh"), "w").write("")
+        for u in ("111", "222"):
+            c = os.path.join(st, "userdata", u, "config"); os.makedirs(c + "/cloudstorage")
+            open(c + "/localconfig.vdf", "w").write("x")
+            json.dump([["user-collections.favorite", {"key": "user-collections.favorite", "timestamp": 1,
+                       "value": '{"id":"favorite","name":"Favorites","added":[1],"removed":[]}', "version": "5"}]],
+                      open(c + "/cloudstorage/cloud-storage-namespace-1.json", "w"))
+        # user 111 already has Hop X under a Steam-chosen appid and someone else's game
+        other = {"appid": ("i32", 3000000001), "AppName": "Not Ours", "Exe": '"/x/y"', "tags": {}}
+        hop = {"appid": ("i32", 2694967296), "AppName": "Hop X", "Exe": '"%s/Games/HopX/run.sh"' % h, "tags": {}}
+        open(st + "/userdata/111/config/shortcuts.vdf", "wb").write(b"\0shortcuts\0" + vdf_dump({"0": other, "1": hop}) + b"\x08")
+        global HOME; HOME = h
+        os.makedirs(st + "/logs"); open(st + "/logs/connection_log.txt", "w").write("[Logged On, 4, 3] [U:1:222] x\n")
+        global active_user
+        real = active_user; active_user = lambda s: "222"
+        assert run("sync", st, h) == 0
+        lib = vdf_parse(open(st + "/userdata/111/config/shortcuts.vdf", "rb").read())[0]["shortcuts"]
+        names = sorted(get(s, "AppName") for s in lib.values())
+        assert names == ["Hop X", "Not Ours", "Snake X"], names
+        assert open(st + "/userdata/111/config/grid/2694967296p.png").read() == "HopXportrait.png"
+        assert not os.path.exists(st + "/userdata/222/config/shortcuts.vdf"), "active account written"
+        _, _, have = collection(st + "/userdata/111/config")
+        assert 2694967296 in have and len(have) == 2, have
+        assert "user-collections.favorite" in open(st + "/userdata/111/config/cloudstorage/cloud-storage-namespace-1.json").read()
+        mod = json.load(open(st + "/userdata/111/config/cloudstorage/cloud-storage-namespace-1.modified.json"))
+        assert mod == ["user-collections." + COLL_ID], mod
+        before = open(st + "/userdata/111/config/shortcuts.vdf", "rb").read()
+        assert run("sync", st, h) == 0
+        assert open(st + "/userdata/111/config/shortcuts.vdf", "rb").read() == before, "not idempotent"
+        assert get(lib["0"], "appid") == 3000000001
+        active_user = real
+        print("selftest ok")
+        return 0
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["--selftest"]:
+        sys.exit(selftest())
+    cmd = a[0] if a else "status"
+    if cmd not in ("status", "sync"):
+        print(__doc__); sys.exit(2)
+    if cmd == "sync":
+        import subprocess
+        if subprocess.run([sys.argv[0], "--selftest"], capture_output=True).returncode:
+            print("steam-library --selftest FAILED: not touching Steam"); sys.exit(2)
+    sys.exit(1 if run(cmd, os.path.join(HOME, ".local/share/Steam"), HOME, "--dry-run" in a) else 0)
