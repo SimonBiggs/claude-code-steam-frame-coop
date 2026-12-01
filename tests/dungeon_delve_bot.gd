@@ -539,6 +539,14 @@ func _deep_checks(mode: String) -> void:
 				for n0 in ((sd0 as Dictionary).get("sparks", {}) as Dictionary).values():
 					held += int(n0)
 			kit.assert_true(held >= 1, "%s: caught sparks are in the heroes' builds" % mode)
+	# SOOT'S GRABBER (grabber.gd): after the sparks the bots work the claw; things come out; never more than
+	# Grabber.MAX_EMPTY empty grabs in a row (Cinder's puff), counted by the game itself.
+	var rg: Array = dp.runrec.get("grabs", [])
+	if main.net.mode != "client" and camps_seen.size() >= 1 and fl.size() >= 2 and not main.heroes.is_empty():
+		kit.info("%s: grabber %s (grabs, things, puffs, rare, longest empty streak)" % [mode, str(rg)])
+		kit.assert_true(rg.size() >= 5 and int(rg[0]) >= 1 and int(rg[1]) >= 1, "%s: the heroes used Soot's grabber and got things (%s)" % [mode, str(rg)])
+		kit.assert_true(rg.size() >= 5 and int(rg[4]) <= preload("res://games/dungeon_delve/grabber.gd").MAX_EMPTY, "%s: never too many empty grabs in a row (%s)" % [mode, str(rg)])
+		kit.assert_true(int(dp._grab_progress()["grabs"]) >= int(rg[0]), "%s: grabs were saved (%s)" % [mode, str(dp._grab_progress())])
 	if goal == "quick":
 		kit.assert_true(goal_done, "%s: the QUICK DIVE was finished: %s" % [mode, str(t)])
 		kit.assert_eq((fl as Array).size(), dp.QUICK_FLOORS.size(), "%s: a dive is %d of one biome's floors (%s)" % [mode, dp.QUICK_FLOORS.size(), str(fl)])

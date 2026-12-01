@@ -17,6 +17,7 @@ const WarnRings := preload("res://core/warn_rings.gd")
 const Loot := preload("res://games/dungeon_delve/loot.gd")
 const Relics := preload("res://games/dungeon_delve/relics.gd")
 const Sparks := preload("res://games/dungeon_delve/sparks.gd")
+const Grabber := preload("res://games/dungeon_delve/grabber.gd")
 const VrRig := preload("res://core/vr_rig.gd")
 
 var kit: Node
@@ -74,6 +75,41 @@ func _stick(slot: int, v: Vector2) -> void:
 	kit.slot_stick(main.party, slot, "left", v.limit_length(1.0))
 
 
+## SOOT'S GRABBER: this bot is at the claw. Even slots aim right over the top thing (a sure grab), odd slots go for
+## the best thing in the pile wherever it lies (misses and slips happen: Cinder's puff gets tested). True = busy.
+func _claw_bot(slot: int) -> bool:
+	var gs: Dictionary = main.net.state_get("d_grab", {})
+	if gs.is_empty() or int(gs.get("who", -1)) != slot:
+		return false
+	if String(gs.get("st", "")) != "aim":
+		_stick(slot, Vector2.ZERO)
+		return true
+	var pk: PackedFloat32Array = gs.get("pile", PackedFloat32Array())
+	var items: Array = []
+	var i := 0
+	while i + 4 < pk.size():
+		var t := int(pk[i + 1])
+		items.append({"id": int(pk[i]), "t": t, "p": Vector3(pk[i + 2], pk[i + 3], pk[i + 4]), "r": float(Grabber.info(t).get("r", 0.12))})
+		i += 5
+	if items.is_empty():
+		return true
+	var target: Dictionary = items[Grabber.top_index(items)]
+	if slot % 2 == 1:
+		for it in items:
+			if int(Grabber.info(int(it["t"]))["value"]) > int(Grabber.info(int(target["t"]))["value"]):
+				target = it
+	var cl: Variant = main.net.state_get("d_claw", Vector3.ZERO)
+	var cv: Vector3 = cl if cl is Vector3 else Vector3.ZERO
+	var tp: Vector3 = target["p"]
+	var to := Vector2(tp.x - cv.x, tp.z - cv.z)
+	if to.length() < 0.02:
+		_stick(slot, Vector2.ZERO)
+		_press(slot, "accept", "claw", 0.6)
+	else:
+		_stick(slot, to.normalized() * clampf(to.length() / 0.25, 0.6, 1.0))  # (past party's stick deadzone)
+	return true
+
+
 ## A TV hero.
 func hero(slot: int, delta: float, index: int) -> void:
 	var dp := deep()
@@ -84,6 +120,8 @@ func hero(slot: int, delta: float, index: int) -> void:
 	var st := _stats(slot)
 	if st.is_empty() or bool(st.get("down", false)) or String(main.net.state_get("d_phase", "")) != "play":
 		_stick(slot, Vector2.ZERO)
+		return
+	if _claw_bot(slot):
 		return
 	var f: Dictionary = dp.f
 	var my_room := FloorGen.room_at(f, pos)
@@ -485,6 +523,13 @@ func _goal(slot: int, pos: Vector3, room: int, index: int) -> Dictionary:
 			return {"p": sbest, "near": 0.2}
 		if main.net.mode != "client" and not (dp.shower as Array).is_empty():
 			return {"p": FloorGen.to_world(f, 0, Sparks.SPAWN), "near": 0.5}  # more sparks coming: wait in the open
+		# Then SOOT'S GRABBER (grabber.gd): onto the pad while I have grabs (a friend grabbing: wait beside it).
+		var gs: Dictionary = main.net.state_get("d_grab", {})
+		if not gs.is_empty() and bool(gs.get("open", false)) and int((gs.get("left", {}) as Dictionary).get(slot, 0)) > 0:
+			var padw := FloorGen.to_world(f, 0, Grabber.PAD)
+			if int(gs.get("who", -1)) < 0 or int(gs["who"]) == slot:
+				return {"p": padw, "near": 0.15}
+			return {"p": padw + Vector3(-1.3, 0.0, 0.4), "near": 0.4}
 		var mine: Array = _stats(slot).get("relics", [])
 		var ak := "%s/%d" % [dp.built_key, slot]
 		if not relic_start.has(ak):

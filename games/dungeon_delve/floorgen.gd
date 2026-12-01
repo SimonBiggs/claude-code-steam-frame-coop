@@ -27,6 +27,7 @@ const FLOORS_PER_ZONE := 4
 const ZONE_COUNT := 4  ## biomes: Slime Caves, Bone Crypt, Crystal Caves, Lava Forge (then the endless depths)
 
 enum { OPEN, LOCKED, SECRET, PUZZLE, BOSS, GATE }
+const Grabber := preload("res://games/dungeon_delve/grabber.gd")
 const DIRS: Array[Vector2i] = [Vector2i(0, -1), Vector2i(1, 0), Vector2i(0, 1), Vector2i(-1, 0)]  ## N E S W
 
 ## Foe kinds (games/dungeon_delve/foes.gd uses the same numbers).
@@ -869,6 +870,9 @@ static func obstacle_rects(f: Dictionary) -> Array:
 		for rect in LAYOUTS[int((r as Dictionary)["layout"])]:
 			var a: Array = rect
 			out.append([c.x + float(a[0]) - float(a[2]), c.z + float(a[1]) - float(a[3]), c.x + float(a[0]) + float(a[2]), c.z + float(a[1]) + float(a[3])])
+	if String(f.get("kind", "")) == "shop":  # SOOT'S GRABBER's glass box (grabber.gd): solid, like a pillar
+		var cc := cell_center(((f["rooms"] as Array)[0] as Dictionary)["cell"])
+		out.append([cc.x + Grabber.AT.x - Grabber.BOX.x, cc.z + Grabber.AT.y - Grabber.BOX.y, cc.x + Grabber.AT.x + Grabber.BOX.x, cc.z + Grabber.AT.y + Grabber.BOX.y])
 	return out
 
 

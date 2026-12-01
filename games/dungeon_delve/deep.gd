@@ -42,6 +42,11 @@ extends Node3D
 ##    where it lands: catch them (in the air = CATCH! +2 gold) before they fizzle. They stack all run: MIGHTY hits
 ##    harder, SWIFT runs faster, HEARTY +1 heart, LUCKY gold from every room; one of each = RAINBOW (a potion). Seeded
 ##    and proven fair (tests/dungeon_delve_sparks_test.gd): one hero can catch every spark of every shower.
+##  - SOOT'S GRABBER (grabber.gd): once the sparks are done, the gold pad by Soot's glass treasure crane at the camp
+##    lights up: stand on it, steer the claw with the stick, A drops it. What it grabs is yours at once (gold, potions,
+##    bombs, sparks for the build, Soot's sock, sometimes a STAR RELIC or a heart piece). 3 grabs alone, 2 each for two.
+##    Seeded piles, proven fair (tests/dungeon_delve_grabber_test.gd): aim over the top thing = a sure grab, and never
+##    more than Grabber.MAX_EMPTY empty grabs in a row (then Cinder puffs one in).
 ##  - QUICK DIVE (the green pad): one biome, floors QUICK_FLOORS (1, 2, then the boss) with a spark camp between, ~10
 ##    minutes, BRAVE rules, a clock on the HUD; the results show the time vs the best and where the next dive goes (the
 ##    open biomes in turn: quick_zone_for). Saved in deep.quick {runs, best {biome: s}, sparks}.
@@ -72,6 +77,7 @@ const Friends := preload("res://games/dungeon_delve/friends.gd")
 const Rumble := preload("res://games/dungeon_delve/rumble.gd")
 const Story := preload("res://games/dungeon_delve/story.gd")
 const Sparks := preload("res://games/dungeon_delve/sparks.gd")
+const Grabber := preload("res://games/dungeon_delve/grabber.gd")
 const SeasonKit := preload("res://core/season_kit.gd")
 const SEASON_DRIFT := {"spring": Color(1.0, 0.8, 0.9), "summer": Color(1.0, 0.95, 0.5), "autumn": Color(0.95, 0.55, 0.2), "winter": Color(0.97, 0.98, 1.0)}
 
@@ -107,6 +113,7 @@ const ALTAR_SPOTS: Array[Vector2] = [Vector2(2.3, 4.2), Vector2(3.6, 3.3), Vecto
 const BOSS_HOARD := 40  ## a boss adds this (x biome) to Cinder's hoard
 const WISH_HOARD := 15  ## a kept wish adds this (x biome) to Cinder's hoard
 const SHOP_SPOTS: Array[Vector2] = [Vector2(-3.0, 0.2), Vector2(-1.0, 0.2), Vector2(1.0, 0.2), Vector2(3.0, 0.2), Vector2(1.8, 2.5)]  ## [4]: the big one (Loot.BIG_SPOT)
+const COUNTER_HALF := 1.8  ## the shop counter's half width (was 2.6: shorter for SOOT'S GRABBER beside it)
 const TIP_SPOT := Vector2(3.6, -3.6)  ## the camp's TOP TIP sign
 ## TOP TIPS at the camp (one brother teaching the other): Cinder's tools first once you have them, then these.
 const TOP_TIPS: Array[String] = ["4 heart pieces make a new heart!", "A chest that breathes is a MIMIC. Bonk it first!",
@@ -216,6 +223,11 @@ var quick_zone_v := 0  ## Host: the QUICK DIVE's biome
 var shower: Array = []  ## Host: this camp's CINDER'S SPARKS still to throw (sparks.gd shower)
 var shower_t := 0.0  ## Host: seconds since the camp started
 var shower_out := 0  ## Host: sparks thrown at this camp
+var grab := {}  ## Host: SOOT'S GRABBER at this camp (grabber.gd; _grab_start): pile, claw, whose turn, grabs left
+var grab_empty := 0  ## Host: empty grabs in a row this run (never more than Grabber.MAX_EMPTY: Cinder's puff)
+var grab_nodes := {}  ## every machine: the crane's nodes (_build_grabber)
+var _claw_sent := {}
+var _grab_giving := false  ## Host: _grab_give is handing out (sparks from the grabber don't count as shower catches)  ## owner: the stick last sent to the host per slot
 var shower_got := 0  ## Host: ... and caught
 var knight_to := Vector3.INF  ## Host: where a blink is taking the VR knight (_blink_knight), INF when none
 var spark_rings := 0  ## every machine: spark landing rings drawn (tests: a TV machine draws them too)
@@ -836,7 +848,9 @@ func knight_head() -> Vector3:
 ## WHAT NOW? The way on for someone standing at pos, on every machine (2026-11-25: the family's one real BRAVE run
 ## spent 173 s on its first 5-room floor): FloorGen.way_on ({"p": where the gold chevrons point, "goal", "text"}) from
 ## the state every machine has. {} while a fight is on, in the camp or between phases.
-func floor_goal(pos: Vector3) -> Dictionary:
+func floor_goal(pos: Vector3, slot: int = -1) -> Dictionary:
+	if active and not f.is_empty() and String(f.get("kind", "")) == "shop" and pos != Vector3.INF:
+		return _camp_goal(slot)
 	if not active or f.is_empty() or String(f.get("kind", "")) != "floor" or pos == Vector3.INF:
 		return {}
 	if String(net.state_get("d_phase", "")) != "play" or int(net.state_get("d_lock", -1)) >= 0:
@@ -1028,7 +1042,8 @@ func start_run(m: String) -> void:
 	for pl in _players():
 		var s0: int = (pl as Dictionary)["slot"]
 		kinds.append("vr" if _is_knight(s0) else party.machine_kind(s0))
-	runrec = {"mode": mode, "daily": daily, "quick": quick, "sparks": [0, 0, 0], "seed": seed_v, "players": kinds, "solo": kinds.size() == 1,
+	grab_empty = 0
+	runrec = {"mode": mode, "daily": daily, "quick": quick, "sparks": [0, 0, 0], "grabs": [0, 0, 0, 0, 0], "seed": seed_v, "players": kinds, "solo": kinds.size() == 1,
 		"floor_times": [], "kos": [], "gold_in": 0, "gold_out": 0, "items": [], "relics": [], "bosses": [],
 		"clock": 0.0, "floor_t0": 0.0, "boss_t0": 0.0, "boss_phase": 1, "done": false,
 		"start_floor": FloorGen.global_floor(zone, floor_i), "classes": [], "hoard0": hoard(), "unlocks": [], "offers": [], "wishes": [],
@@ -1093,8 +1108,10 @@ func load_floor(z: int, fl: int, k: String) -> void:
 	shower_t = 0.0
 	shower_out = 0
 	shower_got = 0
+	_grab_stop()
 	if k == "shop":
 		shower = Sparks.shower(seed_v, z, fl, maxi(1, _players().size()))  # CINDER'S SPARKS (sparks.gd): the catch
+		_grab_start(z, fl)  # SOOT'S GRABBER (grabber.gd): opens once the sparks are done
 		var rng := RandomNumberGenerator.new()
 		rng.seed = hash([seed_v, z, fl, "shop"])
 		shop = Loot.shop_stock(rng, z, mode == "heroic")
@@ -1337,6 +1354,9 @@ func stop() -> void:
 	mode = ""
 	quick = false
 	shower = []
+	if is_host():
+		_grab_stop()
+	grab_nodes = {}
 	f = {}
 	built_key = ""
 	foes.clear()
@@ -1444,8 +1464,8 @@ func _build_shop_props() -> void:
 	add_child(keeper)
 	shop_nodes.append(keeper)
 	var b := MeshKit.Builder.new()
-	b.rounded_box(Vector3(5.0, 0.9, 0.7), 0.06, MeshKit.at(Vector3(0, 0.45, 0)), Color(0.55, 0.36, 0.22))
-	b.box(Vector3(5.2, 0.08, 0.8), MeshKit.at(Vector3(0, 0.92, 0)), Color(0.7, 0.48, 0.3))
+	b.rounded_box(Vector3(COUNTER_HALF * 2.0 - 0.2, 0.9, 0.7), 0.06, MeshKit.at(Vector3(0, 0.45, 0)), Color(0.55, 0.36, 0.22))
+	b.box(Vector3(COUNTER_HALF * 2.0, 0.08, 0.8), MeshKit.at(Vector3(0, 0.92, 0)), Color(0.7, 0.48, 0.3))
 	var counter := MeshKit.instance(b.build(), false)
 	counter.position = c + Vector3(0.0, 0.0, -1.7)
 	add_child(counter)
@@ -1487,6 +1507,7 @@ func _build_shop_props() -> void:
 		add_child(smu)
 		shop_nodes.append(smu)
 	_build_tip_sign()
+	_build_grabber()
 	if Relics.altar_after(int(f.get("floor", 0))):
 		# The relic altar: three glowing stones in the corner (relics sit on them; deep._build_altar).
 		var ab := MeshKit.Builder.new()
@@ -1677,6 +1698,7 @@ func host_step(delta: float) -> void:
 	_doors_step(alive)
 	_pickups_step(delta, alive)
 	_sparks_step(delta)
+	_grab_step(delta)
 	_revive_step(delta, alive)
 	_healer_step(delta, alive)
 	_stairs_step(delta, alive)
@@ -3073,13 +3095,14 @@ func _collect_spark(slot: int, st: Dictionary, k: int, p: Vector3) -> bool:
 		tally["catches"] = int(tally.get("catches", 0)) + 1
 		net_popup(p + Vector3(0, 1.3, 0), "CATCH! +%d" % Sparks.CATCH_GOLD, "score")
 	_sync_money()
-	shower_got += 1
+	if not _grab_giving:
+		shower_got += 1
 	tally["sparks"] = int(tally.get("sparks", 0)) + 1
-	if runrec.has("sparks"):
+	if runrec.has("sparks") and not _grab_giving:
 		var rs: Array = runrec["sparks"]
 		rs[0] = int(rs[0]) + 1
 		rs[2] = int(rs[2]) + (1 if caught else 0)
-	if main.save != null:
+	if main.save != null and not _grab_giving:
 		var qd: Dictionary = progress()["quick"]
 		qd["sparks"] = int(qd["sparks"]) + 1
 		main.save.mark_dirty()
@@ -3088,6 +3111,547 @@ func _collect_spark(slot: int, st: Dictionary, k: int, p: Vector3) -> bool:
 	poof(p + Vector3(0, 0.3, 0), si["color"], 18)
 	net_popup(p + Vector3(0, 0.8, 0), text, "crit" if caught else "heal")
 	return true
+
+
+# --- SOOT'S GRABBER (grabber.gd): the treasure crane at every camp: grab loot, then fight with it --------------
+
+## Host: a new camp, a new pile (the same on every machine and every retry). Grabs for every TV hero (not the VR knight:
+## his hands are his sword; the pad tells him so).
+func _grab_start(z: int, fl: int) -> void:
+	var heroes_l: Array = []
+	for pl in _players():
+		if not bool((pl as Dictionary)["knight"]):
+			heroes_l.append(int((pl as Dictionary)["slot"]))
+	var each := Grabber.grabs_each(maxi(1, heroes_l.size()))
+	var left := {}
+	for s in heroes_l:
+		left[s] = each
+	grab = {"pile": Grabber.pile(seed_v, z, fl, maxi(1, _players().size())), "open": false, "who": -1, "st": "", "t": 0.0,
+		"claw": Vector2.ZERO, "stick": Vector2.ZERO, "y": Grabber.TOP_Y, "res": {}, "pile0": [], "held": [], "left": left,
+		"n": 0, "slipped": false, "told_knight": false}
+	_grab_sync()
+
+
+func _grab_stop() -> void:
+	grab = {}
+	net.state_set("d_grab", {})
+
+
+## Host -> every machine: the grabber's state (the claw itself goes in d_claw every frame).
+func _grab_sync() -> void:
+	if grab.is_empty():
+		net.state_set("d_grab", {})
+		return
+	var pk := PackedFloat32Array()
+	for it in grab["pile"]:
+		var p: Vector3 = (it as Dictionary)["p"]
+		pk.append_array([float((it as Dictionary)["id"]), float((it as Dictionary)["t"]), snappedf(p.x, 0.001), snappedf(p.y, 0.001), snappedf(p.z, 0.001)])
+	var held_t: Array = []
+	for id in grab["held"]:
+		held_t.append([int(id), _grab_type(int(id))])
+	net.state_set("d_grab", {"open": bool(grab["open"]), "who": int(grab["who"]), "st": String(grab["st"]), "pile": pk,
+		"held": held_t, "left": (grab["left"] as Dictionary).duplicate(), "aim_t": Grabber.AIM_TIME})
+
+
+## The type of pile thing id (it may already be out of the pile: look in the pile from before this grab too).
+func _grab_type(id: int) -> int:
+	for src in [grab.get("pile", []), grab.get("pile0", [])]:
+		for it in src:
+			if int((it as Dictionary)["id"]) == id:
+				return int((it as Dictionary)["t"])
+	return -1
+
+
+## Host, every frame at a camp: the pad opens once Cinder's sparks are done; a hero on it steers the claw.
+func _grab_step(delta: float) -> void:
+	if grab.is_empty() or kind != "shop":
+		return
+	if not bool(grab["open"]):
+		if shower.is_empty() and shower_out == -1:
+			grab["open"] = true
+			net.event("d_banner", ["SOOT'S GRABBER!", "level"])
+			var gp := _grab_progress()
+			if main.save != null:
+				if int(gp["grabs"]) == 0:
+					main.story({"who": "CINDER", "line": Grabber.FIRST_LINE, "pic": "cinder", "color": main.CINDER_COLOR, "duration": 3.5})
+				else:
+					var fr := ending_seen()
+					main.story({"who": "SOOT", "line": Grabber.line(seed_v, zone, floor_i, fr), "pic": "soot_happy" if fr else "soot", "color": Story.SOOT_COLOR, "duration": 3.0})
+			_grab_sync()
+		return
+	var padw := FloorGen.to_world(f, 0, Grabber.PAD)
+	var left: Dictionary = grab["left"]
+	var who := int(grab["who"])
+	var st := String(grab["st"])
+	match st:
+		"":
+			for pl in _players(true):
+				var s := int((pl as Dictionary)["slot"])
+				var pp: Vector3 = (pl as Dictionary)["p"]
+				if Vector2(pp.x - padw.x, pp.z - padw.z).length() > Grabber.PAD_R:
+					continue
+				if bool((pl as Dictionary)["knight"]):
+					if not bool(grab["told_knight"]):
+						grab["told_knight"] = true
+						net_popup(padw + Vector3(0, 1.6, 0), "The TV heroes grab! You guard!", "info")
+					continue
+				if int(left.get(s, 0)) > 0:
+					_grab_begin(s)
+					break
+		"aim":
+			grab["t"] = float(grab["t"]) + delta
+			if not _alive(who) or not main.heroes.has(who):
+				_grab_end_turn(false)
+			else:
+				var c: Vector2 = grab["claw"] + (grab["stick"] as Vector2) * Grabber.AIM_SPEED * delta
+				grab["claw"] = Vector2(clampf(c.x, -Grabber.INNER.x + 0.05, Grabber.INNER.x - 0.05), clampf(c.y, -Grabber.INNER.y + 0.05, Grabber.INNER.y - 0.05))
+				if float(grab["t"]) >= Grabber.AIM_TIME:
+					_grab_drop()
+		"down":
+			var res: Dictionary = grab["res"]
+			grab["y"] = float(grab["y"]) - Grabber.DROP_SPEED * delta
+			if float(grab["y"]) <= float(res["contact"]):
+				grab["y"] = float(res["contact"])
+				grab["st"] = "close"
+				grab["t"] = 0.0
+				main.sound_at("kick", _grab_world(Vector3(grab["claw"].x, grab["y"], grab["claw"].y)), -8.0, 1.5)
+				_grab_sync()
+		"close":
+			grab["t"] = float(grab["t"]) + delta
+			if float(grab["t"]) >= Grabber.CLOSE_T:
+				var res2: Dictionary = grab["res"]
+				grab["st"] = "up"
+				grab["held"] = (res2["lift"] as Array).duplicate()
+				grab["pile"] = Grabber.after(grab["pile0"], {"keep": res2["lift"], "slip": []}, grab["claw"])  # (all lifted for now)
+				if bool(res2["pity"]):
+					var cw := _grab_world(Vector3(grab["claw"].x, grab["y"], grab["claw"].y))
+					net_popup(cw + Vector3(0, 0.9, 0), "CINDER'S PUFF!", "crit")
+					poof(cw, Color(1.0, 0.7, 0.4), 20)
+					main.sound_at("whoosh", cw, -4.0, 1.2)
+				_grab_sync()
+		"up":
+			var res3: Dictionary = grab["res"]
+			grab["y"] = float(grab["y"]) + Grabber.LIFT_SPEED * delta
+			if not bool(grab["slipped"]) and not (res3["slip"] as Array).is_empty() and float(grab["y"]) > float(res3["contact"]) + 0.25:
+				grab["slipped"] = true  # it was only just holding on...
+				grab["held"] = (res3["keep"] as Array).duplicate()
+				grab["pile"] = Grabber.after(grab["pile0"], res3, grab["claw"])
+				var cw2 := _grab_world(Vector3(grab["claw"].x, grab["y"], grab["claw"].y))
+				net_popup(cw2 + Vector3(0, 0.7, 0), "SLIPPED!" if not (res3["keep"] as Array).is_empty() else "SO CLOSE!", "info")
+				main.sound_at("whoosh", cw2, -8.0, 0.8)
+				_grab_sync()
+			if float(grab["y"]) >= Grabber.TOP_Y:
+				grab["y"] = Grabber.TOP_Y
+				grab["pile"] = Grabber.after(grab["pile0"], res3, grab["claw"])
+				grab["st"] = "give"
+				grab["t"] = 0.0
+				grab_empty = 0 if not (res3["keep"] as Array).is_empty() else grab_empty + 1
+				if runrec.has("grabs"):
+					(runrec["grabs"] as Array)[4] = maxi(int((runrec["grabs"] as Array)[4]), grab_empty)
+				_grab_give(who, res3)
+				_grab_sync()
+		"give":
+			grab["t"] = float(grab["t"]) + delta
+			if float(grab["t"]) >= 0.7:
+				_grab_end_turn(true)
+	net.state_set("d_claw", Vector3(snappedf(grab["claw"].x, 0.005), snappedf(float(grab["y"]), 0.005), snappedf(grab["claw"].y, 0.005)))
+
+
+func _grab_begin(s: int) -> void:
+	grab["who"] = s
+	grab["st"] = "aim"
+	grab["t"] = 0.0
+	grab["stick"] = Vector2.ZERO
+	grab["y"] = Grabber.TOP_Y
+	grab["held"] = []
+	main.sound_at("equip", FloorGen.to_world(f, 0, Grabber.PAD), -4.0, 1.2)
+	_grab_sync()
+
+
+## Host: the claw drops where it is now (A, or the aim time ran out).
+func _grab_drop() -> void:
+	grab["pile0"] = (grab["pile"] as Array).duplicate(true)
+	grab["res"] = Grabber.grab(grab["pile"], grab["claw"], grab_empty, hash([seed_v, zone, floor_i, int(grab["n"]), "grab"]))
+	grab["n"] = int(grab["n"]) + 1
+	grab["st"] = "down"
+	grab["slipped"] = false
+	grab["stick"] = Vector2.ZERO
+	main.sound_at("whoosh", _grab_world(Vector3(grab["claw"].x, Grabber.TOP_Y, grab["claw"].y)), -6.0, 0.7)
+	_grab_sync()
+
+
+## Host: this grab is over (used = it counted). Another go if the hero has grabs left and still stands on the pad.
+func _grab_end_turn(used: bool) -> void:
+	var who := int(grab["who"])
+	var left: Dictionary = grab["left"]
+	if used:
+		left[who] = maxi(0, int(left.get(who, 0)) - 1)
+	grab["held"] = []
+	grab["pile0"] = []
+	grab["res"] = {}
+	grab["y"] = Grabber.TOP_Y
+	var padw := FloorGen.to_world(f, 0, Grabber.PAD)
+	var still: bool = main.heroes.has(who) and _alive(who) and Vector2((main.heroes[who] as Node3D).position.x - padw.x, (main.heroes[who] as Node3D).position.z - padw.z).length() <= Grabber.PAD_R
+	if used and int(left.get(who, 0)) > 0 and still and not (grab["pile"] as Array).is_empty():
+		grab["st"] = "aim"
+		grab["t"] = 0.0
+	else:
+		grab["who"] = -1
+		grab["st"] = ""
+		if still and main.heroes.has(who):  # step the hero off the pad (the next hero's turn)
+			_knock(who, Vector3(-5.0, 0.0, 1.0), 0.2)
+	_grab_sync()
+
+
+## Host: what came out goes to the grabber at once (and shapes the next floor).
+func _grab_give(slot: int, res: Dictionary) -> void:
+	var keep: Array = res["keep"]
+	print("Dungeon Delve: grab by hero %d at %s: %s%s (grabs left %s)" % [slot, str(grab["claw"]), str(keep.map(func(id: Variant) -> String: return String(Grabber.info(_grab_type(int(id))).get("name", "?")))), " (Cinder's puff)" if bool(res["pity"]) else "", str(grab["left"])])
+	var gp := _grab_progress()
+	gp["grabs"] = int(gp["grabs"]) + 1
+	gp["things"] = int(gp["things"]) + keep.size()
+	if main.save != null:
+		main.save.mark_dirty()
+	tally["grabs"] = int(tally.get("grabs", 0)) + 1
+	if runrec.has("grabs"):
+		var rg: Array = runrec["grabs"]
+		rg[0] = int(rg[0]) + 1
+		rg[1] = int(rg[1]) + keep.size()
+		rg[2] = int(rg[2]) + (1 if bool(res["pity"]) else 0)
+	if not stats.has(slot) or keep.is_empty():
+		if keep.is_empty():
+			main.sound_at("pop", _grab_world(Vector3(grab["claw"].x, Grabber.TOP_Y, grab["claw"].y)), -6.0, 0.7)
+		return
+	var hp: Vector3 = (main.heroes[slot] as Node3D).position if main.heroes.has(slot) else FloorGen.to_world(f, 0, Grabber.PAD)
+	var at := hp + Vector3(0.0, 0.3, 0.0)
+	var k := 0
+	for id in keep:
+		var t := _grab_type(int(id))
+		var ti := Grabber.info(t)
+		if ti.is_empty():
+			push_warning("Dungeon Delve: grabber thing %d has no type" % int(id))
+			continue
+		var popup_at := at + Vector3(0.0, 1.2 + 0.45 * k, 0.0)
+		k += 1
+		if bool(ti.get("rare", false)) and runrec.has("grabs"):
+			(runrec["grabs"] as Array)[3] = int((runrec["grabs"] as Array)[3]) + 1
+		if String(ti["id"]) == "relic":
+			var rid := _grab_relic(slot)
+			if rid != "":
+				_collect(slot, Relics.kind_of(rid), at)
+				net.event("d_banner", ["STAR RELIC: %s!" % String(Relics.info(rid)["name"]), "level"])
+				continue
+			# Every relic it could be is held already: it's a heart piece instead (and says so).
+			net_popup(popup_at, "ALL RELICS FOUND: HEART PIECE!", "crit")
+			_collect(slot, Loot.PIECE, at)
+			continue
+		var all_ok := true
+		_grab_giving = true  # (a grabbed spark is not one of the camp's shower: _collect_spark doesn't count it there)
+		for rk in Grabber.reward_kinds(t):
+			if not _collect(slot, int(rk), at):
+				all_ok = false
+		_grab_giving = false
+		if not all_ok:  # full up (potions, bombs, a knight's bombs): gold instead, said out loud
+			_gold += 3
+			_add_hoard(3)
+			_sync_money()
+			net_popup(popup_at, "%s - FULL! +3 GOLD" % String(ti["name"]), "score")
+		elif String(ti["id"]) == "sock":
+			net_popup(popup_at, "SOOT'S SOCK! +1", "info")
+			main.sound_at("pop", at, -4.0, 1.4)
+		elif not bool(ti.get("spark", false)):
+			net_popup(popup_at, String(ti["name"]) + "!", "score")
+	main.sound_at("kaching", at, -4.0)
+	poof(at + Vector3(0, 0.5, 0), Color(1.0, 0.85, 0.35), 16)
+
+
+## Host: the relic a STAR RELIC turns into for this hero (one it can use and hasn't got; the hoard's unlocked ones).
+func _grab_relic(slot: int) -> String:
+	var st: Dictionary = stats.get(slot, {})
+	var cands: Array = []
+	for rid in Relics.unlocked(hoard()):
+		if Relics.usable(String(rid), {"knight": _is_knight(slot), "relics": st.get("relics", [])}):
+			cands.append(String(rid))
+	if cands.is_empty():
+		return ""
+	return cands[absi(hash([seed_v, zone, floor_i, slot, "grab_relic"])) % cands.size()]
+
+
+func _grab_progress() -> Dictionary:
+	var pd := progress()
+	if typeof(pd.get("grabber")) != TYPE_DICTIONARY:
+		pd["grabber"] = {}
+	for k in ["grabs", "things"]:
+		if not (pd["grabber"] as Dictionary).has(k):
+			pd["grabber"][k] = 0
+	return pd["grabber"]
+
+
+## Box-local (x/z from the box's middle, y above its treasure floor) -> world.
+func _grab_world(local: Vector3) -> Vector3:
+	return FloorGen.to_world(f, 0, Grabber.AT) + Vector3(local.x, Grabber.BASE_Y + local.y, local.z)
+
+
+## Owner machine: the hero at the claw steers it (the stick) and drops it (A). True = the hero is at the claw.
+func _claw_input(slot: int, delta: float) -> bool:
+	var gs: Dictionary = net.state_get("d_grab", {})
+	if gs.is_empty() or int(gs.get("who", -1)) != slot:
+		return false
+	if String(gs.get("st", "")) != "aim":
+		return true  # (the claw is busy: the hero waits)
+	var v: Vector2 = party.stick(slot, "move")  # (party's own deadzone already applied)
+	if v == Vector2.ZERO:
+		v = party.stick(slot, "dpad") * 0.4  # the D-pad nudges it slowly: easy to line up exactly
+	var last: Dictionary = _claw_sent.get(slot, {"v": Vector2(9, 9), "t": 0.0})
+	last["t"] = float(last["t"]) - delta
+	if (v - (last["v"] as Vector2)).length() > 0.06 or (float(last["t"]) <= 0.0 and v != Vector2.ZERO):
+		last["v"] = v
+		last["t"] = 0.15
+		net.request(slot, "claw", [v])
+	_claw_sent[slot] = last
+	if party.just_pressed(slot, "accept") or party.just_pressed(slot, "rt"):
+		net.request(slot, "claw_drop", [])
+		party.rumble(slot, 0.3, 0.1, 0.1)
+	return true
+
+
+## Every machine: the camera leans in on the grabber while someone is grabbing.
+func grab_camera() -> Array:
+	var gs: Dictionary = net.state_get("d_grab", {})
+	if f.is_empty() or kind != "shop" or gs.is_empty() or int(gs.get("who", -1)) < 0:
+		return []
+	return [FloorGen.to_world(f, 0, Grabber.AT) + Vector3(0.0, 0.0, 0.55), 6.2]
+
+
+## WHAT NOW? at a camp: the grabber's pad while this hero (slot; -1 = anyone) still has grabs, then nothing (the shop
+## and the stairs speak for themselves).
+func _camp_goal(slot: int) -> Dictionary:
+	var gs: Dictionary = net.state_get("d_grab", {})
+	if gs.is_empty() or not bool(gs.get("open", false)):
+		return {}
+	var padw := FloorGen.to_world(f, 0, Grabber.PAD)
+	var who := int(gs.get("who", -1))
+	if who >= 0:
+		return {"p": padw, "goal": "grab", "text": "Stick moves the claw. A = GRAB!"} if who == slot else {}
+	var left: Dictionary = gs.get("left", {})
+	if (slot >= 0 and int(left.get(slot, 0)) > 0) or (slot < 0 and left.values().any(func(n: Variant) -> bool: return int(n) > 0)):
+		return {"p": padw, "goal": "grab", "text": "Stand on SOOT'S GRABBER pad!"}
+	return {}
+
+
+## Every machine (camp built): the crane, its pad, the claw, the pile.
+func _build_grabber() -> void:
+	grab_nodes = {}
+	var root := Node3D.new()
+	root.name = "SootsGrabber"
+	root.position = FloorGen.to_world(f, 0, Grabber.AT)
+	add_child(root)
+	shop_nodes.append(root)
+	var purple := Color(0.45, 0.3, 0.7)
+	var gold := Color(1.0, 0.82, 0.3)
+	var bx := Grabber.BOX
+	var top := Grabber.BASE_Y + Grabber.GLASS_H
+	var b := MeshKit.Builder.new()
+	b.rounded_box(Vector3(bx.x * 2.0, Grabber.BASE_Y, bx.y * 2.0), 0.05, MeshKit.at(Vector3(0, Grabber.BASE_Y * 0.5, 0)), purple.darkened(0.25))
+	b.box(Vector3(bx.x * 2.0 + 0.04, 0.05, bx.y * 2.0 + 0.04), MeshKit.at(Vector3(0, Grabber.BASE_Y, 0)), gold, true)
+	b.box(Vector3(bx.x * 2.0 - 0.1, 0.02, bx.y * 2.0 - 0.1), MeshKit.at(Vector3(0, Grabber.BASE_Y + 0.01, 0)), Color(0.25, 0.18, 0.35))
+	for sx in [-1.0, 1.0]:
+		for sz in [-1.0, 1.0]:
+			b.cylinder(0.05, 0.05, Grabber.GLASS_H + 0.1, MeshKit.at(Vector3(sx * (bx.x - 0.03), Grabber.BASE_Y + (Grabber.GLASS_H + 0.1) * 0.5, sz * (bx.y - 0.03))), purple, 8)
+	b.rounded_box(Vector3(bx.x * 2.0 + 0.08, 0.12, bx.y * 2.0 + 0.08), 0.03, MeshKit.at(Vector3(0, top + 0.08, 0)), purple)
+	b.box(Vector3(bx.x * 2.0 + 0.1, 0.03, 0.06), MeshKit.at(Vector3(0, top + 0.15, bx.y)), gold, true)
+	# The coin slot and a big gold button on the front.
+	b.cylinder(0.09, 0.09, 0.05, MeshKit.at(Vector3(0.45, Grabber.BASE_Y * 0.6, bx.y + 0.01), Vector3.ONE, Vector3(PI * 0.5, 0, 0)), Color(1.0, 0.35, 0.35), 12, true)
+	b.box(Vector3(0.12, 0.05, 0.02), MeshKit.at(Vector3(-0.45, Grabber.BASE_Y * 0.6, bx.y + 0.01)), Color(0.1, 0.08, 0.12))
+	root.add_child(MeshKit.instance(b.build(), true))
+	# Glass (see-through).
+	var glass := MeshInstance3D.new()
+	var gm := BoxMesh.new()
+	gm.size = Vector3(bx.x * 2.0 - 0.08, Grabber.GLASS_H, bx.y * 2.0 - 0.08)
+	var mat := StandardMaterial3D.new()
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(0.7, 0.85, 1.0, 0.12)
+	mat.cull_mode = BaseMaterial3D.CULL_BACK
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	gm.material = mat
+	glass.mesh = gm
+	glass.position = Vector3(0, Grabber.BASE_Y + Grabber.GLASS_H * 0.5, 0)
+	glass.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(glass)
+	# The sign on top.
+	var sign_l := Label3D.new()
+	sign_l.text = "SOOT'S GRABBER"
+	sign_l.font_size = 64
+	sign_l.pixel_size = 0.0045
+	sign_l.outline_size = 18
+	sign_l.modulate = Color(0.85, 0.7, 1.0)
+	sign_l.outline_modulate = Color(0, 0, 0, 0.95)
+	sign_l.position = Vector3(0, top + 0.42, 0.1)
+	sign_l.billboard = BaseMaterial3D.BILLBOARD_FIXED_Y if main.vr_rig == null else BaseMaterial3D.BILLBOARD_DISABLED
+	root.add_child(sign_l)
+	# The claw: a carriage on the roof, a cable, a hub and three prongs.
+	var claw := Node3D.new()
+	claw.name = "Claw"
+	root.add_child(claw)
+	var cb := MeshKit.Builder.new()
+	cb.sphere(0.075, MeshKit.at(Vector3(0, 0.2, 0)), gold, 10)
+	cb.cylinder(0.05, 0.08, 0.1, MeshKit.at(Vector3(0, 0.27, 0)), purple, 10)
+	claw.add_child(MeshKit.instance(cb.build(), false))
+	var prongs: Array = []
+	for k in 3:
+		var pv := Node3D.new()
+		pv.position = Vector3(0, 0.2, 0)
+		pv.rotation.y = TAU * k / 3.0
+		var arm := MeshKit.Builder.new()
+		arm.box(Vector3(0.03, 0.2, 0.025), MeshKit.at(Vector3(0, -0.1, 0.0)), Color(0.85, 0.85, 0.9))
+		arm.box(Vector3(0.03, 0.025, 0.07), MeshKit.at(Vector3(0, -0.2, -0.03)), Color(0.85, 0.85, 0.9))
+		var am := MeshKit.instance(arm.build(), false)
+		am.position = Vector3(0, 0, 0.06)
+		pv.add_child(am)
+		claw.add_child(pv)
+		prongs.append(pv)
+	var cable := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.012
+	cm.bottom_radius = 0.012
+	cm.height = 1.0
+	cable.mesh = cm
+	root.add_child(cable)
+	var cart := MeshKit.instance(_grab_cart_mesh(purple, gold), false)
+	root.add_child(cart)
+	# The gold pad in front, with what to do written on it.
+	var pad := Node3D.new()
+	pad.position = FloorGen.to_world(f, 0, Grabber.PAD)
+	var pb := MeshKit.Builder.new()
+	pb.cylinder(Grabber.PAD_R, Grabber.PAD_R, 0.04, MeshKit.at(Vector3(0, 0.02, 0)), Color(0.55, 0.42, 0.15), 24)
+	pb.torus(Grabber.PAD_R, 0.04, MeshKit.at(Vector3(0, 0.05, 0)), gold, 24, 6, true)
+	var pad_m := MeshKit.instance(pb.build(), false)
+	pad.add_child(pad_m)
+	var pl := Label3D.new()
+	pl.font_size = 44
+	pl.pixel_size = 0.0042
+	pl.outline_size = 14
+	pl.modulate = UiKit.GOLD
+	pl.outline_modulate = Color(0, 0, 0, 0.95)
+	pl.position = Vector3(0, 0.08, 0.62)
+	pl.rotation.x = -PI * 0.5
+	pad.add_child(pl)
+	add_child(pad)
+	shop_nodes.append(pad)
+	grab_nodes = {"root": root, "claw": claw, "prongs": prongs, "cable": cable, "cart": cart, "items": {}, "pad": pad_m,
+		"pad_label": pl, "fly": [], "close": 0.0, "last_held": []}
+	_grab_view(0.0)
+
+
+func _grab_cart_mesh(purple: Color, gold: Color) -> ArrayMesh:
+	var b := MeshKit.Builder.new()
+	b.rounded_box(Vector3(0.22, 0.1, 0.22), 0.03, MeshKit.at(Vector3.ZERO), purple.lightened(0.15))
+	b.sphere(0.04, MeshKit.at(Vector3(0, 0.06, 0)), gold, 8, true)
+	return b.build()
+
+
+## Every machine, every frame at a camp: the pile falls into place, the claw follows d_claw, held things ride it,
+## grabbed things fly to their hero, the pad says what to do.
+func _grab_view(delta: float) -> void:
+	if grab_nodes.is_empty() or not is_instance_valid(grab_nodes["root"]):
+		return
+	var gs: Dictionary = net.state_get("d_grab", {})
+	var items: Dictionary = grab_nodes["items"]
+	var want := {}
+	var pk: PackedFloat32Array = gs.get("pile", PackedFloat32Array())
+	var i := 0
+	while i + 4 < pk.size():
+		want[int(pk[i])] = [int(pk[i + 1]), Vector3(pk[i + 2], pk[i + 3], pk[i + 4])]
+		i += 5
+	var held: Array = gs.get("held", [])
+	var held_ids := {}  # id -> its place in the claw (0 = lowest)
+	for h in held:
+		held_ids[int((h as Array)[0])] = held_ids.size()
+		if not want.has(int((h as Array)[0])):
+			want[int((h as Array)[0])] = [int((h as Array)[1]), Vector3.INF]
+	var root: Node3D = grab_nodes["root"]
+	# The claw.
+	var cl: Variant = net.state_get("d_claw", Vector3(0.0, Grabber.TOP_Y, 0.0))
+	var cv: Vector3 = cl if cl is Vector3 else Vector3(0.0, Grabber.TOP_Y, 0.0)
+	var claw: Node3D = grab_nodes["claw"]
+	var tip := Vector3(cv.x, Grabber.BASE_Y + cv.y, cv.z)
+	claw.position = claw.position.lerp(tip, 1.0 - exp(-18.0 * delta)) if delta > 0.0 else tip
+	var roof := Grabber.BASE_Y + Grabber.GLASS_H + 0.02
+	var cart: Node3D = grab_nodes["cart"]
+	cart.position = Vector3(claw.position.x, roof, claw.position.z)
+	var cable: Node3D = grab_nodes["cable"]
+	var hub_y := claw.position.y + 0.3
+	cable.scale = Vector3(1.0, maxf(0.01, roof - hub_y), 1.0)
+	cable.position = Vector3(claw.position.x, (roof + hub_y) * 0.5, claw.position.z)
+	var st := String(gs.get("st", ""))
+	var want_close := 1.0 if st in ["close", "up", "give"] else 0.0
+	grab_nodes["close"] = move_toward(float(grab_nodes["close"]), want_close, delta * 4.0)
+	for pv in grab_nodes["prongs"]:
+		(pv as Node3D).rotation.x = lerpf(-0.55, 0.15, float(grab_nodes["close"]))
+	# The pile.
+	for id in items.keys():
+		if not want.has(id):
+			var gone: Node3D = items[id]
+			items.erase(id)
+			var who := int(gs.get("who", -1))
+			if (grab_nodes["last_held"] as Array).has(id) and main.heroes.has(who):
+				(grab_nodes["fly"] as Array).append([gone, (main.heroes[who] as Node3D).position + Vector3(0, 0.8, 0), 0.0])
+			else:
+				gone.queue_free()
+	for id2 in want:
+		var w: Array = want[id2]
+		var n: Node3D = items.get(id2)
+		if n == null:
+			n = MeshKit.instance(Grabber.mesh(int(w[0])), false)
+			root.add_child(n)
+			items[id2] = n
+			var p0: Vector3 = w[1]
+			n.position = Vector3(p0.x, Grabber.BASE_Y + p0.y + (0.8 if delta > 0.0 else 0.0), p0.z) if p0 != Vector3.INF else tip
+			n.rotation.y = float(id2) * 1.7
+		if held_ids.has(id2):
+			var slot_off := Vector3(0.0, -0.06 - 0.12 * int(held_ids[id2]), 0.0)
+			n.position = n.position.lerp(claw.position + slot_off, 1.0 - exp(-14.0 * delta)) if delta > 0.0 else claw.position + slot_off
+		else:
+			var p: Vector3 = w[1]
+			var goal := Vector3(p.x, Grabber.BASE_Y + p.y, p.z)
+			var xz := Vector2(n.position.x, n.position.z).lerp(Vector2(goal.x, goal.z), 1.0 - exp(-10.0 * delta)) if delta > 0.0 else Vector2(goal.x, goal.z)
+			var y := move_toward(n.position.y, goal.y, delta * 2.2) if n.position.y > goal.y else goal.y
+			n.position = Vector3(xz.x, y, xz.y)
+	grab_nodes["last_held"] = held_ids.keys()
+	# Grabbed things fly to their hero and shrink away.
+	var fly: Array = grab_nodes["fly"]
+	for k in range(fly.size() - 1, -1, -1):
+		var e: Array = fly[k]
+		var fn: Node3D = e[0]
+		e[2] = float(e[2]) + delta
+		var tt := clampf(float(e[2]) / 0.5, 0.0, 1.0)
+		var to_local: Vector3 = root.to_local(e[1])
+		fn.position = fn.position.lerp(to_local + Vector3(0, sin(tt * PI) * 0.6, 0), tt)
+		fn.scale = Vector3.ONE * (1.0 - tt * 0.6)
+		if tt >= 1.0:
+			fn.queue_free()
+			fly.remove_at(k)
+	# The pad.
+	var pl: Label3D = grab_nodes["pad_label"]
+	var left: Dictionary = gs.get("left", {})
+	var any_left := left.values().any(func(n2: Variant) -> bool: return int(n2) > 0)
+	var txt := ""
+	if gs.is_empty():
+		txt = ""
+	elif not bool(gs.get("open", false)):
+		txt = "AFTER THE SPARKS!"
+	elif int(gs.get("who", -1)) >= 0:
+		txt = "STICK + A = GRAB!" if st == "aim" else ""
+	elif any_left:
+		txt = "STAND HERE TO GRAB!"
+	else:
+		txt = "ALL GRABBED!"
+	if pl.text != txt:
+		pl.text = txt
+	var pm: Node3D = grab_nodes["pad"]
+	var on := bool(gs.get("open", false)) and (any_left or int(gs.get("who", -1)) >= 0)
+	pm.scale = Vector3.ONE * ((1.0 + 0.08 * sin(_t * 5.0)) if on and int(gs.get("who", -1)) < 0 else 1.0)
+	pm.visible = true
 
 
 # --- Stairs, shop -------------------------------------------------------------------------------------
@@ -3174,6 +3738,12 @@ func on_request(slot: int, action: String, args: Array) -> void:
 		return
 	var st: Dictionary = stats[slot]
 	match action:
+		"claw":  # SOOT'S GRABBER: the hero at the claw steers it
+			if not grab.is_empty() and int(grab["who"]) == slot and String(grab["st"]) == "aim" and args.size() >= 1 and args[0] is Vector2:
+				grab["stick"] = (args[0] as Vector2).limit_length(1.0)
+		"claw_drop":
+			if not grab.is_empty() and int(grab["who"]) == slot and String(grab["st"]) == "aim" and float(grab["t"]) > 0.3:
+				_grab_drop()
 		"atk":
 			if args.size() >= 2:
 				var shot := String(Classes.info(String(st.get("cls", "knight")))["shot"]) if not _is_knight(slot) else ""
@@ -3442,6 +4012,7 @@ func process(delta: float) -> void:
 	_knight_hearts()
 	_animate_pets(delta)
 	_animate_friend(delta)
+	_grab_view(delta)
 	for n in shop_nodes:
 		var item: Node = n.get_node_or_null("Item")
 		if item != null:
@@ -3583,6 +4154,9 @@ func _knight_hearts() -> void:
 
 
 func camera_target() -> Array:
+	var gc := grab_camera()
+	if not gc.is_empty():
+		return gc
 	var sum := Vector3.ZERO
 	var n := 0
 	var mn := Vector2(INF, INF)
@@ -3617,7 +4191,8 @@ func owned_input(delta: float, h: Hero, slot: int) -> void:
 	var down := bool(sd.get("down", false))
 	var ph := String(net.state_get("d_phase", "play"))
 	var can := not down and ph == "play" and String(net.state_get("phase", "")) == "deep"
-	var mv: Vector2 = party.stick(slot, "move") if can else Vector2.ZERO
+	var at_claw := can and _claw_input(slot, delta)  # SOOT'S GRABBER: the stick and A work the claw
+	var mv: Vector2 = party.stick(slot, "move") if can and not at_claw else Vector2.ZERO
 	var dir := Vector3(mv.x, 0.0, mv.y)
 	if dir.length() < 0.15:
 		dir = Vector3.ZERO
@@ -3627,7 +4202,7 @@ func owned_input(delta: float, h: Hero, slot: int) -> void:
 	_cds[slot] = cd
 	for k in cd.keys():
 		cd[k] = float(cd[k]) - delta
-	if not can:
+	if not can or at_claw:
 		return
 	var yaw := h.rotation.y
 	var fwd := Vector3(sin(yaw), 0.0, cos(yaw))

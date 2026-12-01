@@ -37,12 +37,13 @@ const AREA := 4.4  ## spark spots stay within +-AREA (the room is +-5.5 inside)
 const LAND_Y := 0.3  ## a pickup's resting height (deep.gd _pickups_step)
 const GRAVITY := 12.0  ## deep.gd _pickups_step
 ## [spot, radius] the sparks never land in: the fire, the shop's five stands, the counter and keeper, the stairs, the
-## relic altar's stones, the TOP TIP sign, Cinder and her helper at the back.
+## relic altar's stones, the TOP TIP sign, Cinder and her helper at the back, SOOT'S GRABBER and its pad.
 const KEEP_OUT: Array = [
 	[Vector2(-3.2, 2.8), 1.5], [Vector2(-3.0, 0.2), 0.95], [Vector2(-1.0, 0.2), 0.95], [Vector2(1.0, 0.2), 0.95],
 	[Vector2(3.0, 0.2), 0.95], [Vector2(1.8, 2.5), 0.95], [Vector2(0.0, -2.1), 1.2], [Vector2(0.0, -3.6), 1.8],
 	[Vector2(2.3, 4.2), 0.8], [Vector2(3.6, 3.3), 0.8], [Vector2(4.3, 1.9), 0.8], [Vector2(3.6, -3.6), 0.9],
-	[Vector2(-3.4, -4.2), 0.9], [Vector2(-2.2, -4.4), 0.9]]
+	[Vector2(-3.4, -4.2), 0.9], [Vector2(-2.2, -4.4), 0.9],
+	[Vector2(2.5, -2.1), 0.95], [Vector2(3.6, -2.1), 0.95], [Vector2(3.05, -0.85), 0.75]]  # SOOT'S GRABBER box + pad (grabber.gd)
 const SPACING := 1.4  ## sparks land at least this far apart
 const RING_R := 0.55  ## the landing ring's size
 const START := 2.4  ## seconds after the camp starts (the SHOP banner first)
