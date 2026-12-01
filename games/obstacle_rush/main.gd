@@ -846,9 +846,9 @@ func _exit_tree() -> void:
 
 
 func _warp(r: Runner, p: Vector3) -> void:
-	if r.owned:
-		r.place(p)
-	else:
+	r.place(p)
+	if not r.owned:
+		r.warp_hold.start(p)  # here at once on the host too; the TV machine's old spots are dropped
 		net.event("warp", [r.rid, p])
 	sound_at("boing", p, -4.0, 1.3)
 

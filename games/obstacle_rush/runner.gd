@@ -8,6 +8,7 @@ extends CharacterBody3D
 
 const RunnerLook := preload("res://games/obstacle_rush/runner_look.gd")
 const MeshKit := preload("res://core/mesh_kit.gd")
+const WarpHold := preload("res://core/warp_hold.gd")
 
 const RUN_SPEED := 6.4
 const ACCEL := 40.0
@@ -49,6 +50,7 @@ var _was_floor := true
 var _knock := Vector3.ZERO
 var _spin := 0.0
 var _target := Vector3.ZERO
+var warp_hold := WarpHold.new()  ## the host moved this (remote) runner: drop its owner's old spots (core/warp_hold.gd)
 var _target_yaw := 0.0
 var _anim_t := 0.0
 var _squash := 0.0
@@ -212,6 +214,8 @@ func step(delta: float) -> void:
 
 ## Puppets: glide towards the last network position.
 func set_remote(p: Vector3, yaw: float, state: int) -> void:
+	if not warp_hold.accept(p):
+		return  # from before the host's warp
 	_target = p
 	_target_yaw = yaw
 	tumble_t = TUMBLE_TIME if state == 1 else 0.0
@@ -221,6 +225,7 @@ func set_remote(p: Vector3, yaw: float, state: int) -> void:
 
 ## Every machine: the wobble, run cycle, squash and tumble spin.
 func animate(delta: float) -> void:
+	warp_hold.tick(delta)
 	if not owned:
 		var prev := position
 		position = position.lerp(_target, 1.0 - exp(-16.0 * delta))

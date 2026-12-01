@@ -59,6 +59,7 @@ var off_floor := 0
 var max_foes := 0
 var floors_seen := {}
 var goal_done := false
+var goal_left_t := -1.0  ## host: s since it reached its goal and waits for the TV machines to leave first
 var rumble_fight := 0.0  ## seconds spent fighting in a RUMBLY room (rumble.gd)
 var cage_seen := 0  ## floors this machine built with a caged friend
 var retry_gold := -1  ## BOT_GOAL=retry: gold when the bot wiped the party
@@ -112,6 +113,20 @@ func _ready() -> void:
 
 
 func _watch() -> String:
+	if goal_left_t >= 0.0:  # host: goal reached, waiting for the TV machines to end first
+		goal_left_t += 0.25
+		if int(main.net.peer_count()) == 0 or goal_left_t > 20.0:
+			kit.info("the TV machines %s: checking and ending" % ("left" if int(main.net.peer_count()) == 0 else "are still here after 20 s"))
+			goal_left_t = -1.0
+			_checks()
+			kit.finish()
+		return ""
+	if main.net.mode == "client" and String(main.net.state_get("bot_goal_done", "")) != "" and not goal_done:
+		goal_done = true
+		kit.info("the host reached its goal (%s): ending here with the checks" % String(main.net.state_get("bot_goal_done", "")))
+		_checks()
+		kit.finish()
+		return ""
 	if main.monsters == null:
 		return ""
 	if main.deep != null and main.deep.active:
@@ -163,8 +178,15 @@ func _watch() -> String:
 			if reached:
 				goal_done = true
 				kit.info("GOAL reached: %s" % goal)
-				_checks()
-				kit.finish()
+				if int(main.net.peer_count()) == 0:
+					_checks()
+					kit.finish()
+				else:
+					# Networked: tell the TV machines (they check and end while the run is still live: the host's
+					# checks end the run) and check + leave after them, never first (the joiner of a BOT_GOAL=floor
+					# run failed "host left first", 2026-12-01).
+					main.net.state_set("bot_goal_done", goal)
+					goal_left_t = 0.0
 		return ""
 	max_mons = maxi(max_mons, main.monsters.count())
 	for h in main.heroes.values():
@@ -220,6 +242,8 @@ func _process(delta: float) -> void:
 			idx += 1
 		if main.vr_rig != null:
 			brain.knight(delta)
+		else:
+			brain.watch_knight(delta)  # a TV machine joined to a VR host leaves the knight his monster too
 		return
 	for slot in main.party.local_slots():
 		_tv_bot(slot, delta)

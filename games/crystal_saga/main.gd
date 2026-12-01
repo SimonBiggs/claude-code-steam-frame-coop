@@ -1703,6 +1703,8 @@ func _warp_hero(slot: int, at: Vector3) -> void:
 	var p := spawn_spot(at, slot)
 	if party.is_local(slot) and heroes.has(slot):
 		(heroes[slot] as Hero).position = p
+	elif heroes.has(slot):
+		(heroes[slot] as Hero).warp_remote(p)  # a TV machine's hero: here at once, its old spots dropped (core/warp_hold.gd)
 	net.event("warp", [slot, p])
 	sparkle_all(p + Vector3(0, 0.5, 0), party.color_of(slot), 16)
 

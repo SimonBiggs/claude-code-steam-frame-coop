@@ -10,6 +10,7 @@ extends CharacterBody3D
 ## hider who rings the jail bell lets them all out.
 ## The seeker can SNIFF (Q / LB, or in VR put your left hand on your nose): hiders close by sneeze.
 const UiKit := preload("res://core/ui_kit.gd")
+const WarpHold := preload("res://core/warp_hold.gd")
 
 const HIDER_SPEED := 4.2
 const SEEKER_SPEED := 3.8
@@ -107,6 +108,7 @@ var bot_fire := false  # test hooks: the headless bot holds buttons for this pla
 var bot_alt := false
 var mouse_look := false
 var net_target := Vector3.ZERO
+var warp_hold := WarpHold.new()  ## host teleported this TV player: drop its snapshots from before (core/warp_hold.gd)
 var net_started := false
 var net_head := Transform3D()
 var net_hand := Transform3D()
@@ -431,6 +433,7 @@ func _input(event: InputEvent) -> void:
 
 func _physics_process(delta: float) -> void:
 	flash_t -= delta
+	warp_hold.tick(delta)
 	taunt_cd = maxf(0.0, taunt_cd - delta)
 	prop_hold_t -= delta
 	torch_flash = maxf(0.0, torch_flash - delta * 3.0)
@@ -856,6 +859,8 @@ func teleport(pos: Vector3, new_yaw: float) -> void:
 		xr_origin.global_position += Vector3(pos.x - head.x, 0.0, pos.z - head.z)
 	global_position = Vector3(pos.x, 0.0, pos.z)
 	net_target = global_position
+	if remote:
+		warp_hold.start(global_position)
 	velocity = Vector3.ZERO
 	_update_camera(0.0)
 
@@ -899,6 +904,8 @@ func net_state() -> Array:
 
 ## Host: latest position and view of a TV player.
 func apply_remote_state(pos: Vector3, new_yaw: float, new_pitch: float) -> void:
+	if not warp_hold.accept(pos):
+		return  # from before the host's teleport
 	net_target = Vector3(pos.x, 0.0, pos.z)
 	yaw = new_yaw
 	pitch = new_pitch

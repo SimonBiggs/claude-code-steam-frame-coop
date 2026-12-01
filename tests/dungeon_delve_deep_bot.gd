@@ -172,7 +172,7 @@ func hero(slot: int, delta: float, index: int) -> void:
 	# Monsters in my room (leaving the knight his).
 	var foe := _pick_foe(pos, my_room, knight_foe if _knights_foe(knight_foe) else -1)
 	if foe >= 0 and _knights_foe(foe):  # his is the last one: keep him company while he gets there
-		_go(slot, h, dp._feet_of(0), 1.6, delta)
+		_go(slot, h, knight_feet(), 1.6, delta)
 		return
 	if foe >= 0:
 		_fight(slot, h, foe, st, delta)
@@ -433,10 +433,44 @@ func _pick_foe(pos: Vector3, room: int, skip: int = -1) -> int:
 	return skip if best < 0 and skipped else best
 
 
+## Where the VR knight stands, on any machine: the host's own rig, or (a TV machine joined to a VR host) the host's
+## avatar. INF = no VR knight in this game. (A TV machine used to think there was none, so its bots took every
+## monster and the knight of a VR host + TV joiner run got 0 hits: multibot BOT_GOAL=floor, 2026-12-01.)
+func knight_feet() -> Vector3:
+	if main.vr_rig != null:
+		return deep()._feet_of(0)
+	var av: Node3D = main.get("avatar")
+	if av != null and av.visible and bool(av.get("_has_pose")):
+		var hp: Vector3 = (av.get("head") as Node3D).global_position
+		return Vector3(hp.x, 0.0, hp.z)
+	return Vector3.INF
+
+
+## The knight is up (every machine: the shared d_stats).
+func _knight_up() -> bool:
+	var st := _stats(0)
+	return not st.is_empty() and not bool(st.get("down", false))
+
+
+## A TV machine joined to a VR host: follow which monster the host's knight bot is walking to (the same choice,
+## _pick_foe from his feet, over the mirrored monsters), so this machine's bots leave it to him too (KNIGHT_SHARE).
+func watch_knight(delta: float) -> void:
+	var dp := deep()
+	var feet := knight_feet()
+	if main.vr_rig != null or feet == Vector3.INF or dp.f.is_empty() or not _knight_up():
+		knight_foe = -1
+		return
+	knight_foe_t += delta
+	var foe := _pick_foe(feet, FloorGen.room_at(dp.f, feet))
+	if foe != knight_foe:
+		knight_foe_t = 0.0
+	knight_foe = foe
+
+
 ## Is `id` the monster the fake VR knight is on his way to, still his to hit (KNIGHT_SHARE)?
 func _knights_foe(id: int) -> bool:
 	var dp := deep()
-	if id < 0 or id != knight_foe or main.vr_rig == null or not dp._alive(0) or knight_foe_t > KNIGHT_SHARE:
+	if id < 0 or id != knight_foe or knight_feet() == Vector3.INF or not _knight_up() or knight_foe_t > KNIGHT_SHARE:
 		return false
 	return dp.foes.mons.has(id) and not Foes.is_boss(int(dp.foes.mons[id]["kind"]))
 
