@@ -65,6 +65,11 @@ and `net.send_action(action, args, index)` (client → host). `net.mode` is
 `"local" | "host" | "client"` and `net.connected` is a bool.
 Pattern: the TV player's **own movement is client-side** (instant). The host decides hits, damage,
 score and game over. Use visual-only "ghost" copies of host objects on the client.
+**The host moving a TV player's body** (warp to the next floor, jail, respawn): place it on the host too AND hold it
+with `core/warp_hold.gd` (`hold.start(p)`; `if not hold.accept(p): return` in the remote-position setter;
+`hold.tick(delta)`), and send the event to the owner. The owner's snapshots from before the move still carry the old
+spot for a round trip; taking them woke the wrong room in Dungeon Delve and stranded the party (2026-12-01).
+tests/warp_hold_test.gd fails a game that sends `net.event("warp"/"teleport", ...)` without it.
 
 ## VR (Steam Frame, OpenXR via SteamVR)
 

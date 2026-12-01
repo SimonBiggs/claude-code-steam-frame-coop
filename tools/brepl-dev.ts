@@ -874,6 +874,36 @@ export const LAND_GUARDS: Record<string, { name: string; scene: string; env: Rec
     env: { DD_MODE: "brave", DD_FLOOR: "8", BOT_GOAL: "guard", DD_RELICS: "all", BOT_PLAYERS: "4", DD_SEED: "111", BOT_END: "1700" } }],
 };
 
+/** Networked guard runs (2026-12-01): bugs that only show with a host and a joining machine (Dungeon Delve seed 432278:
+ *  a TV machine's stale hero spot woke the next floor's room 2 behind a puzzle door, so the party was stranded with a
+ *  blank guide; a VR host's knight got 0 hits and a BOT_GOAL host left before its joiner). dev.land runs them (in
+ *  staging, tools/multibot.ts) when a branch touches the game; dev.netGuard(game) runs them by hand. */
+export const NET_GUARDS: Record<string, { name: string; scene: string; joiners: number; seconds: number; env?: Record<string, string>;
+  hostEnv?: Record<string, string>; joinEnv?: Record<string, string> }[]> = {
+  dungeon_delve: [
+    { name: "net-vr-432278", scene: "res://tests/dungeon_delve_bot.tscn", joiners: 1, seconds: 300, env: { DD_SEED: "432278" },
+      hostEnv: { DD_MODE: "brave", BOT_VR: "1", BOT_END: "260" }, joinEnv: { BOT_END: "235" } },
+    { name: "net-vr-floor", scene: "res://tests/dungeon_delve_bot.tscn", joiners: 1, seconds: 240,
+      hostEnv: { DD_MODE: "brave", BOT_VR: "1", BOT_GOAL: "floor" } },
+  ],
+};
+
+export async function netGuardRun(ng: (typeof NET_GUARDS)[string][number], project = STAGE) {
+  const t0 = Date.now();
+  const g = await runGroup({ scene: ng.scene, project, joiners: ng.joiners, seconds: ng.seconds, env: ng.env, hostEnv: ng.hostEnv, joinEnv: ng.joinEnv, quiet: true });
+  const bad = g.machines.filter((m: any) => !m.pass).map((m: any) => `${m.machine}: ${m.result} ${[...m.failed, ...m.errors].slice(0, 3).join("; ")}`);
+  for (const [k, a] of Object.entries(g.agree) as [string, any][]) if (!a.ok) bad.push(`agree ${k}: ${a.values.join(" / ")}`);
+  const pass = g.pass && bad.length === 0;
+  return { pass, summary: `${pass ? "ok" : "FAIL"} ${g.machines.map((m: any) => `${m.machine} ${m.result}`).join(", ")} (${Math.round((Date.now() - t0) / 1000)} s, /tmp/multibot-${g.port})${bad.map(b => "\n  " + b).join("")}` };
+}
+
+/** Run a game's networked guard runs now (in staging, or project). */
+export async function netGuard(game: string, project = STAGE) {
+  const out: Record<string, string> = {};
+  for (const ng of NET_GUARDS[game] ?? []) out[ng.name] = (await netGuardRun(ng, project)).summary;
+  return out;
+}
+
 export async function guardRun(gb: (typeof LAND_GUARDS)[string][number], project = STAGE) {
   const env = Object.entries(gb.env).map(([k, v]) => `${k}=${v}`).join(" ");
   const t0 = Date.now();
@@ -900,7 +930,7 @@ export async function guard(game: string, project = STAGE) {
 /** Repo-wide guard tests every landing runs (2026-11-11: gen_budget_test failed on main unnoticed because no landing
  *  ran it; each of these took < 45 s on all of main then). lan_update_test stays out: it compiles a deliberately broken
  *  script, whose expected "Parse Error" would read as a SCRIPT ERROR here. */
-export const REPO_GUARDS = ["vr_watch_test", "gen_budget_test", "who_test", "who_net_test", "classic_seats_test", "menu_test", "party_stale_press_test", "bg_gen_test", "engine_sys_test", "engine_ui_test", "pause_banner_test", "contrast_test", "vr_wrist_menu_test", "bot_phase_watch_test", "season_override_test", "vertex_color_srgb_test", "net_mode_sync_test", "forced_mode_test", "thread_quit_test", "telemetry_coverage_test", "see_through_prio_test", "shared_scripts_test", "story_queue_test", "arcade_frame_time_test", "pick_pull_test", "first_goal_test", "gdev_reload_test", "lobby_send_test", "open_game_test"];
+export const REPO_GUARDS = ["vr_watch_test", "gen_budget_test", "who_test", "who_net_test", "classic_seats_test", "menu_test", "party_stale_press_test", "bg_gen_test", "engine_sys_test", "engine_ui_test", "pause_banner_test", "contrast_test", "vr_wrist_menu_test", "bot_phase_watch_test", "season_override_test", "vertex_color_srgb_test", "net_mode_sync_test", "forced_mode_test", "thread_quit_test", "telemetry_coverage_test", "see_through_prio_test", "shared_scripts_test", "story_queue_test", "arcade_frame_time_test", "pick_pull_test", "first_goal_test", "gdev_reload_test", "lobby_send_test", "open_game_test", "warp_hold_test"];
 
 /** Lone flat player (2026-11-11, cove-deep2: a lone Deck gunner ran out of cannonballs, a solo VR host stayed in
  *  practice forever): ONE Deck player, no VR, nobody else (DUO_SOLO=1 DUO_MACHINE_KIND=deck BOT_PLAYERS=1), the
@@ -1139,6 +1169,14 @@ export async function land(branch: string, genTests: string[], botId: string, ot
       ok &&= r.pass;
     }
   }
+  for (const [game, nguards] of Object.entries(NET_GUARDS)) {
+    if (botId !== game && !touched.includes(`games/${game}/`)) continue;
+    for (const ng of nguards) {
+      const r = await netGuardRun(ng);
+      out[`netguard:${ng.name}`] = r.summary;
+      ok &&= r.pass;
+    }
+  }
   if (!ok) return { stop: "tests", out, res };
   // The message goes through a file: JSON.stringify'd "\n" stays a literal backslash-n inside bash quotes
   // (2026-10-29: a merge subject read "...tests)\n\nCo-Authored-By...").
@@ -1162,6 +1200,7 @@ export function help() {
   dev.favourites({full?})            who plays what: MEASURED play first (30 days), per person + TV, arcade est vs measured; chatter = talk, not play (play-record)
   dev.lone(ids?) / dev.loneRun(id, project?)  lone flat player check (one Deck player, no VR, nobody else): rounds advance, never frozen (dev.land runs it)
   dev.guard(game)                    a game's long guard bots (LAND_GUARDS; dev.land runs them when a branch touches the game)
+  dev.netGuard(game)                 a game's networked guard runs (NET_GUARDS, tools/multibot.ts; dev.land runs them too)
   dev.nightly(tests?)                full sweep of every test (every seed/date; landings run GEN_QUICK samples); nightly at 03:30
   dev.debt()                         tech-debt scan: {clean, issues:[{kind, what, fix}]} (fix them straight away)
   dev.bots.list() / .run(id, {net, joiners}) / .all({only, net, concurrency})   headless bot tests in staging (net: host + joiners, tools/multibot.ts)
