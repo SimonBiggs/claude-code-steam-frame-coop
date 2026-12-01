@@ -10,6 +10,7 @@ extends Node3D
 
 const Creatures := preload("res://core/creatures.gd")
 const MeshKit := preload("res://core/mesh_kit.gd")
+const WarpHold := preload("res://core/warp_hold.gd")
 
 const SPEED := 3.4
 const RADIUS := 0.32
@@ -30,6 +31,7 @@ var moving := 0.0
 var _target := Vector3.ZERO
 var _target_yaw := 0.0
 var _has_target := false
+var warp_hold := WarpHold.new()  ## the host moved this (remote) hero: drop the owner's old spots until it catches up
 var down := false  ## knocked out (deep)
 var hurt_t := 0.0  ## blinking after a hit
 var push_v := Vector3.ZERO
@@ -155,7 +157,18 @@ func step(delta: float, dir: Vector3, clamp: Callable) -> void:
 
 
 ## Mirror: where the owner says the hero is.
+## Host: put a hero another machine drives at `p` now (the warp event moves it there); its snapshots from before
+## the warp are dropped (core/warp_hold.gd), so the host never acts on the old spot.
+func warp_remote(p: Vector3) -> void:
+	position = p
+	_target = p
+	_has_target = true
+	warp_hold.start(p)
+
+
 func set_remote(p: Vector3, yaw: float, dizzy: bool) -> void:
+	if not warp_hold.accept(p):
+		return  # from before the host's warp
 	if not _has_target or p.distance_to(position) > 4.0:
 		position = p
 	_target = p
@@ -181,6 +194,7 @@ func bonk_anim() -> void:
 
 func animate(delta: float) -> void:
 	safe_t = maxf(0.0, safe_t - delta)
+	warp_hold.tick(delta)
 	if not owned and _has_target:
 		var k := 1.0 - exp(-14.0 * delta)
 		var before := position
