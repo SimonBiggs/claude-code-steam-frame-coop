@@ -4,6 +4,8 @@
 #
 #   deck-game-check            check this machine (exit 0 = a game, 1 = none)
 #   deck-game-check --filter   classify "PID ARGS" lines from stdin (ps -eo pid=,args= format; tests use it)
+#   deck-game-check --busy     someone is playing: a game now, or one closed under DECK_BUSY_GRACE_S (600 s) ago
+#                              ("just-closed EPOCH NAME"): use deck_busy before anything that would disturb them
 #   tests: family-link autofix-test (fixture ps lines: sandboxes, idle SteamVR, test Godots, real games)
 #   in a remote script:        ssh deck bash -s <<EOF
 #                              $(cat ~/.local/bin/deck-game-check)
@@ -26,13 +28,15 @@
 # blocked samuel-deck's auto-fix for hours ("waiting - bwrap is running", 2026-11-29). Then an idle SteamVR
 # (reaper AppId=250820 -> vrstartup.sh) held off every Steam Machine auto-fix from 03:49 on 2026-11-30.
 
+# Steam tool apps, never games: 0, Steamworks Common, Steam Linux Runtime 1-4, Proton 7/9/10/11/Exp/Hotfix, and
+# 250820 = SteamVR (the runtime, not a VR game). Used by deck_game_filter and deck_recent_filter.
+DECK_TOOL_APPS="0 228980 1070560 1391110 1628350 4183110 1493710 1887720 2180100 2348590 2805730 3658110 4628710 \
+858280 930400 961940 1054830 1113280 1245040 1420170 1580130 1826330 1161040 250820"
+
 deck_game_filter() {
-  awk '
+  awk -v toolapps="$DECK_TOOL_APPS" '
   BEGIN {
-    # Steam tool apps, never games: 0, Steamworks Common, Steam Linux Runtime 1-4, Proton 7/9/10/11/Exp/Hotfix
-    n = split("0 228980 1070560 1391110 1628350 4183110 1493710 1887720 2180100 2348590 2805730 3658110 4628710 " \
-              "858280 930400 961940 1054830 1113280 1245040 1420170 1580130 1826330 1161040 " \
-              "250820", t, " ")                               # 250820 = SteamVR (the runtime, not a VR game)
+    n = split(toolapps, t, " ")
     for (i = 1; i <= n; i++) toolapp[t[i]] = 1
     n = split("bwrap srt-bwrap pv-bwrap pv-adverb xdg-dbus-proxy flatpak flatpak-portal flatpak-session-helper " \
               "steam steamwebhelper steam-runtime-launch-client steam-runtime-supervisor steam-runtime-launcher-service " \
@@ -104,8 +108,66 @@ deck_game() {
   printf '%s\n' "$p" | awk -v drop="$drop" '{ if (index(drop, " " $1 " ") == 0) print }' | deck_game_filter
 }
 
+# deck_busy: "is someone playing?" for anything that would disturb them (installs, brepl restarts and module syncs,
+# Steam restarts for new shortcuts). A game running now (its process line), or else one that CLOSED under
+# DECK_BUSY_GRACE_S ago: "just-closed EPOCH NAME" (NAME: the Steam app's name, or the process line last seen). Between two games the Deck sits idle in the library for a few
+# minutes while they pick the next one. 2026-12-01 nathanael-deck: family-link's install auto-fix saw StarBirds at
+# 07:19:15 and waited, StarBirds closed at 07:19:19, and its module sync saw "idle" at 07:20:03 and copied + reloaded
+# brepl modules; Nathanael started Wielders of the Essence at 07:23:20. deck_game (save backups) is still "right now".
+# Where a game closed: Steam's "Removing process N for gameID ID" lines in the user journal (tool apps skipped), and
+# for anything else the stamp deck_busy leaves whenever it sees a game (DECK_GAME_STATE).
+DECK_BUSY_GRACE_S=${DECK_BUSY_GRACE_S:-600}
+
+deck_recent_filter() {   # stdin: journalctl -o short-unix lines; $1 = now, $2 = grace s -> "EPOCH APPID" of the latest close
+  awk -v now="$1" -v grace="$2" -v toolapps="$DECK_TOOL_APPS" '
+  BEGIN { n = split(toolapps, t, " "); for (i = 1; i <= n; i++) toolapp[t[i]] = 1; best = 0 }
+  match($0, /Removing process [0-9]+ for gameID [0-9]+/) {
+    s = substr($0, RSTART, RLENGTH); id = s; sub(/.* /, "", id); ts = $1 + 0
+    if (id in toolapp || ts > now + 5 || now - ts > grace) next
+    if (ts >= best) { best = ts; bid = id }
+  }
+  END { if (best) printf "%d %s\n", best, bid }'
+}
+
+deck_app_name() {   # Steam app id -> its name from appmanifest_ID.acf ("Steam app ID" when unknown, e.g. a shortcut)
+  local f n
+  for f in "$HOME"/.local/share/Steam/steamapps/appmanifest_"$1".acf /run/media/*/steamapps/appmanifest_"$1".acf \
+           /run/media/*/*/steamapps/appmanifest_"$1".acf; do
+    [ -r "$f" ] || continue
+    n=$(sed -n 's/^[[:space:]]*"name"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$f" | head -1)
+    [ -n "$n" ] && { printf '%s\n' "$n"; return; }
+  done
+  printf 'Steam app %s\n' "$1"
+}
+
+deck_busy() {
+  local g now grace=$DECK_BUSY_GRACE_S st=${DECK_GAME_STATE:-$HOME/.cache/deck-game-check} r ts id stamp
+  now=${DECK_GAME_NOW:-$(date +%s)}
+  g=$(deck_game)
+  if [ -n "$g" ]; then
+    mkdir -p "$st" 2>/dev/null && printf '%s\t%s\n' "$now" "$g" > "$st/last-game" 2>/dev/null
+    printf '%s\n' "$g"; return
+  fi
+  r=$(if [ -n "${DECK_GAME_JOURNAL:-}" ]; then cat "$DECK_GAME_JOURNAL"
+      else journalctl --user -q -o short-unix --since "@$((now - grace))" 2>/dev/null; fi | deck_recent_filter "$now" "$grace")
+  if [ -n "$r" ]; then
+    read -r ts id <<< "$r"
+    printf 'just-closed %s %s\n' "$ts" "$(deck_app_name "$id")"; return
+  fi
+  if [ -r "$st/last-game" ]; then   # a game the journal doesn't name (seen running by an earlier check)
+    IFS=$'\t' read -r stamp g < "$st/last-game"
+    if [ -n "$stamp" ] && [ $((now - stamp)) -le "$grace" ] && [ $((now - stamp)) -ge 0 ]; then
+      printf 'just-closed %s %s\n' "$stamp" "$g"   # its process line (family-link game_name makes it readable)
+    fi
+  fi
+}
+
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
-  if [ "${1:-}" = "--filter" ]; then g=$(deck_game_filter); else g=$(deck_game); fi
+  case "${1:-}" in
+    --filter) g=$(deck_game_filter) ;;
+    --busy) g=$(deck_busy) ;;
+    *) g=$(deck_game) ;;
+  esac
   [ -n "$g" ] && printf '%s\n' "$g"
   [ -n "$g" ]
 fi

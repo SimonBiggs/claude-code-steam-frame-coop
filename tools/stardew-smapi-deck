@@ -193,7 +193,7 @@ QG=$(printf %q "$G")
 GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
 [ -r "$GAMECHECK" ] || { echo "⚠⚠ $0: $GAMECHECK missing - can't tell if a game is running; not touching Steam" >&2; exit 1; }
 GAMECHK="$(cat "$GAMECHECK")
-[ -n \"\$(deck_game)\" ]"
+[ -n \"\$(deck_busy)\" ]"   # a game now, or one closed under 10 min ago (they may be picking the next)
 steam_cycle_set() {
   local ST MODE R
   ST=$("${SSH[@]}" "$D" bash -s <<EOF

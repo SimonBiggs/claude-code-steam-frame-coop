@@ -20,12 +20,16 @@
                                            Drift it knows how to fix is fixed by itself (AUTOFIX lines under the ALERT):
                                            old brepl core or brepl.service stopped -> `install`; no living-room
                                            Wi-Fi priority -> living-room-wifi.sh; Deck renamed -> `deck-addr --fix`. At
-                                           most once per Deck per fix per hour, never while a game runs on that Deck
-                                           (deck-game-check: real games only, not sandboxes/launchers; retried every check). Log: ~/.cache/family-link/autofix.log.
+                                           most once per Deck per fix per hour, never while someone plays on that Deck
+                                           (deck-game-check deck_busy: a real game now, or one closed under 10 min ago -
+                                           the gap between two games is not idle; retried every check). Log: ~/.cache/family-link/autofix.log.
                                            A fix that worked re-checks the Deck and clears its ALERT (OK line) at once.
-                                           Old brepl modules (.ts): copied quietly to every idle Deck ~1 min after they
+                                           Old brepl modules (.ts): pushed quietly to every idle Deck ~1 min after they
                                            change here (ModuleSync, MODSYNC lines in the log); ALERT only if a sync fails
-                                           or an idle Deck stays behind 15+ min. Never while a game runs.
+                                           or an idle Deck stays behind 15+ min. Never while someone plays. Install and
+                                           ModuleSync share ONE brepl push: core + modules together, then a reload, or a
+                                           restart when the core changed / brepl runs an older core / a reload failed;
+                                           new files that won't load are rolled back. brepl never runs half old, half new.
                                            Restart-safe: alerts already shown (alerts.json, autofix-said.json) aren't re-printed
                                            when the Monitor is re-armed; changes/OK/AUTOFIX results are; REMINDER every 4 h
                                            (never of an alert under 15 min old or whose fix is running).
@@ -75,13 +79,6 @@ def rsync(srcs, dest, extra=(), timeout=None):
     if r.returncode:
         raise RuntimeError(f"rsync -> {dest}: {r.stderr.strip()[-300:]}")
     return r
-
-
-def rsync_changed(out):
-    """File names whose CONTENT rsync --itemize-changes copied. A push to a Deck itemizes as '<fc...' (sent), a pull
-    as '>fc...' (2026-11-30: install looked for '>f' only, so 'brepl core updated' never showed for a Deck)."""
-    return [l.split(None, 1)[1].strip().split("/")[-1] for l in out.splitlines()
-            if len(l) > 3 and l[0] in "<>" and l[1] == "f" and l[2] in "c+" and " " in l]
 
 
 def kit_block():
@@ -152,17 +149,20 @@ def install(deck, now=False):
     if r.stdout.strip() != mine:
         say(f"copying bun {mine}")
         rsync([os.path.realpath(f"{HOME}/.local/bin/bun")], f"{deck}:.local/bin/bun", ["--chmod=u+rwx,go+rx", "--perms"])
-    # brepl core (replaced copies backed up on the Deck)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    bk = ["--backup", f"--backup-dir=/home/deck/.local/state/family-link/backup/{stamp}"]  # absolute: rsync resolves a relative one against the destination dir
-    changed = []
-    for rel in brepl_core():
-        out = rsync([f"{HOME}/{rel}"], f"{deck}:{rel}", bk + ["--itemize-changes"]).stdout
-        if rsync_changed(out):  # content, not just mtime
-            changed.append(rel.split("/")[-1])
-    if changed:
-        say("brepl core updated: " + ", ".join(changed))
+    # brepl core + modules: ONE step (brepl_push), the running brepl left on one version. Only restarts it when no game
+    # runs (a manual install mid-game copies nothing of brepl's and says so; the watch finishes it when idle).
     rsync([f"{HOME}/.config/systemd/user/brepl.service"], f"{deck}:.config/systemd/user/brepl.service")
+    sh(deck, "systemctl --user daemon-reload")
+    g = game_running(deck)
+    brepl_waiting = ""
+    try:
+        ok, detail = brepl_push(deck, restart_ok=(g == ""))
+        say(f"brepl: {detail}")
+        if not ok:
+            raise RuntimeError(f"brepl push: {detail}")
+    except BreplBusy as e:
+        brepl_waiting = f"{e}" + (f" ({busy_text(g)})" if g else "")
+        say(f"brepl: NOT updated now: {brepl_waiting}; the watch retries when the Deck is idle")
     # shared device base (desk/mc/mcsim modules, uinput-ctl, screen-rec, guide, uv): mc-kit's job, one copy of that logic
     r = subprocess.run([shutil.which("mc-kit") or f"{HOME}/.local/bin/mc-kit", "install", deck, "--base"], capture_output=True, text=True)
     for line in (r.stdout + r.stderr).strip().splitlines():
@@ -171,13 +171,14 @@ def install(deck, now=False):
         raise RuntimeError("mc-kit install --base failed")
     rsync([f"{HOME}/.local/bin/tv-shot"], f"{deck}:.local/bin/tv-shot", ["--chmod=u+rwx,go+rx", "--perms"])
     say(sh(deck, "python3 -", input=DOC_FIX.replace("sys.stdin.read()", repr(kit_block()))).stdout.strip())
-    sh(deck, "chmod +x ~/.local/bin/brepl ~/.local/bin/uinput-ctl ~/.local/bin/tv-shot; touch ~/from-steam-machine.txt ~/to-steam-machine.txt")
+    # only when needed: a chmod changes the core's ctime, and a newer ctime than brepl's start reads as "runs an old core"
+    sh(deck, "for f in ~/.local/bin/brepl ~/.local/bin/uinput-ctl ~/.local/bin/tv-shot; do [ ! -e \"$f\" ] || [ -x \"$f\" ] || chmod +x \"$f\"; done; "
+             "touch ~/from-steam-machine.txt ~/to-steam-machine.txt")
     # brepl.service: enable; start only if not running (a running REPL keeps a Deck Claude's state)
     r = sh(deck, "systemctl --user daemon-reload; systemctl --user enable brepl.service 2>/dev/null; "
                  "systemctl --user is-active -q brepl.service && echo running || { systemctl --user start brepl.service; sleep 2; systemctl --user is-active brepl.service; }")
     st = r.stdout.strip()
-    say(f"brepl.service: {st}" + (" (core changed: takes effect at its next restart, `systemctl --user restart brepl` there)"
-                                   if changed and st == "running" and ".local/bin/brepl" in changed else ""))
+    say(f"brepl.service: {st}")
     say(sh(deck, "python3 -", input=MCP_FIX).stdout.strip())
     # hostname map for status/watch (peers.ts names itself by /etc/hostname)
     hn = sh(deck, "cat /etc/hostname").stdout.strip()
@@ -191,6 +192,9 @@ def install(deck, now=False):
     for p in (f"{PENDING}/{deck}-family-link.sh",):
         if os.path.exists(p) and not now:
             os.remove(p)
+    if brepl_waiting:
+        say("done, except brepl (see above)")
+        return 1
     say("done")
     return 0
 
@@ -267,11 +271,18 @@ def wifi_cell(d, kv, seen):
 # brepl crash loops (2026-11-28: samuel-deck's brepl.service restarted 43,000+ times on one bad channel.jsonl line
 # and nothing noticed). status shows them in the brepl column; watch posts an ALERT line (BREPL_CHECK_S).
 BREPL_HEALTH = r'''echo "nr=$(systemctl --user show brepl.service -p NRestarts --value 2>/dev/null) sub=$(systemctl --user show brepl.service -p SubState --value 2>/dev/null) core=$(md5sum ~/.local/bin/brepl 2>/dev/null | cut -c1-12)"'''
+# corestale=1: the brepl server started BEFORE ~/.local/bin/brepl last changed (ctime: rsync -t keeps the hub's mtime),
+# so it still runs an older core than the file on disk. Copying a core never restarted it ("takes effect at its next
+# restart"): nathanael-deck ran its 2026-11-28 core under 11-29 files, and new modules failed to load on it.
+CORESTALE = r'''pid=$(systemctl --user show brepl.service -p MainPID --value 2>/dev/null); et=""
+[ "${pid:-0}" -gt 0 ] 2>/dev/null && et=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')
+[ -n "$et" ] && [ -e ~/.local/bin/brepl ] && echo "corestale=$(( $(stat -c %Z ~/.local/bin/brepl) > $(date +%s) - et + 2 ? 1 : 0 ))"
+'''
 # Decks (watch): plus the service state, every brepl core file's md5 (a stale module is drift too, not only the CLI)
 # and the living-room Wi-Fi preference count, so watch can fix what `install` / living-room-wifi.sh would fix.
 def deck_health():
     return (BREPL_HEALTH.replace('"nr=', '"act=$(systemctl --user is-active brepl.service 2>/dev/null) nr=')
-            + "\ncd ~ && md5sum " + " ".join(brepl_core()) + " 2>/dev/null | sed 's/^/md5 /'\n"
+            + "\n" + CORESTALE + "cd ~ && md5sum " + " ".join(brepl_core()) + " 2>/dev/null | sed 's/^/md5 /'\n"
             + "echo \"wifipref=$(nmcli -t -f NAME,AUTOCONNECT-PRIORITY con show 2>/dev/null | grep -c '^MeshachHadassahLivingRoom.*:\\(9[0-9]\\|100\\)$')\"\n")
 BREPL_LOOP_RESTARTS = 5      # more automatic restarts than this since the last start = crash loop
 BREPL_CHECK_S = 600
@@ -317,6 +328,8 @@ def drifts(kv, core=None, md5s=None, deck=True):
         out.append(("install", f"not running ({kv['act']}) - family-link install"))
     if core and kv.get("core") not in (None, "", "none", core):
         out.append(("install", "old brepl core - family-link install"))
+    elif deck and kv.get("corestale") == "1" and kv.get("act", "active") == "active":
+        out.append(("install", "brepl still runs an older core than its file (needs a restart) - family-link install"))
     if md5s and kv.get("md5") is not None:
         old = [f.split("/")[-1] for f, m in md5s.items() if kv["md5"].get(f) != m and f != ".local/bin/brepl"]
         if old:
@@ -470,7 +483,8 @@ ALERT_STATE = f"{STATE}/alerts.json"          # standing ALERTs already shown (s
 REMIND_S = 4 * 3600                           # one REMINDER line of standing alerts at most this often
 REMIND_MIN_AGE_S = 15 * 60                    # never remind of an alert this fresh (it was just announced)
 AUTOFIX_EVERY_S = 3600          # at most one attempt per Deck per fix kind per hour
-# One rule for "a game is running": deck-game-check (next to this script; game-deploy-deck / ow-mods-sync /
+# One rule for "someone is playing": deck-game-check's deck_busy (a game now, or one that closed under 10 min ago, so
+# the gap between two games is not "idle"; 2026-12-01 nathanael-deck) (next to this script; game-deploy-deck / ow-mods-sync /
 # stardew-smapi-deck use the same file). It is sent on stdin (bash -s), never in the ssh command line, and runs ps
 # before classifying, so it never sees itself. It counts real games only: the old pgrep regex counted a 2-day-old
 # flatpak `bwrap -- mcpelauncher-ui-qt` (the launcher UI) and kept samuel-deck's auto-fix waiting for hours.
@@ -478,15 +492,24 @@ GAME_CHECK_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dec
 def game_check_script():
     """Read fresh every time: a long-running `family-link watch` picks up a reinstalled deck-game-check at once
     (2026-11-30: the SteamVR fix would otherwise wait for a watch restart)."""
-    return open(GAME_CHECK_FILE).read() + '\necho "game=$(deck_game)"\n'
+    return open(GAME_CHECK_FILE).read() + '\necho "game=$(deck_busy)"\n'
+
+
+JUST_CLOSED = " closed at "   # in a game_name: the game ended under DECK_BUSY_GRACE_S ago (deck_busy "just-closed")
 
 
 def game_name(line):
-    """'game=<pgrep -a line>' -> a short readable name ('' = no game)."""
+    """'game=<deck_busy line>' -> a short readable name ('' = no game). A game that just closed (deck_busy
+    'just-closed EPOCH NAME|PROCESS LINE') -> 'NAME closed at HH:MM:SS' (busy_text says why that is still busy)."""
     g = line.strip()
     g = g[5:] if g.startswith("game=") else g
     if not g:
         return ""
+    m = re.match(r"just-closed (\d+) (.*)", g)
+    if m:
+        what = m.group(2).strip()
+        name = game_name(what) if re.match(r"\d+\s", what) else what
+        return f"{name or 'a game'}{JUST_CLOSED}{time.strftime('%H:%M:%S', time.localtime(int(m.group(1))))}"
     names = [n for n in re.findall(r"steamapps[/\\]common[/\\]([^/\\'\"]+)", g, re.I)
              if not re.match(r"(SteamLinuxRuntime|Proton|Steamworks)", n)]   # the runtime + Proton come first in a launch line
     if names:
@@ -498,8 +521,24 @@ def game_name(line):
     return os.path.basename(parts[1] if len(parts) > 1 and parts[0].isdigit() else parts[0])[:40] or "a game"
 
 
+def busy_text(g, deck=""):
+    """Why a Deck counts as busy, from game_running(): 'X is running on D' / 'X closed at T on D (...)'."""
+    on = f" on {deck}" if deck else ""
+    if JUST_CLOSED in g:
+        return f"{g.replace(JUST_CLOSED, ' closed' + on + ' at ')} (the next game may follow; idle after {game_grace_min()} min)"
+    return f"{g} is running{on}"
+
+
+def game_grace_min():
+    """deck-game-check's DECK_BUSY_GRACE_S in minutes (one number, read from that file)."""
+    m = re.search(r"DECK_BUSY_GRACE_S:-(\d+)", open(GAME_CHECK_FILE).read())
+    return int(m.group(1)) // 60 if m else "?"
+
+
 def game_running(deck):
-    """Name of the game running on deck, '' when none, None when it couldn't be checked (treated as busy)."""
+    """Name of the game being played on deck: running now, or 'X closed at T' when it ended under 10 min ago
+    (deck_busy); '' when idle, None when it couldn't be checked (treated as busy). AutoFix, ModuleSync and
+    install --if-idle all ask this, so they never disagree about whether someone is playing."""
     r = sh(deck, "bash -s", timeout=15, input=game_check_script())
     if r.returncode != 0:
         return None
@@ -577,32 +616,163 @@ def stale_modules(hub, have):
     return [f.split("/")[-1] for f, m in sorted(hub.items()) if (have or {}).get(f) != m]
 
 
+# ---------------- brepl push: core + modules as ONE step ----------------
+# 2026-12-01 nathanael-deck: the module sync copied alerts.ts + dev.ts onto a Deck whose brepl still ran its 11-28 core
+# (and the channel-watch.ts that core had loaded), reloaded them: dev reloaded, alerts failed and kept its old copy, so
+# brepl ran new dev with old alerts. Now the core and every module go over together, idle-only, and the running brepl
+# is left on ONE version: reload when only reloadable modules changed; restart when the core changed, the server runs
+# an older core than its file, or a reload failed; if the new files don't load even on a fresh brepl, they are rolled
+# back from the backup and brepl restarted on the old ones (reported as a failure).
+RELOADABLE = ("dev", "alerts", "peers")   # brepl core MODULES this machine owns (godot is gdev's): reload() takes them
+BREPL_STAGE = ".local/state/family-link/stage"   # on the Deck: the new files land here first, then go live together
+BREPL_CLI = "timeout 20 ~/.local/bin/bun ~/.local/bin/brepl"
+BREPL_LOADED_JS = '["dev","alerts","peers"].map(n => n + "=" + (globalThis[n] && !globalThis[n].error ? "ok" : "BAD")).join(" ")'
+_DECK_LOCKS, _DECK_LOCKS_LOCK = {}, threading.Lock()
+
+
+def deck_lock(deck):
+    """One brepl push per Deck at a time (the install auto-fix and the module sync can both want one)."""
+    with _DECK_LOCKS_LOCK:
+        return _DECK_LOCKS.setdefault(deck, threading.Lock())
+
+
+class BreplBusy(Exception):
+    """brepl needs a restart but must not get one now (a game, or brepl jobs running): nothing went live; retry later."""
+
+
+PUSH_PROBE = r'''cd ~ || exit 2
+for f in $FILES; do cmp -s "$ST/$f" "$f" || echo "diff $f"; done
+act=$(systemctl --user is-active brepl.service 2>/dev/null); echo "act=$act"
+''' + CORESTALE + r'''if [ "$act" = active ]; then
+  j=$(timeout 15 ~/.local/bin/bun ~/.local/bin/brepl '"J:" + jobs().filter(j => j.status === "running").map(j => j.name).join(",")' 2>&1 | grep -m1 '^J:')
+  echo "jobs=${j:-?}"
+fi
+'''
+
+PUSH_APPLY = r'''cd ~ || exit 2
+mkdir -p "$BK" || exit 2
+for f in $CHANGED; do mkdir -p "$BK/$(dirname "$f")" "$(dirname "$f")"; [ -e "$f" ] && cp -a "$f" "$BK/$f"; done
+[ "$RESTART" = 1 ] && systemctl --user stop brepl.service
+bad=""
+for f in $CHANGED; do cp "$ST/$f" "$f.flnew" && mv -f "$f.flnew" "$f" || bad="$bad $f"; done
+[ -x .local/bin/brepl ] || chmod +x .local/bin/brepl
+if [ -n "$bad" ]; then
+  for f in $CHANGED; do if [ -e "$BK/$f" ]; then cp -a "$BK/$f" "$f"; else rm -f "$f"; fi; done
+  echo "install failed:$bad (rolled back)"
+fi
+[ "$RESTART" = 1 ] && systemctl --user start brepl.service
+[ -z "$bad" ]
+'''
+
+PUSH_ROLLBACK = r'''cd ~ || exit 2
+for f in $CHANGED; do if [ -e "$BK/$f" ]; then cp -a "$BK/$f" "$f"; else rm -f "$f"; fi; done
+[ "${RESTART:-1}" = 0 ] || systemctl --user restart brepl.service
+'''
+
+PUSH_LOADED = r'''for i in $(seq 40); do
+  o=$(timeout 10 ~/.local/bin/bun ~/.local/bin/brepl "$JS" 2>&1)
+  case "$o" in *dev=*alerts=*peers=*) break ;; esac; sleep 1
+done
+echo "loaded=$o" | tr '\n' ' '
+'''
+
+
+def brepl_loaded(deck):
+    """'' when dev, alerts and peers are all loaded in the Deck's running brepl, else what is wrong."""
+    r = sh(deck, f"JS={shlex.quote(BREPL_LOADED_JS)} bash -s", input=PUSH_LOADED, timeout=120)
+    out = r.stdout.strip().removeprefix("loaded=").strip()
+    return "" if re.fullmatch(r"dev=ok alerts=ok peers=ok", out) else (out or f"brepl did not answer (exit {r.returncode})")[:160]
+
+
+def brepl_push(deck, restart_ok=True, ssh=None, push_files=None, loaded=None, files=None, clock=time.strftime):
+    """Bring deck's brepl up to this machine's in one step (see above). restart_ok=False: a game is running, so if a
+    restart would be needed nothing goes live (BreplBusy). Returns (ok, detail); raises BreplBusy to mean "wait".
+    ssh(deck, script, env) / push_files(deck, files) / loaded(deck) / files are for tests."""
+    loaded = loaded or brepl_loaded
+    run = ssh or (lambda d, script, env, timeout=120: sh(d, " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + " bash -s",
+                                                        input=script, timeout=timeout))
+    files = files or brepl_core()
+    with deck_lock(deck):
+        if push_files:
+            push_files(deck, files)
+        else:
+            sh(deck, f"mkdir -p ~/{BREPL_STAGE}")
+            rsync([f"{HOME}/./{f}" for f in files], f"{deck}:{BREPL_STAGE}/", ["-R"], timeout=600)
+        r = run(deck, PUSH_PROBE, {"ST": BREPL_STAGE, "FILES": " ".join(files)})
+        if r.returncode:
+            raise RuntimeError(f"probe failed: {(r.stdout + r.stderr).strip()[-160:]}")
+        changed = [l[5:].strip() for l in r.stdout.splitlines() if l.startswith("diff ")]
+        kv = {}
+        for l in r.stdout.splitlines():
+            if l.startswith("jobs="):
+                kv["jobs"] = l[5:].strip()
+            elif not l.startswith("diff "):
+                kv.update(x.split("=", 1) for x in l.split() if "=" in x)
+        active = kv.get("act") == "active"
+        jobs = (kv.get("jobs") or "").removeprefix("J:")
+        names = [c.split("/")[-1] for c in changed]
+        why = ("core changed" if ".local/bin/brepl" in changed else
+               "it runs an older core than its file" if kv.get("corestale") == "1" else "")
+        restart = active and bool(why)
+        if not changed and not restart:
+            return True, "nothing to copy"
+        if restart and not restart_ok:
+            raise BreplBusy(f"brepl needs a restart ({why}) but a game is running")
+        if restart and jobs not in ("", "?"):
+            raise BreplBusy(f"brepl needs a restart ({why}) but its jobs are running: {jobs}")
+        bk = f".local/state/family-link/backup/{clock('%Y%m%d-%H%M%S')}"
+        env = {"ST": BREPL_STAGE, "BK": bk, "CHANGED": " ".join(changed), "RESTART": "1" if restart else "0"}
+        a = run(deck, PUSH_APPLY, env)
+        if a.returncode:
+            return False, f"{(a.stdout + a.stderr).strip()[-160:] or 'install failed'}" + ("; brepl restarted on the old files" if restart else "")
+        notes = [f"copied {', '.join(names)}" if names else "nothing to copy"]
+        if restart:
+            notes.append(f"restarted brepl ({why})")
+        elif active:
+            mods = [n[:-3] for n in names if n[:-3] in RELOADABLE]
+            if mods:
+                code = "reload(" + ", ".join(json.dumps(m) for m in mods) + ")"
+                rr = run(deck, f"{BREPL_CLI} {shlex.quote(code)}\n", {}, timeout=90)
+                note = (rr.stdout + rr.stderr).strip().replace("\n", "; ")[:200]
+                if rr.returncode or "failed" in note or "reloaded" not in note:
+                    # a module that won't reload in a running brepl (an import it cached at start): never leave it
+                    # half on the new files and half on the old ones - restart it on the new files, or put back the old
+                    if jobs not in ("", "?"):   # can't restart: old files back, and the modules that did reload, too
+                        run(deck, PUSH_ROLLBACK, env | {"RESTART": "0"})
+                        back = run(deck, f"{BREPL_CLI} {shlex.quote(code)}\n", {}, timeout=90)
+                        raise BreplBusy(f"reload failed ({note}); its jobs are running ({jobs}), so the old files are back"
+                                        f" ({(back.stdout + back.stderr).strip()[:80]})")
+                    run(deck, "systemctl --user restart brepl.service\n", {})
+                    notes.append(f"reload failed ({note}), restarted brepl on the new files")
+                else:
+                    notes.append(note)
+        if active:
+            bad = loaded(deck)
+            if bad:
+                run(deck, PUSH_ROLLBACK, env | {"RESTART": "1"})
+                back = loaded(deck)
+                return False, (f"new brepl files don't load ({bad}); rolled back to {bk} and restarted brepl"
+                               + (f", which is still unhealthy: {back}" if back else " (old version running)"))
+        return True, "; ".join(notes)
+
+
 def fix_modules(deck):
-    """Copy this machine's brepl modules to deck (replaced copies backed up there) and reload the changed REPL
-    modules (its file watcher normally does that within a second; this makes sure). Verified by md5."""
-    mods = brepl_modules()
-    bk = ["--backup", f"--backup-dir=/home/deck/.local/state/family-link/backup/{time.strftime('%Y%m%d-%H%M%S')}"]
-    out = rsync([f"{HOME}/{m}" for m in mods], f"{deck}:.local/share/brepl/", bk + ["--itemize-changes"], timeout=300).stdout
-    changed = rsync_changed(out)
-    names = [c[:-3] for c in changed if c[:-3] in ("dev", "alerts", "peers")]   # brepl's MODULES (godot is gdev's)
-    note = ""
-    if names:
-        code = "reload(" + ", ".join(json.dumps(n) for n in names) + ")"
-        r = sh(deck, "systemctl --user is-active -q brepl.service || { echo 'brepl.service not running'; exit 0; }; "
-                     f"timeout 60 ~/.local/bin/bun ~/.local/bin/brepl {shlex.quote(code)}", timeout=90)
-        note = (r.stdout + r.stderr).strip().replace("\n", "; ")[:160]
-        if "failed" in note:
-            return False, f"copied {', '.join(changed)} but reload: {note}"
-    left = stale_modules(hub_module_md5s(), deck_module_md5s(deck, mods))
+    """ModuleSync's syncer: the same one-step brepl push as install (never modules onto an old core). Verified by md5."""
+    ok, detail = brepl_push(deck)
+    if not ok:
+        return ok, detail
+    have = deck_module_md5s(deck, brepl_core())
+    hub = hub_md5s()
+    left = [f.split("/")[-1] for f, m in sorted(hub.items()) if (have or {}).get(f) != m]
     if left:
-        return False, f"copied but still old: {', '.join(left)}"
-    return True, (", ".join(changed) or "nothing to copy") + (f"; reload: {note}" if note else "")
+        return False, f"pushed but still old: {', '.join(left)}"
+    return True, detail
 
 
 class ModuleSync:
-    """Stale brepl modules on a Deck (an agent installed a new dev.ts / alerts.ts on this machine) are copied over
-    quietly once this machine's files have settled (MOD_SETTLE_S) and the Deck is idle (deck-game-check), never
-    mid-game. Only files + a brepl reload, so no hourly limit. ALERT only when a sync fails or an idle Deck is still
+    """Stale brepl modules on a Deck (an agent installed a new dev.ts / alerts.ts on this machine) are pushed over
+    quietly once this machine's files have settled (MOD_SETTLE_S) and the Deck is idle (deck_busy), never mid-game
+    or between two games. brepl_push sends the core too and restarts brepl when needed, so no hourly limit. ALERT only when a sync fails or an idle Deck is still
     behind after MOD_BEHIND_ALERT_S. 2026-11-30: every module install meant an ALERT plus an hourly-limited
     `install` auto-fix for samuel-deck (05:32, 07:02, 08:02, 08:13). Lines go to the auto-fix log, not to watch."""
 
@@ -703,7 +873,7 @@ class ModuleSync:
             return self._in_sync(deck)
         g = self.busy(deck)
         if g:   # never mid-game; playing doesn't count toward "behind while idle"
-            self._log(f"{deck}: {', '.join(old)} behind; waiting - {g} is running")
+            self._log(f"{deck}: {', '.join(old)} behind; waiting - {busy_text(g)}")
             with self.lock:
                 self.idle_behind_since.pop(deck, None)
                 self.next_try[deck] = now + MOD_POLL_S
@@ -717,7 +887,15 @@ class ModuleSync:
             if now - since >= MOD_BEHIND_ALERT_S:
                 self._behind(deck, now - since, f"{', '.join(old[:4])}; couldn't check for a running game")
             return
-        ok, detail = self.syncer(deck)
+        try:
+            ok, detail = self.syncer(deck)
+        except BreplBusy as e:   # nothing went live (brepl jobs running): wait like for a game, ALERT if it lasts
+            self._log(f"{deck}: {', '.join(old)} behind; waiting - {e}")
+            with self.lock:
+                self.next_try[deck] = now + MOD_POLL_S
+            if now - since >= MOD_BEHIND_ALERT_S:
+                self._behind(deck, now - since, f"{', '.join(old[:4])}; {e}")
+            return
         if ok:
             self._log(f"{deck}: synced ({detail})")
             return self._in_sync(deck)
@@ -886,7 +1064,7 @@ class AutoFix:
         if needs_idle:
             g = self.busy(deck)
             if g is None or g:
-                self._say(key, f"AUTOFIX {deck} {kind}: waiting - " + (f"{g} is running on {deck}" if g else f"couldn't check {deck} for a running game")
+                self._say(key, f"AUTOFIX {deck} {kind}: waiting - " + (busy_text(g, deck) if g else f"couldn't check {deck} for a running game")
                                + f"; retrying at the next check ({BREPL_CHECK_S // 60} min)")
                 return
         with self.lock:
@@ -1310,10 +1488,6 @@ def autofix_test():
         step()
     check(len(synced) == n_sync + 2, f"synced although the game check failed (or the others weren't): {synced[n_sync:]}")
     check(len(lines) == 1 and "samuel-deck" in lines[0] and "still old" in lines[0], f"behind 15+ min idle-or-unknown: {lines}")
-    # rsync itemize: a push says "<f", a pull ">f"; a time-only change is not a content change
-    check(rsync_changed("<fcs....... dev.ts\n>f+++++++++ alerts.ts\n<f..t...... peers.ts\ncd+++++++++ x/\n") == ["dev.ts", "alerts.ts"],
-          f"rsync_changed: {rsync_changed('<fcs....... dev.ts')}")
-    check(not re.search(r"l\[:2\] == .>" + "f", open(os.path.realpath(__file__)).read()), "an rsync itemize check looks for '>f' only (pushes say '<f'): use rsync_changed")
     # a re-armed watch re-reads the module list (a module added later is checked) and the game check
     src = open(os.path.realpath(__file__)).read()
     check("\nBREPL_CORE =" not in src and "\nDECK_HEALTH =" not in src, "module list frozen at load again (BREPL_CORE / DECK_HEALTH)")
@@ -1358,6 +1532,239 @@ def autofix_test():
             for pname, par in inspect.signature(cls.__init__).parameters.items():
                 check(not (isinstance(par.default, str) and par.default in path_globals),
                       f"{cname}.__init__({pname}=...) freezes a path global as its default: use None and resolve it in __init__")
+    # ---- 2026-12-01 nathanael-deck, bug 1: "is someone playing" must hold between two games ----
+    # 07:19:15 the install auto-fix saw StarBirds and waited; StarBirds closed at 07:19:19; 07:20:03 the module sync
+    # saw no game and copied + reloaded brepl modules; Wielders of the Essence started at 07:23:20. Both paths call
+    # game_running(); it must say "busy" until DECK_BUSY_GRACE_S after the last game closed.
+    T_FIX, T_CLOSE, T_SYNC, T_NEXT = 1796109555, 1796109559, 1796109603, 1796109800
+    jdir = tempfile.mkdtemp(prefix="fljournal-")
+    journal = f"{jdir}/journal.txt"
+    with open(journal, "w") as f:   # real Steam journal lines (nathanael-deck), as journalctl -o short-unix prints them
+        f.write(f"{T_CLOSE}.181920 dino steam[1790]: Removing process 28117 for gameID 2719750\n"
+                f"{T_CLOSE}.182001 dino steam[1790]: Removing process 27906 for gameID 2719750\n"
+                f"{T_CLOSE - 300}.000000 dino steam[1790]: Removing process 1 for gameID 250820\n")   # SteamVR closing: not a game
+    starbirds = (f"28117 {S}/steamrt64/reaper SteamLaunch AppId=2719750 -- {S}/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point "
+                 f"--verb=waitforexitandrun -- {S}/steamapps/common/Proton 11.0/proton waitforexitandrun {S}/steamapps/common/StarBirds/StarBirds.exe")
+
+    def deck_busy_at(now, running="", jfile=journal, state=None):
+        """The real deck_busy, with the Deck's process list, journal, clock and stamp folder faked."""
+        sc = (f"source {shlex.quote(GAME_CHECK_FILE)}; deck_game() {{ printf '%s' {shlex.quote(running)}; }}; "
+              f"DECK_GAME_NOW={now} DECK_GAME_JOURNAL={shlex.quote(jfile)} DECK_GAME_STATE={shlex.quote(state or jdir + '/st')} deck_busy")
+        return subprocess.run(["bash", "-c", sc], capture_output=True, text=True, timeout=10).stdout.strip()
+    check(game_check_script().rstrip().endswith('echo "game=$(deck_busy)"'),
+          "family-link's game check must be deck_busy (a game now OR one that just closed), not deck_game")
+    got = deck_busy_at(T_SYNC)
+    check(got.startswith(f"just-closed {T_CLOSE} "), f"07:20:03, 44 s after StarBirds closed: deck_busy says {got!r}, want just-closed")
+    check(deck_busy_at(T_CLOSE + 601) == "", f"10 min after the last game closed the Deck is idle: {deck_busy_at(T_CLOSE + 601)!r}")
+    open(f"{jdir}/vr.txt", "w").write(f"{T_SYNC - 30}.0 dino steam[1]: Removing process 9 for gameID 250820\n")
+    check(deck_busy_at(T_SYNC, jfile=f"{jdir}/vr.txt") == "", "SteamVR (a tool app) closing must not count as a game that just closed")
+    check(deck_busy_at(T_SYNC, running=starbirds) == starbirds, "a running game must come first, as its process line")
+    # a game the journal doesn't know (e.g. a non-Steam Godot): the stamp the last busy check left
+    open(f"{jdir}/empty.txt", "w").close()
+    deck_busy_at(T_FIX, running="5001 /home/deck/DuoArena/godot --main-pack x", jfile=f"{jdir}/empty.txt", state=f"{jdir}/st2")
+    got = deck_busy_at(T_SYNC, jfile=f"{jdir}/empty.txt", state=f"{jdir}/st2")
+    check(got.startswith(f"just-closed {T_FIX} ") and game_name("game=" + got).startswith("godot closed at "),
+          f"a game seen by the last check, gone now: {got!r} -> {game_name('game=' + got)!r}")
+    check(game_name(f"game=just-closed {T_CLOSE} Star Birds") == "Star Birds closed at " + time.strftime("%H:%M:%S", time.localtime(T_CLOSE)),
+          f"game_name(just-closed) = {game_name(f'game=just-closed {T_CLOSE} Star Birds')!r}")
+    check("closed on nathanael-deck at" in busy_text(game_name(f"game=just-closed {T_CLOSE} Star Birds"), "nathanael-deck"),
+          f"busy_text for a just-closed game: {busy_text(game_name(f'game=just-closed {T_CLOSE} Star Birds'), 'nathanael-deck')!r}")
+    # the replay: ONE Deck, both paths, the clock running through the incident
+    clock_ = [float(T_FIX)]
+    deck_now = lambda dk: game_name("game=" + deck_busy_at(int(clock_[0]), running=starbirds if clock_[0] < T_CLOSE else
+                                                             (f"30226 {S}/steamrt64/reaper SteamLaunch AppId=3546610 -- x" if clock_[0] >= T_NEXT else "")))
+    rl, rcalls, rsync_calls = [], [], []
+    raf = AutoFix(out=rl.append, fixers={"install": (lambda dk: (rcalls.append(dk), (True, "x"))[1], True)}, busy=deck_now,
+                  clock=lambda: clock_[0], state=f"{jdir}/s.json", log=f"{jdir}/l.log", threaded=False, said=f"{jdir}/said.json")
+    raf.want("nathanael-deck", "install", "old brepl core")
+    check(rcalls == [] and any("StarBirds" in l and "waiting" in l for l in rl), f"07:19:15 StarBirds running: the install must wait: {rl}")
+    rhub = {".local/share/brepl/dev.ts": "new", ".local/share/brepl/alerts.ts": "new"}
+    rms = ModuleSync(AlertState(out=rl.append, path=f"{jdir}/a.json", clock=lambda: clock_[0]), decks=["nathanael-deck"], busy=deck_now,
+                     syncer=lambda dk: (rsync_calls.append(clock_[0]), (True, "x"))[1],
+                     probe=lambda dk: {".local/share/brepl/dev.ts": "old", ".local/share/brepl/alerts.ts": "old"},
+                     hub=lambda: dict(rhub), clock=lambda: clock_[0], log=f"{jdir}/l.log", threaded=False)
+    rms.tick()
+    rms.sig_at -= MOD_SETTLE_S   # the hub's files settled long ago
+    while clock_[0] < T_CLOSE + 900:
+        clock_[0] += MOD_POLL_S
+        rms.tick()
+        if clock_[0] >= T_CLOSE + 4 * MOD_POLL_S and clock_[0] < T_CLOSE + 5 * MOD_POLL_S:
+            raf.want("nathanael-deck", "install", "old brepl core")   # the next health check, inside the gap
+        if rsync_calls:
+            break
+    check(not [t for t in rsync_calls if t < T_CLOSE + 600], f"module sync ran {[int(t - T_CLOSE) for t in rsync_calls]} s after StarBirds closed "
+          "(a game started 241 s after it): the gap between two games is not idle")
+    check(rcalls == [], f"the install auto-fix ran between two games: {rcalls}")
+    check(rsync_calls == [], f"module sync ran while Wielders of the Essence was running: {[int(t - T_CLOSE) for t in rsync_calls]}")
+    # every tool that disturbs a Deck (Steam restarts, new shortcuts) asks deck_busy, not deck_game
+    here_dir = os.path.dirname(os.path.realpath(__file__))
+    for tool in ("game-deploy-deck", "ow-mods-sync", "stardew-smapi-deck"):
+        tp = os.path.join(here_dir, tool)
+        if os.path.exists(tp):
+            src_t = open(tp).read()
+            check("$(deck_game)" not in src_t and "deck_busy" in src_t, f"{tool}: asks deck_game (only 'right now'), not deck_busy, before disturbing a Deck")
+    shutil.rmtree(jdir, ignore_errors=True)
+
+    # ---- 2026-12-01 nathanael-deck, bug 2: brepl modules pushed onto a Deck running an older core ----
+    # A fake Deck (temp HOME + fake systemctl/ps/bun) runs the REAL push scripts. Its fake brepl models Bun: modules
+    # are re-read on reload(), but a STATIC sibling import (alerts.ts -> channel-watch.ts) keeps the copy loaded at start.
+    check(drifts(parse_health("act=active nr=0 sub=running core=aaa corestale=1\nwifipref=2\n"), "aaa", None) ==
+          [("install", "brepl still runs an older core than its file (needs a restart) - family-link install")],
+          "a Deck whose brepl started before its core file changed must be an install drift")
+    check(drifts(parse_health("act=active nr=0 sub=running core=aaa corestale=1\n"), "aaa", None, deck=False) == [],
+          "corestale is a Deck drift only (the Steam Machine's brepl is restarted by hand, dev.ts says when)")
+    fd = tempfile.mkdtemp(prefix="flpush-")
+    FAKE_BREPL = r'''#!/usr/bin/env python3
+import json, os, sys, time
+H = os.environ["HOME"]; S = H + "/brepl-state.json"
+st = json.load(open(S))
+def rd(rel):
+    try: return open(os.path.join(H, rel)).read()
+    except OSError: return ""
+def load(name, cache):
+    src = rd(".local/share/brepl/%s.ts" % name)
+    cw = rd(".local/share/brepl/channel-watch.ts") if "import:dynamic" in src else cache
+    need = [w[5:] for w in src.split() if w.startswith("need:")]
+    miss = [n for n in need if "export:" + n not in cw]
+    return (None, "SyntaxError: Export named '%s' not found in module channel-watch.ts" % miss[0]) if miss else (src, None)
+def start():
+    st.update(up=True, started=time.time(), core=rd(".local/bin/brepl"), cache=rd(".local/share/brepl/channel-watch.ts"))
+    st["mods"] = {}
+    for n in ("dev", "alerts", "peers"):
+        src, err = load(n, st["cache"])
+        st["mods"][n] = src   # a module that fails at start stays unloaded (BAD)
+if sys.argv[0].endswith("systemctl"):
+    a = [x for x in sys.argv[1:] if x not in ("--user", "-q", "brepl.service", "--value")]
+    if a[:1] == ["is-active"]: print("active" if st["up"] else "inactive"); sys.exit(0 if st["up"] else 3)
+    if a[:1] == ["show"]: print(st["pid"] if st["up"] else 0); sys.exit(0)
+    if a[:1] == ["stop"]: st["up"] = False; st["log"].append("stop")
+    if a[:1] in (["start"], ["restart"]): start(); st["log"].append(a[0])
+    json.dump(st, open(S, "w")); sys.exit(0)
+if sys.argv[0].endswith("/ps"):
+    print(int(time.time() - st["started"])); sys.exit(0)
+code = sys.argv[-1]
+if not st["up"]: print("brepl: server not running"); sys.exit(1)
+if code.startswith('"J:"'): print("J:" + ",".join(st["jobs"]))
+elif code.startswith('["dev","alerts","peers"]'): print(" ".join("%s=%s" % (n, "ok" if st["mods"].get(n) else "BAD") for n in ("dev", "alerts", "peers")))
+elif code.startswith("reload("):
+    out = []
+    for n in json.loads("[" + code[7:-1] + "]"):
+        src, err = load(n, st["cache"])
+        if err: out.append("%s failed (kept the running copy): %s" % (n, err))
+        else: st["mods"][n] = src; out.append("reloaded " + n)
+    print(", ".join(out)); st["log"].append("reload " + " ".join(json.loads("[" + code[7:-1] + "]")))
+json.dump(st, open(S, "w"))
+'''
+    MODS = (".local/share/brepl/dev.ts", ".local/share/brepl/alerts.ts", ".local/share/brepl/peers.ts", ".local/share/brepl/channel-watch.ts")
+    PFILES = [".local/bin/brepl", *MODS]
+
+    def fake_deck(name, deck_files, started_ago, jobs=(), restart_ctime_after=True):
+        """A Deck HOME with these files; its brepl started started_ago s ago with what was on disk then."""
+        home = f"{fd}/{name}"
+        fb = f"{home}/fakebin"
+        os.makedirs(f"{home}/.local/bin", exist_ok=True)
+        os.makedirs(f"{home}/.local/share/brepl", exist_ok=True)
+        os.makedirs(fb, exist_ok=True)
+        for prog in ("systemctl", "ps"):
+            open(f"{fb}/{prog}", "w").write(FAKE_BREPL)
+            os.chmod(f"{fb}/{prog}", 0o755)
+        open(f"{home}/.local/bin/bun", "w").write("#!/bin/bash\nexec python3 \"$HOME/fakebin/brepl.py\" \"$@\"\n")
+        os.chmod(f"{home}/.local/bin/bun", 0o755)
+        open(f"{fb}/brepl.py", "w").write(FAKE_BREPL)
+        json.dump({"up": False, "pid": 4242, "jobs": list(jobs), "log": [], "started": 0}, open(f"{home}/brepl-state.json", "w"))
+        for rel, txt in deck_files.items():
+            open(f"{home}/{rel}", "w").write(txt)
+        run_l = lambda script, env=None: subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=60,
+                                                         env=os.environ | {"HOME": home, "PATH": f"{fb}:{os.environ['PATH']}"} | (env or {}))
+        run_l("systemctl --user start brepl.service\n")
+        stt = json.load(open(f"{home}/brepl-state.json"))
+        stt["started"] = time.time() - started_ago
+        json.dump(stt, open(f"{home}/brepl-state.json", "w"))
+        return home, run_l
+
+    def push_to(home, run_l, hub_files, **kw):
+        def push_files(dk, files):
+            for rel in files:
+                os.makedirs(os.path.dirname(f"{home}/{BREPL_STAGE}/{rel}"), exist_ok=True)
+                open(f"{home}/{BREPL_STAGE}/{rel}", "w").write(hub_files[rel])
+        ssh_f = lambda dk, script, env, timeout=120: run_l(script, env)
+        loaded_f = lambda dk: run_l(PUSH_LOADED, {"JS": BREPL_LOADED_JS}).stdout.strip().removeprefix("loaded=").strip().replace("dev=ok alerts=ok peers=ok", "")
+        try:
+            return brepl_push("fake-deck", ssh=ssh_f, push_files=push_files, loaded=loaded_f, files=PFILES, **kw)
+        except BreplBusy as e:
+            return "busy", str(e)
+
+    def deck_state(home):
+        stt = json.load(open(f"{home}/brepl-state.json"))
+        disk = {rel: open(f"{home}/{rel}").read() for rel in PFILES if os.path.exists(f"{home}/{rel}")}
+        return stt, disk
+
+    def one_version(home, what):
+        """The invariant: what runs is exactly what is on disk (core, every module) - never half old, half new."""
+        stt, disk = deck_state(home)
+        if not stt["up"]:
+            return check(False, f"{what}: brepl left stopped")
+        mixed = [n for n in ("dev", "alerts", "peers") if stt["mods"].get(n) != disk.get(f".local/share/brepl/{n}.ts")]
+        check(stt["core"] == disk[".local/bin/brepl"] and not mixed,
+              f"{what}: brepl half-updated - running core {'==' if stt['core'] == disk['.local/bin/brepl'] else '!='} disk, modules differing from disk: {mixed}")
+    OLD = {".local/bin/brepl": "core v1", ".local/share/brepl/dev.ts": "dev v1", ".local/share/brepl/peers.ts": "peers v1",
+           ".local/share/brepl/alerts.ts": "alerts v1", ".local/share/brepl/channel-watch.ts": "cw v1"}
+    NEW = {".local/bin/brepl": "core v2", ".local/share/brepl/dev.ts": "dev v2", ".local/share/brepl/peers.ts": "peers v1",
+           ".local/share/brepl/alerts.ts": "alerts v2 need:staleReason", ".local/share/brepl/channel-watch.ts": "cw v2 export:staleReason"}
+    # (a) the incident: Deck brepl started with the old core + old channel-watch; the hub has a new core + modules
+    home, run_l = fake_deck("incident", OLD, started_ago=3 * 86400)
+    ok, detail = push_to(home, run_l, NEW)
+    check(ok is True and "restarted brepl" in detail, f"old core + new modules: want one push that restarts brepl, got {ok} {detail!r}")
+    one_version(home, "old core + new modules")
+    # (b) same core, but a static sibling import makes the reload fail: restart, never "kept alerts, reloaded dev"
+    started_new = dict(OLD, **{".local/bin/brepl": "core v2"})
+    home, run_l = fake_deck("reloadfail", started_new, started_ago=0)
+    ok, detail = push_to(home, run_l, NEW)
+    stt, disk = deck_state(home)
+    check(ok is True and "reload failed" in detail and "restart" in stt["log"], f"reload failure: want a restart on the new files, got {ok} {detail!r} {stt['log']}")
+    one_version(home, "reload failure")
+    # (c) the same, with brepl jobs running: no restart; the old files go back (still one version), and it waits
+    home, run_l = fake_deck("reloadfail-jobs", started_new, started_ago=0, jobs=["bot-run"])
+    ok, detail = push_to(home, run_l, NEW)
+    stt, disk = deck_state(home)
+    check(ok == "busy" and "restart" not in stt["log"] and disk[".local/share/brepl/alerts.ts"] == OLD[".local/share/brepl/alerts.ts"],
+          f"reload failure with jobs running: want 'wait' and the old files back, got {ok} {detail!r} log={stt['log']}")
+    one_version(home, "reload failure while jobs run")
+    # (d) a restart is needed but a game runs (manual install mid-game): nothing goes live
+    home, run_l = fake_deck("midgame", OLD, started_ago=3 * 86400)
+    ok, detail = push_to(home, run_l, NEW, restart_ok=False)
+    stt, disk = deck_state(home)
+    check(ok == "busy" and disk == OLD and stt["log"] == ["start"], f"mid-game push touched brepl: {ok} {detail!r} {stt['log']} {disk == OLD}")
+    # (e) new files that don't load even on a fresh brepl: rolled back, brepl restarted on the old ones, reported
+    broken = dict(NEW, **{".local/share/brepl/alerts.ts": "alerts v3 need:noSuchExport"})
+    home, run_l = fake_deck("broken", OLD, started_ago=3 * 86400)
+    ok, detail = push_to(home, run_l, broken)
+    stt, disk = deck_state(home)
+    check(ok is False and "rolled back" in detail and disk == OLD, f"broken new files: want rollback + failure, got {ok} {detail!r} disk==OLD {disk == OLD}")
+    one_version(home, "broken new files")
+    # (f) only a reloadable module changed, core current: a plain reload, no restart
+    home, run_l = fake_deck("plain", NEW, started_ago=0)
+    ok, detail = push_to(home, run_l, dict(NEW, **{".local/share/brepl/dev.ts": "dev v3"}))
+    stt, disk = deck_state(home)
+    check(ok is True and "restart" not in stt["log"] and "reload dev" in stt["log"], f"dev.ts only: want a reload, no restart: {ok} {detail!r} {stt['log']}")
+    one_version(home, "dev.ts only")
+    # (g) the module sync and the install both use this one step (no module-only copy onto an old core)
+    src_now = open(os.path.realpath(__file__)).read()
+    fm = src_now.split("def fix_modules(", 1)[1].split("\ndef ", 1)[0]
+    ins = src_now.split("\ndef install(", 1)[1].split("\ndef ", 1)[0]
+    check("brepl_push(" in fm and "rsync(" not in fm, "fix_modules (ModuleSync) must push through brepl_push, core included")
+    check("brepl_push(" in ins and "brepl_core()" not in ins, "install must push brepl through brepl_push, not its own copy loop")
+    shutil.rmtree(fd, ignore_errors=True)
+    # reloadable brepl modules must never import a sibling statically: brepl cache-busts only the top-level module, so
+    # the sibling stays the copy loaded at start and a reload fails or runs old code (alerts.ts -> channel-watch.ts)
+    srcs = [os.path.expanduser(f"~/.local/share/brepl/{n}.ts") for n in RELOADABLE]
+    srcs += [os.path.join(here_dir, f"brepl-{n}.ts") for n in RELOADABLE]
+    for fp in srcs:
+        if os.path.exists(fp):
+            for ln in open(fp).read().splitlines():
+                if re.match(r"\s*import\b[^(]*\bfrom\s+[\"'](\.|/)[^\"']*\.ts[\"']", ln):
+                    check(False, f"{fp}: static sibling import (stays the copy brepl started with): {ln.strip()[:100]} - use "
+                                 "`const { x } = await import(`./y.ts?t=${Date.now()}`)` like dev.ts")
     AUTOFIX_SAID, ALERT_STATE, AUTOFIX_STATE, AUTOFIX_LOG, LINK_STATE = real_paths
     shutil.rmtree(d, ignore_errors=True)
     # queued installs wait for an idle Deck too
@@ -1724,7 +2131,7 @@ def main():
             if "--if-idle" in a:   # queued jobs (duo-catch-up): never mid-game; exit 1 = it retries in 2 min
                 g = game_running(d)
                 if g is None or g:
-                    print(f"{d}: {g + ' running' if g else 'offline / game check failed'} at {time.strftime('%T')}: not now, retried later")
+                    print(f"{d}: {busy_text(g) if g else 'offline / game check failed'} at {time.strftime('%T')}: not now, retried later")
                     rc = 1
                     continue
             try:

@@ -121,7 +121,7 @@ if [ -n "$dsk" ]; then
   mkdir -p ~/Desktop; cp "$dsk" ~/Desktop/$APP.desktop; chmod +x ~/Desktop/$APP.desktop; echo DESKTOP=ok
   if grep -qa "$APP" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null; then echo STEAM=ok
   elif ! pgrep -x steam >/dev/null; then echo STEAM=wait-nosteam
-  elif [ -n "$(deck_game)" ]; then echo STEAM=wait-busy
+  elif [ -n "$(deck_busy)" ]; then echo STEAM=wait-busy   # a game now or one that just closed (deck-game-check)
   else XDG_SESSION_TYPE=x11 steamos-add-to-steam "$dsk" >/dev/null 2>&1; sleep 6
     grep -qa "$APP" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null && echo STEAM=added || echo STEAM=wait-pending
   fi

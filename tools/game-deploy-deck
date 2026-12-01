@@ -167,7 +167,7 @@ mkdir -p ~/.local/share/applications ~/Desktop
 cp "$G/$DSK" ~/.local/share/applications/; cp "$G/$DSK" ~/Desktop/; chmod +x ~/Desktop/"$DSK"
 if [ -e "$G/.steam-shortcut-ok" ] || grep -qa "Games/$SLUG/run.sh" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null; then echo steam-ok  # marker: a shortcut made by hand/other name
 elif ! pgrep -x steam >/dev/null; then echo steam-wait-nosteam
-elif [ -n "$(deck_game)" ]; then echo steam-wait-busy  # any game running (adding can pop Steam up)
+elif [ -n "$(deck_busy)" ]; then echo steam-wait-busy  # a game running or just closed (adding can pop Steam up)
 else XDG_SESSION_TYPE=x11 steamos-add-to-steam ~/.local/share/applications/"$DSK" >/dev/null 2>&1; sleep 6
   grep -qa "Games/$SLUG/run.sh" ~/.local/share/Steam/userdata/*/config/shortcuts.vdf 2>/dev/null && echo steam-added || echo steam-wait-pending
 fi

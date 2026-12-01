@@ -9,7 +9,11 @@
 import { $ } from "bun";
 import { stat, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { staleReason } from "./channel-watch.ts";
+// Fresh copy on every alerts (re)load: brepl cache-busts only the top-level module, so a static import kept the
+// channel-watch.ts the process started with. 2026-12-01 nathanael-deck: a new alerts.ts asked it for staleReason,
+// the cached copy had none, and every reload failed ("Export named 'staleReason' not found"). family-link
+// autofix-test fails on any static ./sibling import in a reloadable brepl module.
+const { staleReason } = await import(`./channel-watch.ts?t=${Date.now()}`);
 
 const HOME = process.env.HOME!;
 const send = (source: string, text: string, images: string[] = []) => (globalThis as any).send(`⚠ ${source}`, text, images);
