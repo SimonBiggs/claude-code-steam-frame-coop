@@ -21,16 +21,17 @@ const ResCache := preload("res://core/res_cache.gd")
 const Loot := preload("res://games/dungeon_delve/loot.gd")
 const Sparks := preload("res://games/dungeon_delve/sparks.gd")
 
-## Where it stands in the camp (room-local, like sparks.gd): north-east, between the shop stands and the TOP TIP sign.
-const AT := Vector2(3.05, -2.1)  ## the box's middle
+## Where it stands in the camp (room-local, like sparks.gd): north-east, between the shop stands and the TOP TIP sign,
+## its pad on the west side (the hero stands beside the box, so the TV camera sees both).
+const AT := Vector2(3.2, -2.1)  ## the box's middle
 const BOX := Vector2(0.95, 0.65)  ## half size of the glass box (the solid part: floorgen.obstacle_rects)
 const INNER := Vector2(0.82, 0.52)  ## half size of the floor inside, where the treasure lies
 const BASE_Y := 0.35  ## the treasure floor's height above the camp floor (the box stands on a base)
 const GLASS_H := 1.35  ## glass walls above the treasure floor
 const TOP_Y := 1.15  ## the claw's lowest point when it is up (above the treasure floor)
 const MAX_PILE_Y := 0.85  ## no treasure higher than this (under the claw when it's up)
-const PAD := Vector2(3.05, -0.85)  ## the gold pad in front: stand on it to play
-const PAD_R := 0.55
+const PAD := Vector2(1.75, -2.0)  ## the gold pad beside it: stand on it to play
+const PAD_R := 0.45
 
 ## The claw.
 const CLAW_R := 0.2  ## how far from its middle the claw's prongs reach

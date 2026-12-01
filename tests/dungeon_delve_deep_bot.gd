@@ -6,7 +6,8 @@ extends Node
 ##  - between fights: picks up loot, opens chests, stands on puzzle plates / bonks levers (bot k takes
 ##    switch k), breaks cracked walls, opens gates with Cinder's tools, takes keys to locked doors, explores unseen rooms, then stairs;
 ##  - in the shop: first CINDER'S SPARKS (sparks.gd: runs to the nearest landing ring, waits while more are coming),
-##    then the relic altar, buys what it can afford, then the stairs.
+##    then SOOT'S GRABBER (grabber.gd: onto the pad, steers the claw; even slots aim over the top thing, odd slots go
+##    for the best thing anywhere), then the relic altar, buys what it can afford, then the stairs.
 ## The fake VR knight walks to monsters and swings the sword, holds the blade up to swat orbs, and
 ## follows the heroes otherwise. Navigation: room routes through open doors (floorgen.route), door
 ## waypoints, and a side-step when a pillar is in the way.

@@ -113,7 +113,7 @@ const ALTAR_SPOTS: Array[Vector2] = [Vector2(2.3, 4.2), Vector2(3.6, 3.3), Vecto
 const BOSS_HOARD := 40  ## a boss adds this (x biome) to Cinder's hoard
 const WISH_HOARD := 15  ## a kept wish adds this (x biome) to Cinder's hoard
 const SHOP_SPOTS: Array[Vector2] = [Vector2(-3.0, 0.2), Vector2(-1.0, 0.2), Vector2(1.0, 0.2), Vector2(3.0, 0.2), Vector2(1.8, 2.5)]  ## [4]: the big one (Loot.BIG_SPOT)
-const COUNTER_HALF := 1.8  ## the shop counter's half width (was 2.6: shorter for SOOT'S GRABBER beside it)
+const COUNTER_HALF := 1.1  ## the shop counter's half width (was 2.6: shorter for SOOT'S GRABBER's pad beside it)
 const TIP_SPOT := Vector2(3.6, -3.6)  ## the camp's TOP TIP sign
 ## TOP TIPS at the camp (one brother teaching the other): Cinder's tools first once you have them, then these.
 const TOP_TIPS: Array[String] = ["4 heart pieces make a new heart!", "A chest that breathes is a MIMIC. Bonk it first!",
@@ -227,6 +227,7 @@ var grab := {}  ## Host: SOOT'S GRABBER at this camp (grabber.gd; _grab_start): 
 var grab_empty := 0  ## Host: empty grabs in a row this run (never more than Grabber.MAX_EMPTY: Cinder's puff)
 var grab_nodes := {}  ## every machine: the crane's nodes (_build_grabber)
 var _claw_sent := {}
+var season_drift: Node3D  ## every machine: the camp's drifting petals / snow (hidden while the camera leans in)
 var _grab_giving := false  ## Host: _grab_give is handing out (sparks from the grabber don't count as shower catches)  ## owner: the stick last sent to the host per slot
 var shower_got := 0  ## Host: ... and caught
 var knight_to := Vector3.INF  ## Host: where a blink is taking the VR knight (_blink_knight), INF when none
@@ -3126,7 +3127,7 @@ func _grab_start(z: int, fl: int) -> void:
 	var left := {}
 	for s in heroes_l:
 		left[s] = each
-	grab = {"pile": Grabber.pile(seed_v, z, fl, maxi(1, _players().size())), "open": false, "who": -1, "st": "", "t": 0.0,
+	grab = {"pile": Grabber.pile(seed_v, z, fl, maxi(1, _players().size())), "open": false, "who": -1, "st": "", "t": 0.0, "each": each,
 		"claw": Vector2.ZERO, "stick": Vector2.ZERO, "y": Grabber.TOP_Y, "res": {}, "pile0": [], "held": [], "left": left,
 		"n": 0, "slipped": false, "told_knight": false}
 	_grab_sync()
@@ -3183,6 +3184,10 @@ func _grab_step(delta: float) -> void:
 	var left: Dictionary = grab["left"]
 	var who := int(grab["who"])
 	var st := String(grab["st"])
+	for pl0 in _players():  # a hero who joined during the camp gets grabs too
+		if not bool((pl0 as Dictionary)["knight"]) and not left.has(int((pl0 as Dictionary)["slot"])):
+			left[int((pl0 as Dictionary)["slot"])] = int(grab.get("each", Grabber.grabs_each(maxi(1, left.size()))))  # (.get: a camp from before a hot reload)
+			_grab_sync()
 	match st:
 		"":
 			for pl in _players(true):
@@ -3299,7 +3304,7 @@ func _grab_end_turn(used: bool) -> void:
 		grab["who"] = -1
 		grab["st"] = ""
 		if still and main.heroes.has(who):  # step the hero off the pad (the next hero's turn)
-			_knock(who, Vector3(-5.0, 0.0, 1.0), 0.2)
+			_knock(who, Vector3(-1.0, 0.0, 5.0), 0.2)
 	_grab_sync()
 
 
@@ -3420,7 +3425,7 @@ func grab_camera() -> Array:
 	var gs: Dictionary = net.state_get("d_grab", {})
 	if f.is_empty() or kind != "shop" or gs.is_empty() or int(gs.get("who", -1)) < 0:
 		return []
-	return [FloorGen.to_world(f, 0, Grabber.AT) + Vector3(0.0, 0.0, 0.55), 6.2]
+	return [FloorGen.to_world(f, 0, Grabber.AT) + Vector3(-0.4, 0.0, 0.1), 5.2]  # (the box and the hero beside it)
 
 
 ## WHAT NOW? at a camp: the grabber's pad while this hero (slot; -1 = anyone) still has grabs, then nothing (the shop
@@ -3453,16 +3458,20 @@ func _build_grabber() -> void:
 	var top := Grabber.BASE_Y + Grabber.GLASS_H
 	var b := MeshKit.Builder.new()
 	b.rounded_box(Vector3(bx.x * 2.0, Grabber.BASE_Y, bx.y * 2.0), 0.05, MeshKit.at(Vector3(0, Grabber.BASE_Y * 0.5, 0)), purple.darkened(0.25))
-	b.box(Vector3(bx.x * 2.0 + 0.04, 0.05, bx.y * 2.0 + 0.04), MeshKit.at(Vector3(0, Grabber.BASE_Y, 0)), gold, true)
-	b.box(Vector3(bx.x * 2.0 - 0.1, 0.02, bx.y * 2.0 - 0.1), MeshKit.at(Vector3(0, Grabber.BASE_Y + 0.01, 0)), Color(0.25, 0.18, 0.35))
+	b.box(Vector3(bx.x * 2.0 - 0.06, 0.02, bx.y * 2.0 - 0.06), MeshKit.at(Vector3(0, Grabber.BASE_Y + 0.005, 0)), Color(0.22, 0.16, 0.3))
+	for sz0 in [-1.0, 1.0]:  # a gold rim round the treasure floor (and round the roof below)
+		b.box(Vector3(bx.x * 2.0 + 0.04, 0.05, 0.05), MeshKit.at(Vector3(0, Grabber.BASE_Y, sz0 * bx.y)), gold, true)
+		b.box(Vector3(0.05, 0.05, bx.y * 2.0 + 0.04), MeshKit.at(Vector3(sz0 * bx.x, Grabber.BASE_Y, 0)), gold, true)
 	for sx in [-1.0, 1.0]:
 		for sz in [-1.0, 1.0]:
 			b.cylinder(0.05, 0.05, Grabber.GLASS_H + 0.1, MeshKit.at(Vector3(sx * (bx.x - 0.03), Grabber.BASE_Y + (Grabber.GLASS_H + 0.1) * 0.5, sz * (bx.y - 0.03))), purple, 8)
-	b.rounded_box(Vector3(bx.x * 2.0 + 0.08, 0.12, bx.y * 2.0 + 0.08), 0.03, MeshKit.at(Vector3(0, top + 0.08, 0)), purple)
-	b.box(Vector3(bx.x * 2.0 + 0.1, 0.03, 0.06), MeshKit.at(Vector3(0, top + 0.15, bx.y)), gold, true)
+	for sz1 in [-1.0, 1.0]:  # the roof is an open frame (the TV looks down into the box), the claw's rails across it
+		b.box(Vector3(bx.x * 2.0 + 0.08, 0.1, 0.08), MeshKit.at(Vector3(0, top + 0.05, sz1 * bx.y)), purple)
+		b.box(Vector3(0.08, 0.1, bx.y * 2.0 + 0.08), MeshKit.at(Vector3(sz1 * bx.x, top + 0.05, 0)), purple)
+	b.box(Vector3(bx.x * 2.0 + 0.1, 0.03, 0.06), MeshKit.at(Vector3(0, top + 0.12, bx.y)), gold, true)
 	# The coin slot and a big gold button on the front.
-	b.cylinder(0.09, 0.09, 0.05, MeshKit.at(Vector3(0.45, Grabber.BASE_Y * 0.6, bx.y + 0.01), Vector3.ONE, Vector3(PI * 0.5, 0, 0)), Color(1.0, 0.35, 0.35), 12, true)
-	b.box(Vector3(0.12, 0.05, 0.02), MeshKit.at(Vector3(-0.45, Grabber.BASE_Y * 0.6, bx.y + 0.01)), Color(0.1, 0.08, 0.12))
+	b.cylinder(0.09, 0.09, 0.05, MeshKit.at(Vector3(-bx.x - 0.01, Grabber.BASE_Y * 0.6, 0.15), Vector3.ONE, Vector3(0, 0, PI * 0.5)), Color(1.0, 0.35, 0.35), 12, true)
+	b.box(Vector3(0.02, 0.05, 0.12), MeshKit.at(Vector3(-bx.x - 0.01, Grabber.BASE_Y * 0.6, -0.2)), Color(0.1, 0.08, 0.12))
 	root.add_child(MeshKit.instance(b.build(), true))
 	# Glass (see-through).
 	var glass := MeshInstance3D.new()
@@ -3486,25 +3495,26 @@ func _build_grabber() -> void:
 	sign_l.outline_size = 18
 	sign_l.modulate = Color(0.85, 0.7, 1.0)
 	sign_l.outline_modulate = Color(0, 0, 0, 0.95)
-	sign_l.position = Vector3(0, top + 0.42, 0.1)
-	sign_l.billboard = BaseMaterial3D.BILLBOARD_FIXED_Y if main.vr_rig == null else BaseMaterial3D.BILLBOARD_DISABLED
+	sign_l.position = Vector3(0, Grabber.BASE_Y * 0.5 + 0.02, bx.y + 0.03)  # on the front of the base, like a marquee
+	sign_l.font_size = 52
+	sign_l.rotation.x = -0.35
 	root.add_child(sign_l)
 	# The claw: a carriage on the roof, a cable, a hub and three prongs.
 	var claw := Node3D.new()
 	claw.name = "Claw"
 	root.add_child(claw)
 	var cb := MeshKit.Builder.new()
-	cb.sphere(0.075, MeshKit.at(Vector3(0, 0.2, 0)), gold, 10)
-	cb.cylinder(0.05, 0.08, 0.1, MeshKit.at(Vector3(0, 0.27, 0)), purple, 10)
+	cb.sphere(0.1, MeshKit.at(Vector3(0, 0.26, 0)), gold, 12, true)
+	cb.cylinder(0.06, 0.1, 0.12, MeshKit.at(Vector3(0, 0.35, 0)), purple.lightened(0.2), 10)
 	claw.add_child(MeshKit.instance(cb.build(), false))
 	var prongs: Array = []
 	for k in 3:
 		var pv := Node3D.new()
-		pv.position = Vector3(0, 0.2, 0)
+		pv.position = Vector3(0, 0.26, 0)
 		pv.rotation.y = TAU * k / 3.0
 		var arm := MeshKit.Builder.new()
-		arm.box(Vector3(0.03, 0.2, 0.025), MeshKit.at(Vector3(0, -0.1, 0.0)), Color(0.85, 0.85, 0.9))
-		arm.box(Vector3(0.03, 0.025, 0.07), MeshKit.at(Vector3(0, -0.2, -0.03)), Color(0.85, 0.85, 0.9))
+		arm.box(Vector3(0.045, 0.26, 0.035), MeshKit.at(Vector3(0, -0.13, 0.0)), Color(1.0, 0.85, 0.4))
+		arm.box(Vector3(0.045, 0.035, 0.09), MeshKit.at(Vector3(0, -0.26, -0.04)), Color(1.0, 0.85, 0.4))
 		var am := MeshKit.instance(arm.build(), false)
 		am.position = Vector3(0, 0, 0.06)
 		pv.add_child(am)
@@ -3512,8 +3522,8 @@ func _build_grabber() -> void:
 		prongs.append(pv)
 	var cable := MeshInstance3D.new()
 	var cm := CylinderMesh.new()
-	cm.top_radius = 0.012
-	cm.bottom_radius = 0.012
+	cm.top_radius = 0.018
+	cm.bottom_radius = 0.018
 	cm.height = 1.0
 	cable.mesh = cm
 	root.add_child(cable)
@@ -3580,7 +3590,7 @@ func _grab_view(delta: float) -> void:
 	var cart: Node3D = grab_nodes["cart"]
 	cart.position = Vector3(claw.position.x, roof, claw.position.z)
 	var cable: Node3D = grab_nodes["cable"]
-	var hub_y := claw.position.y + 0.3
+	var hub_y := claw.position.y + 0.4
 	cable.scale = Vector3(1.0, maxf(0.01, roof - hub_y), 1.0)
 	cable.position = Vector3(claw.position.x, (roof + hub_y) * 0.5, claw.position.z)
 	var st := String(gs.get("st", ""))
@@ -3648,6 +3658,8 @@ func _grab_view(delta: float) -> void:
 		txt = "ALL GRABBED!"
 	if pl.text != txt:
 		pl.text = txt
+	if season_drift != null and is_instance_valid(season_drift):
+		season_drift.visible = int(gs.get("who", -1)) < 0
 	var pm: Node3D = grab_nodes["pad"]
 	var on := bool(gs.get("open", false)) and (any_left or int(gs.get("who", -1)) >= 0)
 	pm.scale = Vector3.ONE * ((1.0 + 0.08 * sin(_t * 5.0)) if on and int(gs.get("who", -1)) < 0 else 1.0)
@@ -3671,7 +3683,13 @@ func _stairs_step(delta: float, alive: Array) -> void:
 		if Vector2(p.x - at.x, p.z - at.z).length() < STAIRS_R:
 			on += 1
 	var total := maxi(1, alive.size())
-	if on > 0:
+	var grabbing := kind == "shop" and not grab.is_empty() and int(grab["who"]) >= 0
+	if on > 0 and grabbing:  # SOOT'S GRABBER: nobody leaves the camp while a friend is at the claw
+		if stairs_fill < 0.85 and stairs_fill + delta >= 0.5 and not bool(grab.get("told_wait", false)):
+			grab["told_wait"] = true
+			net_popup(at + Vector3(0, 1.8, 0), "Wait! A friend is grabbing!", "info")
+		stairs_fill = minf(0.85, stairs_fill + delta * 0.3)
+	elif on > 0:
 		stairs_fill += delta * (0.3 + 0.7 * float(on) / total) / 1.8
 	else:
 		stairs_fill = maxf(0.0, stairs_fill - delta)
@@ -4434,7 +4452,9 @@ func _build_season(fl: Dictionary) -> void:
 	if not b.is_empty():
 		node.add_child(MeshKit.instance(b.build(), false))
 	if shop_k:
-		node.add_child(SeasonKit.drift(SEASON_DRIFT.get(season, Color.WHITE), season, {"box": Vector3(5.0, 0.4, 5.0), "at": Vector3(0.0, 5.0, 0.0), "amount": 60}))
+		var drift := SeasonKit.drift(SEASON_DRIFT.get(season, Color.WHITE), season, {"box": Vector3(5.0, 0.4, 5.0), "at": Vector3(0.0, 5.0, 0.0), "amount": 60})
+		season_drift = drift  # (_grab_view hides it while the camera leans in: flakes right at the lens)
+		node.add_child(drift)
 	view.add_child(node)  # (view.build frees it with the floor)
 
 
