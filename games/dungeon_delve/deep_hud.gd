@@ -277,6 +277,11 @@ func update(delta: float, deep: Node) -> void:
 		var sd: Dictionary = st[s]
 		if bool(sd.get("down", false)):
 			continue
+		var gs: Dictionary = deep.net.state_get("d_grab", {})
+		if not gs.is_empty() and int(gs.get("who", -1)) == int(s):  # at SOOT'S GRABBER: only the claw's buttons
+			pairs = [["A", "Grab!"]]
+			pill_t = maxf(pill_t, 0.5)
+			break
 		var shot := String(Classes.info(String(sd.get("cls", "knight")))["shot"])
 		pairs = [["A", "Shoot" if shot == "arrow" else ("Magic" if shot == "bolt" else "Hit")]]
 		var ab := String(sd.get("abil", ""))
