@@ -3478,7 +3478,7 @@ func _build_grabber() -> void:
 	var gm := BoxMesh.new()
 	gm.size = Vector3(bx.x * 2.0 - 0.08, Grabber.GLASS_H, bx.y * 2.0 - 0.08)
 	var mat := StandardMaterial3D.new()
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	UiKit.see_through(mat)  # (alpha, drawn under VR cards)
 	mat.albedo_color = Color(0.7, 0.85, 1.0, 0.12)
 	mat.cull_mode = BaseMaterial3D.CULL_BACK
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
