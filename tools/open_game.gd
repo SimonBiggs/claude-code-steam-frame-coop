@@ -120,5 +120,9 @@ static func _await_game(tree: SceneTree, arcade_id: int, index: int, games: Arra
 
 static func _verdict(line: String) -> String:
 	last = "OPEN GAME: " + line
-	print(last)
+	# OPEN_GAME_QUIET=1 (tests/open_game_test.gd): it checks FAIL verdicts on purpose, and a bare "OPEN GAME: FAIL"
+	# line in a passing test's output fails it in dev.land and the nightly (nightly 2026-12-01). An env var, not a
+	# static: gdev's `run` compiles its own copy of this script. tools/arcade-open needs the print.
+	if OS.get_environment("OPEN_GAME_QUIET") != "1":
+		print(last)
 	return last

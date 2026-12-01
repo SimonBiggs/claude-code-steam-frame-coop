@@ -20,13 +20,15 @@ var raced := false
 
 
 func _expect(ok: bool, what: String) -> void:
-	print("OPEN GAME TEST: %s %s" % ["ok  " if ok else "FAIL", what])
+	# Expected FAIL verdicts are quoted as "fail": test runners read a bare FAIL anywhere as this test failing.
+	print("OPEN GAME TEST: %s %s" % ["ok  " if ok else "FAIL", what.replace("OPEN GAME: FAIL", "OPEN GAME: fail")])
 	if not ok:
 		fails += 1
 
 
 func _initialize() -> void:
 	Engine.set_meta("save_test_mode", true)  # never the family's saves
+	OS.set_environment("OPEN_GAME_QUIET", "1")  # verdicts are checked below, quoted without a bare FAIL (see _expect)
 	OS.set_environment("DUO_SOLO", "1")
 	if not OS.has_environment("DUO_PORT"):
 		OS.set_environment("DUO_PORT", str(20000 + randi() % 10000))

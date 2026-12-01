@@ -91,6 +91,11 @@ for line in open(os.path.join(out, ".results")):
         verdict = [l for l in lines if re.search(r"passed|FAIL", l)]
         if not ok:  # name the failing step and check (11-30 the tail was "quit-game passed / hot-reload passed / FAILED")
             verdict = [l for l in lines if re.search(r"FAIL", l)] or verdict
+    if not ok and code == "0" and verdict and "PASS" in verdict[-1] and not any("SCRIPT ERROR" in l for l in verdict):
+        # Exit 0 and a final PASS, failed only by a bare FAIL printed earlier: usually a test quoting an expected FAIL
+        # verdict (open_game_test 2026-12-01). Still a failure (runners can't tell it from a real one); say so.
+        verdict = [l for l in verdict if re.search(r"\bFAIL\b", l)][:2] + [
+            "(exit 0 + PASS, but a passing test printed a bare FAIL: quote expected FAIL verdicts as 'fail')"]
     if code == "97":  # mem-gate gave up: not a test failure, but never hidden
         ok, verdict = False, [l for l in lines if "mem-gate" in l][-1:] or ["SKIPPED: not enough memory (mem-gate)"]
     tail = verdict[-3:] if ok or not t.startswith("standalone_") else list(dict.fromkeys(verdict))[:4]
