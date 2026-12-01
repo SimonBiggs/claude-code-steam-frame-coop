@@ -254,6 +254,10 @@ def classify(ev, ss, nm):
             alert, why = False, "no game running"
         elif k == "minidump" and DISPLAY_COMMS.match(ev["proc"]):
             ev["kind"] = "display-crash"
+    if ev["kind"] == "display-crash" and s and s.get("end") and ev["t"] > s["end"] + 1:
+        # Steam's gameprocess_log ended the game BEFORE the display server died: gamescope dumping while the Deck shuts
+        # down / switches to Desktop Mode after the game quit (simon-deck 11-26..11-29: 4x, 5-8 s after a clean exit).
+        ev["kind"], alert, why = "display-exit", False, f"{ev['proc']} went down {int(ev['t'] - s['end'])} s after the game had quit (shutdown / mode switch, not mid-game)"
     ev.update(appid=appid, game=game or ev.get("proc"), alert=alert, why=why, person=(s or {}).get("person", ""))
     ev["key"] = f"{ev['machine']}:{ev['kind']}:{int(ev['t'])}:{ev.get('pid', 0)}"
     return ev
@@ -282,7 +286,7 @@ def merge(events):
     for e in sorted(events, key=lambda e: (e["kind"] in ("steamdump", "minidump"), "score" not in e, e["t"])):
         dup = next((k for k in keep if k["machine"] == e["machine"] and abs(k["t"] - e["t"]) < 15 and (
             (k["kind"] == e["kind"] == "oom" and (k.get("pid") == e.get("pid") or k.get("proc") == e.get("proc"))) or
-            (e["kind"] in ("steamdump", "minidump") and k["kind"] in ("core", "display-crash", "minidump", "steamdump")))), None)
+            (e["kind"] in ("steamdump", "minidump") and k["kind"] in ("core", "display-crash", "display-exit", "minidump", "steamdump")))), None)
         if dup:
             for f in ("appid", "game"):
                 if e.get(f) and (not dup.get(f) or e.get("steam_appid")):  # the submitter's SteamAppId beats a guess
@@ -448,7 +452,8 @@ def collect():
 
 
 WHAT = {"oom": "killed: out of memory", "core": "crashed", "minidump": "crashed", "steamdump": "crashed (Steam dump)",
-        "display-crash": "display server crashed mid-game", "short": "failed launch"}
+        "display-crash": "display server crashed mid-game", "display-exit": "display server crashed after the game quit",
+        "short": "failed launch"}
 
 
 def line(e):
@@ -590,6 +595,10 @@ def self_test():
     eq("a Proton .exe core dump names the exe", (by_pid.get(5001) or {}).get("game"), "FFR.exe")
     eq("desktop minidumps are ignored", [(e["proc"], e["alert"]) for e in evs if e["kind"] == "minidump"],
        [("gamescope-wl", False), ("Thread (pooled)", False), ("plasmashell", False), ("spectacle", False)])
+    sd = [{"appid": "2356780", "device": "simon-deck", "start": 1795965233.0, "end": 1795968904.0, "person": "Simon"}]
+    dx = [classify(e, sd, {"2356780": "Dungeon Clawler"}) for e in parse("simon-deck", "##submitter\nM\t1795968911-gamescope-wl-1541-None.dmp\nM\t1795968000-gamescope-xwm-1542-None.dmp\n##end")]
+    eq("gamescope dump mid-game = display-crash (alert); 7 s after the game quit = display-exit (quiet)",
+       sorted((e["kind"], e["alert"]) for e in dx), [("display-crash", True), ("display-exit", False)])
     eq("Steam dump folds into the vrmonitor core at the same moment", [e for e in evs if e["kind"] == "steamdump"], [])
     sh = short_launches(ss, nm, 0)
     eq("retry after a short session = failed launch; a short quit is not", [(e["game"], e["kind"]) for e in sh], [("RetroArch", "short")])

@@ -443,8 +443,10 @@ async function debtScan() {
       if (Number(m[1]) >= 20) issues.push({ kind: "bot-frame-wait", what: `${f}: ${m[0].replace(/\s+/g, " ").slice(0, 120)}`, fix: "wait in seconds after an input (create_timer / Time.get_ticks_msec loop until the thing happens): networked bots have no --fixed-fps" });
   }
   // Screenshots: spectacle only works in Desktop Mode (it SIGABRTs in Gaming Mode / without a Wayland display), so
-  // every tool takes its one shot through tv-shot, which picks gamescopectl or spectacle. Flag any direct call.
-  const spec = (await sh(`grep -rnIE "[\\"']spectacle[\\"']|(^|[;&|(]|\\s)spectacle\\s+-" ${BIN} ${HOME}/.local/share/brepl ${HOME}/.local/share/gdev ${LIVE}/tools 2>/dev/null | grep -v -e '/tv-shot:' -e '^[^:]*:[0-9]*:\\s*#'`)).out;
+  // every tool takes its one shot through tv-shot, which picks gamescopectl or spectacle. Flag any direct call: argv /
+  // spawn("spectacle", ...) / "spectacle -..." / shell `spectacle -...` -- not the bare name as data (process-name
+  // lists and test tuples like ("spectacle", False) in game-crash-check.py were false positives, 2026-12-01).
+  const spec = (await sh(`grep -rnIE "[[(]\\s*[\\"']spectacle[\\"']\\s*(,\\s*[\\"'[]|\\))|[\\"']spectacle\\s+-|(^|[;&|(]|\\s)spectacle\\s+-" ${BIN} ${HOME}/.local/share/brepl ${HOME}/.local/share/gdev ${LIVE}/tools 2>/dev/null | grep -v -e '/tv-shot:' -e '^[^:]*:[0-9]*:\\s*#' -e '^[^:]*:[0-9]*:\\s*//'`)).out;
   for (const l of spec.split("\n").filter(Boolean))
     issues.push({ kind: "direct-spectacle", what: l.replace(HOME, "~").slice(0, 160), fix: "take the screenshot with tv-shot OUT.png (one shot, right tool for the mode), never spectacle directly" });
   // Godots (tests or offscreen runs) running from a deleted folder: a removed worktree as cwd or --path logs

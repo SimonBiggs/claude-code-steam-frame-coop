@@ -48,14 +48,19 @@ WARN_DAYS=14
 # Files that are never saves (not copied, not compared): engine caches, logs, analytics, screenshots.
 DEFAULT_EXCL='Unity/|*.log|Player-prev.log|log.txt|shader_cache/|vulkan/|logs/|Crashes/|Screenshots/|dxvk/'
 GODOT_EXCL='gdev/|objectdb_snapshots/|test_saves/|telemetry_test.jsonl|telemetry_outbox.json|boot/'
+# reg locs: a Proton prefix with everything but user.reg (Unity PlayerPrefs) excluded
+REG_EXCL='drive_c/|dosdevices/|system.reg*|userdef.reg|*.old|*.bak|.update-timestamp|creation_sync_guard|tracked_files|*.log'
 
 # THE GAME TABLE. id <TAB> appid <TAB> title (exactly as play-record names it) <TAB> save folders <TAB> flags
 # save folders, "|"-separated:  home:REL (from ~)  pfx:REL (from the Proton prefix's drive_c/users/steamuser)
+#   reg = Unity PlayerPrefs in the Proton prefix's registry (pfx/user.reg; backed up as <id>.reg, nothing else of the
+#         prefix): Windows Unity games that keep no save files (To The Core, nathanael-deck 2026-12-01)
 #   cloud = its saves ARE Steam's userdata folder (Steam Cloud API; that folder is backed up for every game anyway)
 #   ?     = not found yet (flagged in dev.debt; the probe lists likely folders on machines where it is installed)
 #   tool:NAME = backed up by that tool;  ignore = not a game (reason in flags)
 # flags: may-be-empty = no save files is normal (nothing to keep but settings), so no warning when none are found.
-# Every folder here was seen on a real machine (TV / samuel-deck, 2026-11-30); a pfx: twin of a home: folder (or the
+# Every folder here was seen on a real machine (TV / samuel-deck, 2026-11-30; Dino Haven / Stick A Fork / Wielders /
+# Star Birds / To The Core on nathanael-deck, 2026-12-01); a pfx: twin of a home: folder (or the
 # other way round) comes from Steam Cloud's own root mapping (ac/WinAppDataLocalLow/<same path>) on that machine.
 TABLE='
 stardew	413150	Stardew Valley	tool:stardew-save-backup
@@ -78,10 +83,12 @@ dominion	1131620	Dominion	pfx:AppData/Roaming/TempleGates/Dominion
 igtap	4364730	IGTAP: an Incremental Game That'"'"'s Also a Platformer	home:.config/unity3d/Pepper tango games/IGTAPfullGame|pfx:AppData/LocalLow/Pepper tango games/IGTAPfullGame
 toki-tori-2	201420	Toki Tori 2+	cloud|home:.local/share/twotribes/toki_tori_2+
 architect-life	1296400	Architect Life: A House Design Simulator	pfx:AppData/Local/Architect/Saved
-dino-haven	3463510	Dino Haven	?
-stick-a-fork	5345040	Stick A Fork	?
-to-the-core	1988550	To The Core	?
-wielders	3546610	Wielders of the Essence	?
+dino-haven	3463510	Dino Haven	pfx:AppData/Roaming/Godot/app_userdata/Dino Haven
+stick-a-fork	5345040	Stick A Fork	pfx:AppData/LocalLow/FlowDot/Stick A Fork
+to-the-core	1988550	To The Core	reg
+wielders	3546610	Wielders of the Essence	pfx:AppData/LocalLow/Lavapotion/wielders-of-the-essence
+star-birds	2719750	Star Birds	pfx:AppData/LocalLow/Toukana Interactive/Star Birds
+steamvr	250820	SteamVR	ignore	SteamVR runtime, not a game: no saves (room setup / chaperone are machine settings in Steam/config)
 spacewar	480	App 480	ignore	Steamworks test app (Spacewar) that some LAN/non-Steam games borrow; no saves of its own
 '
 
@@ -127,7 +134,7 @@ table() {
 probe() {
   [ -n "$GSB_FAKE_PROBE" ] && { cat "$GSB_FAKE_PROBE"; return; }   # self-test only
   { gamecheck_src
-    printf 'TABLE=%q\nDEFAULT_EXCL=%q\nGODOT_EXCL=%q\n' "$(table)" "$DEFAULT_EXCL" "$GODOT_EXCL"
+    printf 'TABLE=%q\nDEFAULT_EXCL=%q\nGODOT_EXCL=%q\nREG_EXCL=%q\n' "$(table)" "$DEFAULT_EXCL" "$GODOT_EXCL" "$REG_EXCL"
     cat <<'EOF'
 S=~/.local/share/Steam
 libs=""; lseen=""
@@ -170,6 +177,10 @@ while IFS=$'\t' read -r id appid title paths flags; do
           d="$lib/steamapps/compatdata/$appid/pfx/drive_c/users/steamuser/${p#pfx:}"; [ -d "$d" ] || continue
           np=$((np + 1)); emit "$id.proton$([ $np -gt 1 ] && echo "-$np")" "$d" "$excl" && found=1
         done <<< "$libs" ;;
+      reg) while read -r lib; do [ -n "$lib" ] || continue   # only user.reg: everything else in the prefix excluded
+          d="$lib/steamapps/compatdata/$appid/pfx"; [ -f "$d/user.reg" ] || continue
+          emit "$id.reg" "$d" "$REG_EXCL" && found=1
+        done <<< "$libs" ;;
     esac
   done
   if [ "$appid" != - ]; then
@@ -186,7 +197,9 @@ while IFS=$'\t' read -r id appid title paths flags; do
       u="$lib/steamapps/compatdata/$appid/pfx/drive_c/users/steamuser"; [ -d "$u" ] || continue
       c="$c $(find "$u/AppData/Local" "$u/AppData/LocalLow" "$u/AppData/Roaming" "$u/Documents" "$u/Saved Games" -mindepth 1 -maxdepth 2 -type d 2>/dev/null \
         | grep -v -i -E '/(Microsoft|Temp|dxvk|openvr|UnrealEngine|vkd3d|NVIDIA|D3DSCache|CEF|Unity|mesa_shader_cache|My Music|My Pictures|My Videos|Downloads|Templates|Steam)(/|$)' \
-        | while read -r d; do [ -n "$(find "$d" -maxdepth 1 -type f -print -quit)" ] && printf '"pfx:%s" ' "${d#"$u"/}"; done)"
+        | while read -r d; do [ -n "$(find "$d" -type f ! -name '*.log' ! -name '*.vdf' ! -path '*/vulkan/*' ! -path '*/dxvk/*' -print -quit)" ] && printf '"pfx:%s" ' "${d#"$u"/}"; done)"
+      # Unity PlayerPrefs saves in the registry (a [Software\\Company\\TitleWithoutSpaces] key) -> "reg"
+      grep -i '^\[Software' "${u%/drive_c/users/steamuser}/user.reg" 2>/dev/null | grep -qiF "\\$(printf '%s' "$title" | tr -d ' ')]" && c="$c \"reg\" (registry PlayerPrefs)"
     done <<< "$libs"
     w=$(printf '%s' "$title" | awk '{print $1}')
     for d in ~/.config/unity3d/*/* ~/.local/share/* ~/.config/*; do case "${d,,}" in *"${w,,}"*) [ -d "$d" ] && c="$c \"home:${d#"$HOME"/}\"" ;; esac; done
@@ -251,7 +264,7 @@ case "$1" in
   tb=$(printf '%s\n' "$TABLE" | grep -v '^\s*$')
   ok "table: 4-5 tab-separated fields per row" '[ -z "$(awk -F"\t" "NF < 4 || NF > 5" <<< "$tb")" ]'
   ok "table: ids and appids unique" '[ -z "$(cut -f1 <<< "$tb" | sort | uniq -d)$(cut -f2 <<< "$tb" | sort | uniq -d)" ]'
-  ok "table: every save folder is home:/pfx:/cloud/?/tool:/ignore" '[ -z "$(cut -f4 <<< "$tb" | tr "|" "\n" | grep -v -E "^(home:.+|pfx:.+|cloud|\?|tool:[a-z-]+|ignore)$")" ]'
+  ok "table: every save folder is home:/pfx:/reg/cloud/?/tool:/ignore" '[ -z "$(cut -f4 <<< "$tb" | tr "|" "\n" | grep -v -E "^(home:.+|pfx:.+|reg|cloud|\?|tool:[a-z-]+|ignore)$")" ]'
   BK="$T/bk"; S="$T/src"; mkdir -p "$S/Saves" "$S/Unity/Analytics" "$S/shader_cache"
   head -c 4096 /dev/urandom > "$S/Saves/Slot_1.save"; echo prog > "$S/Progress.json"; echo junk > "$S/Unity/Analytics/e"; echo c > "$S/shader_cache/x"; echo l > "$S/Player.log"
   snapshot_one tv dc.native "$S" "$DEFAULT_EXCL|$GODOT_EXCL" >/dev/null; s1=$(readlink "$T/bk/tv/dc.native/latest")
@@ -268,10 +281,17 @@ case "$1" in
   sleep 1.1; rm "$C/remote/default.save"; echo x > "$C/remotecache.vdf"; snapshot_one tv tb.cloud-42 "$C" >/dev/null
   ok "cloud folder losing all its saves is warned" 'grep -q "tb.cloud-42|(whole folder)|.*all 1 save files gone" "$T/bk/tv/.blank-warnings"'
   ok "--debt shows the warnings" '[ $(GAME_BK="$T/bk" DECKS_FILE=/dev/null PLAYREC=/nonexistent "$0" --debt | grep -c "^game-save|") = 2 ]'
+  printf '%s\n' "Sable (757310): save folder not in the table - only nothing is backed up. Likely folders here:" "New Thing (777777): save folder not in the table - only nothing is backed up. Likely folders here:" > "$T/bk/tv/.probe-warnings"
+  dw=$(GAME_BK="$T/bk" DECKS_FILE=/dev/null PLAYREC=/nonexistent "$0" --debt)
+  ok "--debt drops a probe warning once the table has that game's row" '! grep -q "Sable (757310)" <<< "$dw" && grep -q "New Thing (777777)" <<< "$dw"'
+  rm "$T/bk/tv/.probe-warnings"
   GAME_BK="$T/bk" "$0" --ack >/dev/null
   ok "--ack hides them" '! GAME_BK="$T/bk" DECKS_FILE=/dev/null PLAYREC=/nonexistent "$0" --debt | grep -q "^game-save|"'
   for i in 1 2 3; do sleep 1.1; echo $i >> "$S/Saves/Slot_1.save"; KEEP=2 snapshot_one tv dc.native "$S" >/dev/null; done
   ok "prune keeps the newest KEEP" '[ $(ls -d "$T"/bk/tv/dc.native/20* | wc -l) = 2 ]'
+  R="$T/pfx"; mkdir -p "$R/drive_c/users" "$R/dosdevices"; echo big > "$R/system.reg"; echo big > "$R/system.reg.old"; echo prefs > "$R/user.reg"; echo d > "$R/userdef.reg"; echo x > "$R/drive_c/users/f"
+  snapshot_one tv ttc.reg "$R" "$REG_EXCL" >/dev/null
+  ok "reg loc keeps only user.reg of the prefix" '[ "$(cd "$T/bk/tv/ttc.reg/latest" && find . -type f)" = "./user.reg" ]'
   # one game running: only its locs wait, the other game is backed up
   A="$T/a"; B="$T/b"; mkdir -p "$A" "$B"; echo a > "$A/s"; echo b > "$B/s"
   printf 'ga.native\t%s\t\ngb.native\t%s\t\nRUNNING\tga\nRUNNING=0\n' "$A" "$B" > "$T/probe"
@@ -293,16 +313,16 @@ case "$1" in
   ok "restore refuses while that game runs" '! env $E "$0" restore tv dungeon-clawler Saves/Slot_1.save latest dungeon-clawler.native >/dev/null 2>&1'
   # play-record coverage: a most-played game without a row is flagged; known rows / tools / non-Steam are not
   P="$T/pr"; mkdir -p "$P"
-  printf '{"measured_30d":{"all":[["Sable",9],["Brand New Game",8],["Stardew Valley",7],["App 1207852026638106624",5]]},"people":{"X":{"top30":[["Dino Haven",3]]}}}' > "$P/summary.json"
-  printf '{"757310":"Sable","999999":"Brand New Game","413150":"Stardew Valley","3463510":"Dino Haven"}' > "$P/names.json"
-  cv=$(PLAYREC="$P" FAMILY_GAMES=/dev/null coverage)
+  printf '{"measured_30d":{"all":[["Sable",9],["Brand New Game",8],["Stardew Valley",7],["App 1207852026638106624",5]]},"people":{"X":{"top30":[["Mystery Game",3]]}}}' > "$P/summary.json"
+  printf '{"757310":"Sable","999999":"Brand New Game","413150":"Stardew Valley","888888":"Mystery Game"}' > "$P/names.json"
+  cv=$(TABLE="$TABLE"$'mystery\t888888\tMystery Game\t?\n'; PLAYREC="$P" FAMILY_GAMES=/dev/null coverage)   # a "?" row (folder not found yet)
   ok "coverage: new popular game -> NO-ENTRY" 'grep -q "^NO-ENTRY	Brand New Game" <<< "$cv"'
-  ok "coverage: table / tool / unknown rows" 'grep -q "^covered	Sable	sable" <<< "$cv" && grep -q "^covered	Stardew Valley	by stardew-save-backup" <<< "$cv" && grep -q "^UNKNOWN	Dino Haven" <<< "$cv"'
+  ok "coverage: table / tool / unknown rows" 'grep -q "^covered	Sable	sable" <<< "$cv" && grep -q "^covered	Stardew Valley	by stardew-save-backup" <<< "$cv" && grep -q "^UNKNOWN	Mystery Game" <<< "$cv"'
   ok "coverage: our Godot arcade always has a row" 'grep -q "^covered	Duo Arena	godot-duo-arena" <<< "$cv"'
   ok "debt flags the new popular game" 'PLAYREC="$P" GAME_BK="$T/bk" DECKS_FILE=/dev/null "$0" --debt | grep -q "^game-backup|Brand New Game"'
   ok "auto row gets backed up as ?" 'PLAYREC="$P" FAMILY_GAMES=/dev/null table | grep -q "^auto-999999	999999	Brand New Game	?	auto$"'
   pr=$(probe tv)
-  ok "probe on this machine: RUNNING=0/1 line, every loc is <game>.<kind>" 'echo "$pr" | grep -q "^RUNNING=[01]$" && [ -z "$(echo "$pr" | grep -v -e "^RUNNING" -e "^WARN" | cut -f1 | grep -v -E "^[a-z0-9-]+\.(native|proton|cloud-[0-9]+)(-[0-9]+)?$")" ]'
+  ok "probe on this machine: RUNNING=0/1 line, every loc is <game>.<kind>" 'echo "$pr" | grep -q "^RUNNING=[01]$" && [ -z "$(echo "$pr" | grep -v -e "^RUNNING" -e "^WARN" | cut -f1 | grep -v -E "^[a-z0-9-]+\.(native|proton|reg|cloud-[0-9]+)(-[0-9]+)?$")" ]'
   [ $fail = 0 ] && echo "game-save-backup self-test: PASS" || echo "game-save-backup self-test: FAIL"
   exit $fail ;;
 --list) [ -n "$3" ] && export SB_LOC_GLOB="$3.*"; list_snapshots ${2:+"$2"}; exit 0 ;;
@@ -312,7 +332,12 @@ case "$1" in
 --debt)
   last_check_debt game-backup game-save-backup game
   for m in $(machines); do
-    [ -s "$BK/$m/.probe-warnings" ] && while read -r w; do echo "game-backup|$m: $w|find its save folder (pfx/home paths above, PCGamingWiki), check it exists on a machine, add it to the table in tools/game-save-backup"; done < "$BK/$m/.probe-warnings"
+    # a "not in the table" warning from that machine's last probe goes stale once the table has the row (the Deck may
+    # be offline for days before the next probe rewrites it)
+    [ -s "$BK/$m/.probe-warnings" ] && while read -r w; do
+      a=$(sed -n 's/^.* (\([0-9]\+\)): save folder not in the table.*/\1/p' <<< "$w")
+      [ -n "$a" ] && [ -n "$(table | awk -F'\t' -v a="$a" '$2 == a && $4 != "?"')" ] && continue
+      echo "game-backup|$m: $w|find its save folder (pfx/home paths above, PCGamingWiki), check it exists on a machine, add it to the table in tools/game-save-backup"; done < "$BK/$m/.probe-warnings"
   done
   coverage | while IFS=$'\t' read -r st t d; do
     case "$st" in

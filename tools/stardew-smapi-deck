@@ -20,6 +20,8 @@
 #   stardew-smapi-deck --check-all [--if-due MIN]   --check every machine -> ~/.cache/stardew-health/<m>.txt, and
 #                                    repairs what a run can fix (tv: now; a Deck: queues its duo-catch-up job).
 #   stardew-smapi-deck --debt        dev.debt lines "kind|what|fix" from those files.
+#   stardew-smapi-deck --ack-log M WHY   a WARN about machine M's current SMAPI log is understood: hide the WARN lines
+#                                    naming that log's time (~/.cache/stardew-health/<m>.ack); a newer log alerts again.
 HEALTH=~/.cache/stardew-health
 if [ "$1" = --check-all ]; then
   if [ "$2" = --if-due ]; then [ -n "$(find "$HEALTH/.stamp" -mmin -"$3" 2>/dev/null)" ] && exit 0; fi
@@ -39,11 +41,18 @@ if [ "$1" = --check-all ]; then
   done
   exit 0
 fi
+if [ "$1" = --ack-log ]; then
+  m="$2"; why="${*:3}"; [ -n "$m" ] && [ -n "$why" ] || { echo "usage: $0 --ack-log MACHINE WHY"; exit 2; }
+  at=$(grep -o 'SMAPI-latest.txt ([0-9-]* [0-9:]*)' "$HEALTH/$m.txt" 2>/dev/null | head -1 | sed 's/.*(\(.*\))/\1/')
+  [ -n "$at" ] || { echo "$m: no SMAPI log WARN in $HEALTH/$m.txt"; exit 1; }
+  printf '%s\n%s\n' "$at" "$why" > "$HEALTH/$m.ack"; echo "acked $m SMAPI log of $at: $why"; exit 0
+fi
 if [ "$1" = --debt ]; then
   [ -n "$(find "$HEALTH/.stamp" -mmin -360 2>/dev/null)" ] || echo "stardew|the Stardew health check has not run for 6 h|duo-catch-up runs stardew-smapi-deck --check-all --if-due 60; install tools/duo-catch-up"
   for f in "$HEALTH"/*.txt; do [ -f "$f" ] || continue; m=$(basename "$f" .txt)
     grep '^PROBLEM' "$f" | cut -c9- | while read -r l; do echo "stardew|$m: $l|stardew-smapi-deck $m (queued for Decks by --check-all; log ~/.cache/stardew-smapi-decks.log)"; done
-    grep '^WARN' "$f" | cut -c6- | while read -r l; do echo "stardew-log|$m: $l|read the log named there; a broken or outdated mod: update it via stardew-mod-sync, never remove it without asking"; done
+    ack=$(head -1 "$HEALTH/$m.ack" 2>/dev/null)
+    grep '^WARN' "$f" | cut -c6- | while read -r l; do [ -n "$ack" ] && [[ "$l" == *"($ack)"* ]] && continue; echo "stardew-log|$m: $l|read the log named there; a broken or outdated mod: update it via stardew-mod-sync, never remove it without asking"; done
   done; exit 0
 fi
 CHECK=; [ "$1" = --check ] && { CHECK=1; shift; }
