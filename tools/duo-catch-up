@@ -57,6 +57,11 @@ gsb=~/.local/bin/game-save-backup
 # (game-crash / game-hog). Report: game-crash-check --report.
 gcc=~/.local/bin/game-crash-check
 [ -x "$gcc" ] && { timeout 600 "$gcc" --if-due 60 >/dev/null 2>&1; [ $? = 124 ] && echo "game-crash-check TIMED OUT after 600 s (log ~/.cache/game-crash-check.log)"; }
+# Outer Wilds multiplayer (QSB needs the same mods on every player's machine; 2026-12-01): probe the Steam Machine +
+# reachable Decks read-only and queue `ow-mods-sync DECK` (a job above) when a Deck with the game differs from the
+# Steam Machine; ow-mods-sync copies only while nobody plays on that Deck. Status: ow-mods-check --status.
+omc=~/.local/bin/ow-mods-check
+[ -x "$omc" ] && { timeout 240 "$omc" --if-due 10 >/dev/null 2>&1; [ $? = 124 ] && echo "ow-mods-check TIMED OUT after 240 s (log ~/.cache/ow-mods-check.log)"; }
 ssd=~/.local/bin/stardew-smapi-deck
 [ -x "$ssd" ] && { timeout 300 "$ssd" --check-all --if-due 60 >/dev/null 2>&1 || echo "stardew health check failed or timed out (stardew-smapi-deck --check-all)"; }
 exit 0

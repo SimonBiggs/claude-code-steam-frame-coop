@@ -1,5 +1,5 @@
 #!/bin/bash
-# ow-mods-sync DECK [--server-ip STEAMID64] [--no-manager]
+# ow-mods-sync DECK [--server-ip STEAMID64] [--no-manager] [--queue]
 # Put the Steam Machine's Outer Wilds mod set on a family Steam Deck so it matches the Steam Machine exactly. This is
 # how abigail-deck was done by hand on 2026-11-28, made into a tool:
 #   1. OWML folder (mod loader + every mod and its config.json): ~/.var/app/com.outerwildsmods.owmods_gui/data/
@@ -18,6 +18,11 @@
 # Licence: the family has ONE Steam Families licence for Outer Wilds (+ David's own copy), so only one family member
 # at a time can play on the shared licence. Echoes of the Eye DLC state must match the host for QSB joins.
 # Offline Deck: a job in ~/.cache/duo-pending-cmds/<deck>-ow-mods.sh (duo-catch-up runs it every 2 min).
+# --queue: only write that job (ow-mods-check does this when the Steam Machine's mods change or a Deck is behind).
+# Never while someone plays: nothing is copied while deck_busy (deck-game-check) says a game runs on the Deck or
+# closed under 10 min ago (2026-12-01; before, only a running OuterWilds.exe held it off).
+# Outer Wilds not installed on the Deck: nothing is copied and no job is kept (exit 3); ow-mods-check probes every
+# Deck and queues this job once the game is there (it used to copy the 2.6 GB OWML folder to Decks without the game).
 # Exit codes: 0 = done and verified; 1 = try again later (offline, game running, Steam shortcut waiting);
 #             3 = Outer Wilds not installed on the Deck; 4 = game build differs/update pending; 5 = verify failed.
 set -u -o pipefail
@@ -25,9 +30,10 @@ set -u -o pipefail
 GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
 [ -r "$GAMECHECK" ] || { echo "⚠⚠ $0: $GAMECHECK missing - can't tell if a game is running; not deploying" >&2; exit 1; }
 D=${1:?usage: ow-mods-sync DECK [--server-ip STEAMID64] [--no-manager]}; shift
-SERVER=76561199226030202; MANAGER=1; ARGS=("$@")
+SERVER=76561199226030202; MANAGER=1; QUEUE_ONLY=0; ARGS=()
 while [ $# -gt 0 ]; do case $1 in
-  --server-ip) SERVER=$2; shift 2 ;; --no-manager) MANAGER=0; shift ;; *) echo "unknown option $1" >&2; exit 2 ;;
+  --server-ip) SERVER=$2; ARGS+=("$1" "$2"); shift 2 ;; --no-manager) MANAGER=0; ARGS+=("$1"); shift ;;
+  --queue) QUEUE_ONLY=1; shift ;; *) echo "unknown option $1" >&2; exit 2 ;;
 esac; done
 APP=com.outerwildsmods.owmods_gui
 DATA=$HOME/.var/app/$APP/data                       # same path on the Deck (both are /home/deck)
@@ -43,6 +49,8 @@ queue() {
   [ ${#ARGS[@]} -gt 0 ] && printf ' %q' "${ARGS[@]}" >> "$job"; echo >> "$job"; chmod +x "$job"
   say "queued $job"
 }
+unqueue() { rm -f "$HOME/.cache/duo-pending-cmds/$D-ow-mods.sh"; }
+[ $QUEUE_ONLY = 1 ] && { queue; exit 0; }
 # --- what the Steam Machine has (the reference) ---
 [ -f "$G/OuterWilds_Data/Managed/Assembly-CSharp.dll" ] && [ -d "$DATA/OuterWildsModManager/OWML/Mods" ] \
   || { loud "the Steam Machine's own Outer Wilds / OWML is missing: nothing to copy"; exit 5; }
@@ -58,16 +66,22 @@ if ! "${SSH[@]}" true 2>/dev/null; then say "offline"; queue; exit 1; fi
 say "online; reference: build $BUILD, Assembly-CSharp.dll $MD5, Mod Manager ${FVER:-?} ${FCOMMIT:0:12}"
 
 # --- 1. find the game on the Deck (any Steam library, SD card too) ---
-pre=$("${SSH[@]}" 'for lib in $(sed -n "s/.*\"path\"[[:space:]]*\"\(.*\)\".*/\1/p" ~/.local/share/Steam/steamapps/libraryfolders.vdf 2>/dev/null) ~/.local/share/Steam; do
-    a="$lib/steamapps/appmanifest_753640.acf"; [ -f "$a" ] || continue
-    echo "GAME=$lib/steamapps/common/Outer Wilds"; sed -n "s/.*\"\(buildid\|StateFlags\)\"[[:space:]]*\"\([0-9]*\)\".*/\1=\2/p" "$a"; break; done
-  pgrep -x OuterWilds.exe >/dev/null && echo RUNNING=1; echo END')
+# the game check goes first on stdin (never in the ssh command line, so it can't see itself)
+pre=$({ cat "$GAMECHECK"; cat <<'EOF'
+for lib in $(sed -n 's/.*"path"[[:space:]]*"\(.*\)".*/\1/p' ~/.local/share/Steam/steamapps/libraryfolders.vdf 2>/dev/null) ~/.local/share/Steam; do
+  a="$lib/steamapps/appmanifest_753640.acf"; [ -f "$a" ] || continue
+  echo "GAME=$lib/steamapps/common/Outer Wilds"; sed -n 's/.*"\(buildid\|StateFlags\)"[[:space:]]*"\([0-9]*\)".*/\1=\2/p' "$a"; break; done
+b=$(deck_busy | head -1); [ -n "$b" ] && echo "BUSY=$b"; echo END
+EOF
+} | "${SSH[@]}" 'bash -s')
 RG=$(echo "$pre" | sed -n 's/^GAME=//p'); RB=$(echo "$pre" | sed -n 's/^buildid=//p'); RS=$(echo "$pre" | sed -n 's/^StateFlags=//p')
-case "$pre" in *RUNNING=1*) say "Outer Wilds is running on the Deck right now: not touching it, will retry"; queue; exit 1 ;; esac
+case "$pre" in *END*) ;; *) loud "could not read the Deck's state (ssh failed mid-way)"; queue; exit 1 ;; esac
+BUSY=$(echo "$pre" | sed -n 's/^BUSY=//p')
+if [ -n "$BUSY" ]; then say "someone is playing on the Deck (${BUSY:0:120}): not touching it, will retry"; queue; exit 1; fi
 GAMEOK=1
 if [ -z "$RG" ]; then
-  loud "BLOCKER: Outer Wilds (app 753640) is NOT installed on $D. Mods NOT installed into the game. Install it from Steam on the Deck (needs the family licence free), then this job finishes by itself."
-  GAMEOK=0
+  loud "Outer Wilds (app 753640) is NOT installed on $D: nothing copied, no job kept. ow-mods-check queues this sync by itself once the game is installed there."
+  unqueue; exit 3
 elif [ "$RS" != 4 ] || [ "$RB" != "$BUILD" ]; then
   loud "BLOCKER: Outer Wilds on $D is build ${RB:-?} (StateFlags ${RS:-?}), the Steam Machine has build $BUILD (StateFlags 4 = fully installed). Copying the patched Managed/ across builds would break the game: nothing copied. Let Steam update whichever one is behind."
   GAMEOK=4

@@ -1,0 +1,3 @@
+#!/bin/bash
+# Outer Wilds QSB mod sets on every family machine (see tools/ow-mods-check.py).
+exec python3 -I "$(dirname "$(readlink -f "$0")")/ow-mods-check.py" "$@"
