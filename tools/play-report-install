@@ -4,7 +4,28 @@
 # Machine when it is played (duo-telemetry-recv). Idempotent; prints what changed. game-deploy-deck runs it on every
 # deploy, so a deployed game can't be silent. dev.debt "play-report-missing"/"play-report-stale" checks the repos.
 #   play-report-install ~/GodotProjects/jump-platformer        play-report-install --check DIR  (exit 1 if not current)
+#   play-report-install --sync-family: every game in ~/.config/family-games/games.tsv whose copy is stale gets the
+#     current one, a commit and a game-deploy-deck (which waits for busy/offline Decks). duo-catch-up runs it, so a
+#     change to tools/play_report.gd reaches every family game by itself (2026-12-02: 31daf96 refreshed only the two
+#     games its agent was in; five games sent the old reports until dev.debt caught it). Log ~/.cache/play-report-sync.log
 set -u
+if [ "${1:-}" = --sync-family ]; then
+  log=~/.cache/play-report-sync.log; FGT=${FAMILY_GAMES:-$HOME/.config/family-games/games.tsv}; rc=0
+  while IFS=$'\t' read -r title dir; do
+    case "$title" in \#*|"") continue ;; esac
+    dir=${dir/#\~/$HOME}; [ -f "$dir/project.godot" ] || continue
+    "$0" --check "$dir" >/dev/null 2>&1 && continue
+    br=$(git -C "$dir" branch --show-current 2>/dev/null)
+    if [ -n "$(git -C "$dir" status --porcelain -- project.godot addons/play_report 2>/dev/null)" ] || { [ "$br" != main ] && [ "$br" != master ]; }; then
+      echo "$(date +%FT%T) ⚠ $title: PlayReport stale but $dir has uncommitted project.godot/addons changes or is on branch '$br': not touched (dev.debt play-report-missing shows it)" | tee -a "$log"; rc=1; continue
+    fi
+    { echo "$(date +%FT%T) $title: refreshing PlayReport"
+      "$0" "$dir" && git -C "$dir" add project.godot addons/play_report && git -C "$dir" commit -qm "PlayReport: refresh the shared copy (play-report-install --sync-family)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && timeout 1200 ~/.local/bin/game-deploy-deck "$dir" "$title" </dev/null; echo "$(date +%FT%T) $title: done rc=$?"; } >>"$log" 2>&1 || rc=1
+  done < "$FGT"   # (game-deploy-deck gets </dev/null: its ssh would read the rest of this file)
+  exit $rc
+fi
 SRC="$(dirname "$(readlink -f "$0")")/play_report.gd"
 [ -f "$SRC" ] || SRC=~/GodotProjects/duo-arena/tools/play_report.gd
 check=0; [ "${1:-}" = --check ] && { check=1; shift; }

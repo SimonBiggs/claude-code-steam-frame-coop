@@ -56,6 +56,10 @@ pr=~/GodotProjects/play-record/play-record
 # (family-games-sync, 2026-11-25; never closes Steam; the logged-in account only gets shortcuts while nothing is played)
 fgs=~/.local/bin/family-games-sync
 [ -x "$fgs" ] && { timeout 240 "$fgs" --if-due 15 || echo "family-games-sync failed (see ~/.cache/family-games-sync.log)"; }
+# Our standalone games carry the CURRENT shared PlayReport (tools/play_report.gd): a change there is installed,
+# committed and deployed to every family game by itself (2026-12-02: five games kept the old copy). Cheap when current.
+pri=~/.local/bin/play-report-install
+[ -x "$pri" ] && { timeout 1500 "$pri" --sync-family >/dev/null 2>&1 || echo "play-report-install --sync-family: something left stale (see ~/.cache/play-report-sync.log)"; }
 # Stardew (2026-11-30): hourly, every reachable machine. Saves -> rolling snapshots in ~/Backups/stardew-saves (reads
 # only; skips a machine while Stardew runs there); then a health check of SMAPI / mods / launch options / SMAPI logs
 # (~/.cache/stardew-health) that repairs the Steam Machine and queues a repair job for a Deck. dev.debt reports both.

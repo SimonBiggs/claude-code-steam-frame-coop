@@ -47,7 +47,10 @@ WARN_DAYS=14
 
 # Files that are never saves (not copied, not compared): engine caches, logs, analytics, screenshots.
 DEFAULT_EXCL='Unity/|*.log|Player-prev.log|log.txt|shader_cache/|vulkan/|logs/|Crashes/|Screenshots/|dxvk/'
-GODOT_EXCL='gdev/|objectdb_snapshots/|test_saves/|telemetry_test.jsonl|telemetry_outbox.json|boot/'
+# test_*: a game's tests writing beside the real save (continents-of-power tests/*.gd: user://test_*_save.json). Backed
+# up, then cleaned up by the next test run, they "blanked" the whole folder (2026-12-02: 10546 -> 182 bytes, save.json
+# itself untouched).
+GODOT_EXCL='gdev/|objectdb_snapshots/|test_saves/|test_*|telemetry_test.jsonl|telemetry_outbox.json|boot/'
 # reg locs: a Proton prefix with everything but user.reg (Unity PlayerPrefs) excluded
 REG_EXCL='drive_c/|dosdevices/|system.reg*|userdef.reg|*.old|*.bak|.update-timestamp|creation_sync_guard|tracked_files|*.log'
 
@@ -270,6 +273,9 @@ case "$1" in
   snapshot_one tv dc.native "$S" "$DEFAULT_EXCL|$GODOT_EXCL" >/dev/null; s1=$(readlink "$T/bk/tv/dc.native/latest")
   ok "first snapshot" '[ -n "$s1" ] && cmp -s "$S/Saves/Slot_1.save" "$T/bk/tv/dc.native/$s1/Saves/Slot_1.save"'
   ok "snapshot files are read-only" '[ ! -w "$T/bk/tv/dc.native/$s1/Saves/Slot_1.save" ]'
+  G="$T/godot"; mkdir -p "$G"; echo '{"cp":3}' > "$G/save.json"; head -c 9000 /dev/urandom > "$G/test_run_save.json"
+  snapshot_one tv gc.native "$G" "$DEFAULT_EXCL|$GODOT_EXCL" >/dev/null
+  ok "godot tests' test_* files excluded" '[ -e "$T/bk/tv/gc.native/latest/save.json" ] && [ ! -e "$T/bk/tv/gc.native/latest/test_run_save.json" ]'
   ok "caches / logs / analytics excluded" '[ ! -e "$T/bk/tv/dc.native/$s1/Unity" ] && [ ! -e "$T/bk/tv/dc.native/$s1/shader_cache" ] && [ ! -e "$T/bk/tv/dc.native/$s1/Player.log" ]'
   echo more > "$S/Unity/Analytics/e"; echo l2 >> "$S/Player.log"
   ok "a changed cache alone -> no new snapshot" 'snapshot_one tv dc.native "$S" "$DEFAULT_EXCL" | grep -q unchanged'
