@@ -11,6 +11,10 @@ extends RefCounted
 ## Networked rounds: the host also sends each line to every client machine (net sys "_run"), which logs and
 ## stores it with "copy": true and "copy_on": <its machine kind>. So a round hosted on a Deck still lands in the
 ## TV's log (agents can't read the Decks). Readers drop copies when the host's own line is there (same t/seed/game).
+## New features (core/new_badge.gd): Telemetry.feature(data, name, secs, first) adds "features": {name: secs} (seconds
+## spent in that feature this run / round) and "first": [name] when this was the family's first go at it (the game's
+## save said "never tried"). play-record (~/GodotProjects/play-record) prints them, e.g. "dungeon delve (grabber) 5m".
+## Names so far: "grabber" (Dungeon Delve: time at Soot's grabber), "isles" (Paper Planes: a WIND ISLES visit).
 ## Every machine also pushes its own lines to the Steam Machine (core/telemetry_push.gd -> tools/duo-telemetry-recv ->
 ## ~/.cache/duo-arena/telemetry/<device>.jsonl). Summaries across machines: dev.playstats(), tools/dd-balance.
 
@@ -68,6 +72,20 @@ static func run(game_id: String, data: Dictionary) -> Dictionary:
 	Push.enqueue(line)  # off to the Steam Machine when it's reachable (core/telemetry_push.gd; not in tests)
 	_share(line)
 	return d
+
+
+## Add a feature's use to a RUN line's data (before Telemetry.run): seconds in it (added up if called again) and, when
+## first, its name in "first". Returns data.
+static func feature(data: Dictionary, name: String, secs: float, first: bool = false) -> Dictionary:
+	var f: Dictionary = data.get("features", {}) if data.get("features") is Dictionary else {}
+	f[name] = snappedf(float(f.get(name, 0.0)) + maxf(0.0, secs), 0.1)
+	data["features"] = f
+	if first:
+		var a: Array = data.get("first", []) if data.get("first") is Array else []
+		if not a.has(name):
+			a.append(name)
+		data["first"] = a
+	return data
 
 
 ## Host: send the line to the client machines too (best effort; nothing when playing alone).

@@ -76,6 +76,7 @@ var force_chapter := -1  ## tests: fly this chapter instead of the save's
 var offer_isles := true  ## the WIND ISLES orbs on the mode pick (the hoop bots turn them off)
 var isles_autopilot := false  ## bots: WIND ISLES planes fly themselves to every landmark
 var isles: Node3D  # isles.gd while WIND ISLES is on (every machine)
+var isles_first_visit := false  ## host: this WIND ISLES visit is the family's first (telemetry "first"; the save's isles_tried was false)
 
 
 class Hoop:
@@ -1627,7 +1628,9 @@ func _start_pick() -> void:
 	net.state_set("phase", "pick")
 	# What Pip says before this flight.
 	var chap: int = nx[0]
-	if not mode_picked:  # the session's first pick: today's season sky
+	if not mode_picked and offer_isles and not IslesData.tried(save.data):  # WIND ISLES not visited yet: Tilly points at its NEW! orb
+		_story({"who": "TILLY", "line": "NEW! Fly into the WIND ISLES ball!", "pic": "isles", "color": "9fd8ff", "duration": 4.0}, 3.0)
+	elif not mode_picked:  # the session's first pick: today's season sky
 		var sd := Deep.season_data(_season())
 		_story({"who": "PIP", "line": String(sd.line), "pic": String(sd.pic), "color": (sd.drift as Color).to_html(false), "duration": 3.0}, 4.2)
 	if chap < Story.MIXED and int(nx[1]) == 0 and int(save.data["misses"]) == 0:
@@ -1652,7 +1655,7 @@ func _next_pick() -> void:
 		if offer_isles:  # WIND ISLES (and the family's kept island) at the end of the row; the default stays the middle mode
 			ids = ids.duplicate()
 			ids.append("isles")
-			entries.append({"id": "isles", "name": "WIND ISLES", "pic": "isles", "color": Color(0.62, 0.86, 1.0)})
+			entries.append({"id": "isles", "name": "WIND ISLES", "pic": "isles", "color": Color(0.62, 0.86, 1.0), "new": not IslesData.tried(save.data)})  # (NEW! over it until the family's first visit)
 			var kept := int(save.data.get("isles_kept", 0))
 			if kept != 0 and kept != IslesGen.daily_seed():
 				ids.append("my_isle")
@@ -1718,6 +1721,9 @@ func _start_isles(which: String) -> void:
 	net.state_set("isles", IslesScript.make_state(sv, save.data))
 	net.state_set("phase", "isles")
 	var first := int(save.data.get("isles_notes", 0)) == 0 and IslesData.finds(save.data) == 0
+	isles_first_visit = not IslesData.tried(save.data)
+	save.data["isles_tried"] = true  # (the mode pick's NEW! tag goes; core/new_badge.gd)
+	save.mark_dirty()
 	_story({"who": "TILLY", "line": "Welcome to the Wind Isles! Ride the swirls up, glide, and land on the roofs." if first
 		else "The wind is kind today. Happy gliding!", "pic": "isles", "color": "9fd8ff", "duration": 4.5}, 1.5)
 	print("Paper Planes: WIND ISLES %s (seed %d)" % [which, sv])
@@ -2178,7 +2184,8 @@ func _process(delta: float) -> void:
 		return
 	time_left -= delta
 	if phase == "pick":
-		picks.wait_s = pick_time
+		# (WIND ISLES not visited yet: the mode pick waits twice as long, time to fly into its NEW! ball)
+		picks.wait_s = pick_time * (2.0 if picks.stage == "mode" and offer_isles and not IslesData.tried(save.data) else 1.0)
 		time_left = picks.left()
 	if int(ceil(time_left)) != int(net.state_get("time", 0)):
 		net.state_set("time", maxi(0, int(ceil(time_left))))

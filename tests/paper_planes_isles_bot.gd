@@ -187,6 +187,15 @@ func _checks() -> void:
 		kit.assert_eq(int(st.get("kept", 0)), int(main.isles.seed_v), "%s: B kept this island" % mode)
 		if mode != "client":
 			kit.assert_eq(int(main.save.data["isles_kept"]), int(main.isles.seed_v), "the kept island is saved")
+	if mode != "client":
+		# Telemetry (core/telemetry.gd feature; play-record): the visit's line has features {"isles": secs} and, on a fresh
+		# test save (never visited), first ["isles"]; the save now says the isles were tried (NEW! on the orb goes).
+		var rf: Dictionary = main.isles.run_fields()
+		kit.info("%s: isles telemetry features %s first %s" % [mode, str(rf.get("features")), str(rf.get("first"))])
+		kit.assert_true(rf.get("features") is Dictionary and float((rf["features"] as Dictionary).get("isles", 0.0)) > 0.0 and float((rf["features"] as Dictionary)["isles"]) == float(rf["secs"]), "%s: the visit's RUN line has features.isles = its seconds (%s)" % [mode, str(rf)])
+		if not OS.has_environment("ISLES_SEED"):
+			kit.assert_true(rf.get("first") is Array and (rf["first"] as Array).has("isles"), "%s: the RUN line says it was the family's first visit (%s)" % [mode, str(rf.get("first"))])
+		kit.assert_true(bool(main.save.data.get("isles_tried", false)), "%s: the save says the WIND ISLES were tried (the NEW! tag goes)" % mode)
 	var ghosts := 0
 	for s in main.flyers:
 		if not main.party.is_active(int(s)):

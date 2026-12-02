@@ -246,7 +246,9 @@ func _start_show() -> void:
 			vr_rig.place(at + Vector3(0.0, 0.0, -0.3), 0.0)
 	if not has_meta("shown"):  # Cinder says hello once a session, after the DUNGEON DELVE banner
 		get_tree().create_timer(2.2).timeout.connect(func() -> void:
-			story({"who": "HI! I'M CINDER!", "line": "Find my treasure!", "pic": "cinder", "color": CINDER_COLOR, "duration": 3.5}))
+			# (SOOT'S GRABBER not tried yet: point at it; the NEW! tag stands over BRAVE, deep.gd opening_camp)
+			story({"who": "HI! I'M CINDER!", "line": "NEW! Soot's grabber! Stand on BRAVE!" if bool(net.state_get("d_grab_new", false)) and not (deep != null and deep.active) else "Find my treasure!",
+				"pic": "cinder", "color": CINDER_COLOR, "duration": 3.5}))
 	set_meta("shown", true)
 	for s in heroes:
 		_warp_hero(int(s), at)

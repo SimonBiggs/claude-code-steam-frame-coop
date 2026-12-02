@@ -1094,9 +1094,16 @@ func _publish() -> void:
 func _exit_tree() -> void:
 	if main == null or main.net == null or main.net.mode == "client" or world.is_empty():
 		return
-	Telemetry.run("paper_planes", {"mode": "isles", "secs": snappedf((Time.get_ticks_msec() - started_ms) / 1000.0, 0.1), "seed": seed_v,
+	Telemetry.run("paper_planes", run_fields())
+
+
+## Host: the visit's telemetry line (features {"isles": secs}, "first" on the family's first visit: play-record).
+func run_fields() -> Dictionary:
+	var secs := snappedf((Time.get_ticks_msec() - started_ms) / 1000.0, 0.1)
+	var d := {"mode": "isles", "secs": secs, "seed": seed_v,
 		"kept": seed_v == int(main.save.data.get("isles_kept", 0)), "stamps": new_stamps, "notes": new_notes,
-		"landmarks": (world.landmarks as Array).size(), "players": main.flyers.size(), "end": "quit"})
+		"landmarks": (world.landmarks as Array).size(), "players": main.flyers.size(), "end": "quit"}
+	return Telemetry.feature(d, "isles", secs, bool(main.get("isles_first_visit")))
 
 
 # --- Autopilot (bots) -------------------------------------------------------------------------------

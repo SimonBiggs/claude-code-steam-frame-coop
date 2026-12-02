@@ -51,7 +51,13 @@ const INK := Color(0.32, 0.36, 0.55)  ## the pattern's ink
 
 
 static func save_defaults() -> Dictionary:
-	return {"isles_kept": 0, "isles_notes": 0, "isles_book": {}, "isles_found": {}, "isles_looks": {}}
+	return {"isles_kept": 0, "isles_notes": 0, "isles_book": {}, "isles_found": {}, "isles_looks": {}, "isles_tried": false}
+
+
+## The family has been to the WIND ISLES (the mode pick's NEW! tag goes away; core/new_badge.gd). Saves from before
+## the flag count a find or a note as a visit.
+static func tried(data: Dictionary) -> bool:
+	return bool(data.get("isles_tried", false)) or int(data.get("isles_notes", 0)) > 0 or finds(data) > 0
 
 
 ## How many finds (stamps + notes) unlock what: ids of colours / patterns unlocked at `finds`.
