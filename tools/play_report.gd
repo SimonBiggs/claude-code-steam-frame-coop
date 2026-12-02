@@ -15,6 +15,13 @@ extends Node
 ## - Lines wait in user://play_report_outbox.jsonl until the receiver acknowledges them (ids = MD5 of the line).
 ## - Never in tests: headless, SAVE_TEST, DUO_TELEMETRY_PUSH=0, PLAY_REPORT=0, or a scene under res://tests/.
 ## - Only these numbers, the game name and this machine's host name leave it, only to private addresses.
+## - FEATURES (2026-12-02): a game marks the time spent in one of its features (a new mode / island / workshop) with
+##   PlayReport.feature_on("burrows") and feature_off("burrows") (feature_off() stops them all). RUN lines then carry
+##   "features": {"burrows": secs this session} and "first": ["burrows"] in the session where this device used it for
+##   the very first time (user://play_report.json "seen"). play-record shows them as "Sprout Hop: Burrows 12m".
+##   Call it through the tree, so a game run without the autoload still works:
+##     var pr := get_node_or_null("/root/PlayReport"); if pr: pr.feature_on("burrows")
+##   In tests it still counts (feature_secs) but sends and saves nothing.
 ## Env: PLAY_REPORT=0 (off) / force (tests: on even headless), DUO_TELEMETRY_PORT, DUO_TELEMETRY_HOST (send here), DUO_TELEMETRY_DEVICE (name).
 
 const PORT := 7870
@@ -48,6 +55,9 @@ var _hello_until := 0
 var _http: HTTPRequest
 var _checkin := true
 var _ended := false
+var _feat := {}  # feature -> seconds this session
+var _feat_on := {}  # features in use now
+var _first: Array = []  # features this device used for the first time in this session
 
 
 static func enabled() -> bool:
@@ -128,8 +138,7 @@ func _ready() -> void:
 	title = str(ProjectSettings.get_setting("application/config/name", "game"))
 	game = slug_of(title)
 	_on = enabled()
-	if not _on:
-		set_process(false)
+	if not _on:  # tests: features still count (feature_secs), nothing is sent or saved
 		set_process_input(false)
 		return
 	var old := _read_json(SESSION)  # a session that never quit cleanly (killed, crashed, battery)
@@ -143,15 +152,23 @@ func _ready() -> void:
 
 func _line(s: Dictionary, end: String) -> String:
 	var t := int(s.get("start", 0))
-	return JSON.stringify({"game": "standalone:" + str(s.get("game", game)), "standalone": true, "title": str(s.get("title", title)),
+	var d := {"game": "standalone:" + str(s.get("game", game)), "standalone": true, "title": str(s.get("title", title)),
 		"session": str(s.get("session", "")), "secs": snappedf(float(s.get("secs", 0.0)), 0.1),
 		"active_secs": snappedf(float(s.get("active", 0.0)), 0.1), "end": end, "t": t,
-		"date": Time.get_datetime_string_from_unix_time(t), "t_end": int(s.get("at", t)), "machine": machine(), "host": device()})
+		"date": Time.get_datetime_string_from_unix_time(t), "t_end": int(s.get("at", t)), "machine": machine(), "host": device()}
+	if s.get("features") is Dictionary and not (s["features"] as Dictionary).is_empty():
+		d["features"] = s["features"]
+	if s.get("first") is Array and not (s["first"] as Array).is_empty():
+		d["first"] = s["first"]
+	return JSON.stringify(d)
 
 
 func _session() -> Dictionary:
+	var feats := {}
+	for k in _feat:
+		feats[k] = snappedf(float(_feat[k]), 0.1)
 	return {"session": _sid, "game": game, "title": title, "start": _start, "secs": _secs, "active": _active,
-		"at": int(Time.get_unix_time_from_system())}
+		"at": int(Time.get_unix_time_from_system()), "features": feats, "first": _first.duplicate()}
 
 
 func _beat() -> void:
@@ -165,9 +182,12 @@ func _input(e: InputEvent) -> void:
 
 
 func _process(dt: float) -> void:
+	for k in _feat_on:
+		_feat[k] = float(_feat.get(k, 0.0)) + minf(dt, 1.0)
+	if not _on:
+		return
 	if not enabled():  # a test scene took over
 		_on = false
-		set_process(false)
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(SESSION))
 		return
 	var d := minf(dt, 1.0)  # the first frame after a Deck wakes up must not count the sleep
@@ -188,6 +208,39 @@ func _process(dt: float) -> void:
 			_hello()
 	elif _state == "hello":
 		_poll_hello()
+
+
+## A game's feature is in use from now on (FEATURES above). Calling it again while on is fine.
+func feature_on(f: String) -> void:
+	f = slug_of(f)
+	if _feat_on.has(f):
+		return
+	_feat_on[f] = true
+	if _feat.has(f):
+		return
+	_feat[f] = 0.0
+	var meta := _read_json(META)
+	var seen: Array = meta["seen"] if meta.get("seen") is Array else []
+	if not seen.has(f):
+		_first.append(f)
+		if _on:
+			seen.append(f)
+			meta["seen"] = seen
+			_write_json(META, meta)
+	print(LOG + "feature %s%s" % [f, " (first time on this device)" if _first.has(f) else ""])
+
+
+## The feature is no longer in use ("" = all of them).
+func feature_off(f: String = "") -> void:
+	if f == "":
+		_feat_on.clear()
+	else:
+		_feat_on.erase(slug_of(f))
+
+
+## Seconds spent in feature f this session.
+func feature_secs(f: String) -> float:
+	return float(_feat.get(slug_of(f), 0.0))
 
 
 func _exit_tree() -> void:
