@@ -21,6 +21,7 @@ const StoryCard := preload("res://core/story_card.gd")
 
 var fails := 0
 const TurnFlow := preload("res://games/party_board/turn_flow.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 
 func _initialize() -> void:
@@ -28,7 +29,7 @@ func _initialize() -> void:
 	var data := BD.new()
 	data.make_simple()
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var reds := {}
 	var seen := {}
@@ -80,7 +81,7 @@ func _initialize() -> void:
 		layouts[var_to_str(lay)] = true
 		var key := ("T" if not (lay.trail as Array).is_empty() else "") + ("P" if not (lay.pier as Array).is_empty() else "")
 		shortcuts[key] = int(shortcuts.get(key, 0)) + 1
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("party gen: %.3f ms per party (%d parties)" % [per_ms, gens])
 	_expect(per_ms < 30.0, "a party generates in under 30 ms here (%.2f ms; Decks are slower, aim < 100)" % per_ms)
 	_expect(int(reds[8]) > int(reds[0]), "more reds as the festival grows (%s)" % str(reds))

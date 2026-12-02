@@ -13,6 +13,7 @@ const FieldGen := preload("res://games/sheep_round_up/fieldgen.gd")
 const Farm := preload("res://games/sheep_round_up/farm.gd")
 const Seeded := preload("res://core/seeded.gd")
 const Seasons := preload("res://games/sheep_round_up/seasons.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -23,7 +24,7 @@ func _initialize() -> void:
 	var gens := 0
 	var plain := 0
 	var attempts := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var stats := {}  # level -> [hedges, bushes, streams, gates open, breeds seen]
 	for lv in [0, 1, 2, 3, 4, 5, 6, 8, 11]:
 		for players in [1, 3, 6]:
@@ -49,7 +50,7 @@ func _initialize() -> void:
 					for sh in f.sheep:
 						st[4][int(sh[2])] = int(st[4].get(int(sh[2]), 0)) + 1
 				stats[lv] = st
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("sheep gen: %.2f ms per field (%d fields), %d plain fallbacks of 180, %d extra attempts" % [per_ms, gens, plain, attempts])
 	for lv in stats:
 		print("  level %d: hedges %d bushes %d streams %d gates %d breeds %s (20 fields)" % [lv, stats[lv][0], stats[lv][1], stats[lv][2], stats[lv][3], str(stats[lv][4])])
@@ -168,7 +169,7 @@ func _initialize() -> void:
 ## the last seconds, each adds its clock bonus; GENTLE <= BRAVE <= HARD for every field; weather follows the season;
 ## trick offers are new tricks; the farm keeps growing.
 func _seasons() -> void:
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var seen := {}
 	var n := 0
 	for lv in [0, 1, 2, 3, 5, 8, 11]:
@@ -215,7 +216,7 @@ func _seasons() -> void:
 	for m in Farm.MILESTONES:
 		_expect(int(m[0]) > last, "farm milestones keep growing")
 		last = int(m[0])
-	print("SHEEP SEASONS: %d field modes checked (%.0f ms)" % [n, (Time.get_ticks_usec() - t0) / 1000.0])
+	print("SHEEP SEASONS: %d field modes checked (%.0f ms)" % [n, TestTime.ms_since(t0)])
 
 
 func _expect(ok: bool, what: String) -> void:

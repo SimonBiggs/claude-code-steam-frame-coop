@@ -13,6 +13,7 @@ const Story := preload("res://games/hide_and_seek/story.gd")
 const Seeded := preload("res://core/seeded.gd")
 const Street := preload("res://games/hide_and_seek/street.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -25,7 +26,7 @@ func _gen(s: int, sp: Dictionary) -> Dictionary:
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 40
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var stat := {"attempts": 0, "spots_min": 999, "stars_min": 999}  # (lambdas can't change plain locals)
 	for level in [0, 2, 5, 12]:
@@ -59,7 +60,7 @@ func _initialize() -> void:
 			total += int(r.checked)
 			gens += int(r.checked) * 2
 			fails += (r.failures as Array).size()
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	var tries := float(stat.attempts) / maxf(1.0, total)
 	print("house gen: %.1f ms per house (%d houses, %.2f tries each, at least %d hiding spots, %d star spots)" % [per_ms, gens, tries, stat.spots_min, stat.stars_min])
 	_expect(per_ms < 60.0, "a house generates in under 60 ms here (%.1f ms; the Deck is about 1.5x slower)" % per_ms)

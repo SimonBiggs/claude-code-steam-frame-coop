@@ -10,6 +10,7 @@ extends SceneTree
 ##    draws nothing, so the processing count above is what catches redrawing pictures).
 ##   godot-test --headless --path . -s res://tests/arcade_frame_time_test.gd     Prints ARCADE FRAME TIME: PASS / FAIL.
 
+const TestTime := preload("res://tests/test_time.gd")
 const MAX_PROCESSING := 8
 const MAX_REDRAWS := 80  # (2026-11-19: 112 flat / 366 VR before the fix, 39 / 39 after)
 const REDRAW_FRAMES := 30
@@ -74,19 +75,14 @@ func _check_processing(where: String) -> void:
 
 
 ## The arcade's own per-frame work (its _process: lobby net, hall loading, VR list / walls), timed by calling it
-## WINDOW_FRAMES times in a row, WINDOWS times spread out, keeping the best (a busy machine slows some; TestTime's
-## idea). Frame-to-frame wall time can't be used headless (Godot paces frames and draws nothing), and Godot's
-## TIME_PROCESS swung 5-190 ms between identical runs on the shared test threads.
+## WINDOW_FRAMES times in a row, WINDOWS times spread out, keeping the best, in on-CPU time x the machine's slowness
+## (TestTime.best_ms: a busy machine slows some windows). Frame-to-frame wall time can't be used headless (Godot paces
+## frames and draws nothing), and Godot's TIME_PROCESS swung 5-190 ms between identical runs on the shared test threads.
 func _measure() -> float:
-	var best := INF
-	for w in WINDOWS:
-		if w > 0:
-			OS.delay_msec(30)
-		var t0 := Time.get_ticks_usec()
+	var window := func() -> void:
 		for i in WINDOW_FRAMES:
 			arcade._process(1.0 / 60.0)
-		best = minf(best, (Time.get_ticks_usec() - t0) / 1000.0 / WINDOW_FRAMES)
-	return best
+	return TestTime.best_ms(window, WINDOWS) / WINDOW_FRAMES
 
 
 func _process(_delta: float) -> bool:

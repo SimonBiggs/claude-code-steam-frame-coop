@@ -19,13 +19,14 @@ const Helpers := preload("res://games/bee_garden/helpers.gd")
 const Seeded := preload("res://core/seeded.gd")
 const JarShelf := preload("res://games/bee_garden/jarshelf.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var total := 0
 	var plans := {}
 	var feats := {}
@@ -40,7 +41,8 @@ func _initialize() -> void:
 			total += int(res.checked)
 			fails += (res.failures as Array).size()
 	# Rounds: every garden's first rounds with 0 (helpers), 1, 3 and 6 bees.
-	var day_t0 := Time.get_ticks_usec()
+	var garden_ms := TestTime.ms_since(t0)
+	var day_t0 := TestTime.start()
 	var days := 0
 	for s in seeds / 2:
 		var g := Gen.generate(1000 + s * 37, {"kinds": 1 + s % 3, "level": [0, 5, 15][s % 3]})
@@ -55,8 +57,8 @@ func _initialize() -> void:
 				for why in Gen.check_day(g, d):
 					_fail("seed %d round %d bees %d: %s" % [int(g.seed), rn, bees, why])
 				_expect(var_to_str(d) == var_to_str(Gen.day_plan(g, rn, {"bees": bees})), "round plans are deterministic")
-	var per_day := float(Time.get_ticks_usec() - day_t0) / 1000.0 / maxf(1.0, days)
-	var per_ms := float(day_t0 - t0) / 1000.0 / maxf(1.0, total * 2)
+	var per_day := TestTime.ms_since(day_t0) / maxf(1.0, days)
+	var per_ms := garden_ms / maxf(1.0, total * 2)
 	print("bee gen: %.2f ms per garden incl. check, %.2f ms per round check (fill sims)" % [per_ms, per_day])
 	_expect(per_ms < 20.0, "a garden generates + checks in under 20 ms here (%.2f; Decks are slower, aim < 100)" % per_ms)
 	_expect(per_day < 25.0, "a round plan checks in under 25 ms here (%.2f)" % per_day)
@@ -109,7 +111,7 @@ func _initialize() -> void:
 	_expect(FH.has("rock"), "feature heights listed")
 	# SECOND PASS: GENTLE / BRAVE / HARD over many gardens: every round fair in every mode (wasps, storms, gifts),
 	# round 1 the same calm round everywhere, each mode a smooth climb, and gentle <= brave <= hard.
-	var mt0 := Time.get_ticks_usec()
+	var mt0 := TestTime.start()
 	var mode_gardens := maxi(8, seeds / 4)
 	var wasp_n := {}
 	var storm_n := {}
@@ -125,7 +127,7 @@ func _initialize() -> void:
 					storm_n[m] = int(storm_n.get(m, 0)) + (d.storms as Array).size()
 					for why in Gen.check_day(g, d):
 						_fail("%s seed %d round %d bees %d: %s" % [m, int(g.seed), rn, bees, why])
-	var per_modes := float(Time.get_ticks_usec() - mt0) / 1000.0 / mode_gardens
+	var per_modes := TestTime.ms_since(mt0) / mode_gardens
 	print("bee gen: %.1f ms per garden's mode check (3 modes x 4 crews x 9 rounds + 45 round checks)" % per_modes)
 	_expect(per_modes < 150.0, "a garden's modes check in under 150 ms here (%.1f)" % per_modes)
 	_expect(int(wasp_n.gentle) < int(wasp_n.brave) and int(wasp_n.brave) < int(wasp_n.hard), "more wasps in braver modes (%s)" % str(wasp_n))

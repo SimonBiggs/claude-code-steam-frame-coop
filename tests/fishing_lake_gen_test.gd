@@ -23,7 +23,7 @@ func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
 	var total := 0
 	var gens := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var ever := {}
 	for level in 4:
 		var wishes: Array = [-1]
@@ -40,7 +40,7 @@ func _initialize() -> void:
 		for s in seeds:
 			for k in LakeGen.catchable(LakeGen.generate(300 + s, {"level": level})):
 				ever[k] = true
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("lake gen: %.3f ms per lake (%d lakes)" % [per_ms, gens])
 	_expect(per_ms < 2.0, "a lake generates in under 2 ms here (%.3f ms)" % per_ms)
 	for k in LakeGen.species():
@@ -68,10 +68,10 @@ func _initialize() -> void:
 		_expect(days <= 18, "world %d: the book fills in %d days (want <= 18)" % [world, days])
 	print("lake gen: 25 books filled in %.1f ms" % (float(Time.get_ticks_usec() - t1) / 1000.0))
 	# A quick check fit for a Deck: 50 lakes with checks.
-	var t2 := Time.get_ticks_usec()
+	var t2 := TestTime.start()
 	for s in 50:
 		LakeGen.check(LakeGen.generate(s, {"level": 3}))
-	var quick := float(Time.get_ticks_usec() - t2) / 1000.0
+	var quick := TestTime.ms_since(t2)
 	print("lake gen: 50 lakes generated + checked in %.1f ms" % quick)
 	_expect(quick < 50.0, "50 lakes in under 50 ms here (%.1f ms)" % quick)
 	# TODAY'S LAKE.

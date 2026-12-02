@@ -56,6 +56,9 @@ const VR_FEET := Vector3(0.0, 0.0, 5.0)
 const FLY_SPEED := 6.5  ## TV planes always fly forward
 const TURN_RATE := 1.9
 const PITCH_MAX := 0.65
+const HOME_TURN := 1.8  ## Y homing into a NEW! pick ball turns this much tighter (radius ~1.9 m < the catch radius 2 m)
+const PICK_ASSIST_ANGLE := 0.5  ## a TV plane heading within this (rad) of a pick ball ...
+const PICK_ASSIST_DIST := 16.0  ## ... and nearer than this (m) is turned into it
 const DART_SCALE := 0.3  ## the VR player's paper planes are 30 cm long
 const MAX_DARTS := 10
 const STACK_OFFSET := Vector3(0.5, 0.0, -0.35)  ## from the VR rig's origin: right, a bit ahead
@@ -130,6 +133,8 @@ class Flyer:  # a TV player's plane
 	var bop_cd := 0.0
 	var cloud_cd := 0.0
 	var cam_ready := false
+	var homing := -1  # the pick orb Y is flying this plane into (-1 none): main.gd _pick_aim
+	var pick_steered := false  # its player moved the stick on this pick (only then is it helped into a ball)
 
 
 # --- The networking contract ---
@@ -707,6 +712,19 @@ func _fly_local(delta: float) -> void:
 			yaw_rate += clampf(wrapf(atan2(-d.x, -d.z) - f.yaw, -PI, PI) * k, -0.9 * k / 1.4, 0.9 * k / 1.4)
 			if absf(mv.y) < 0.3:
 				want_pitch = clampf(atan2(d.y, Vector2(d.x, d.z).length()), -PITCH_MAX, PITCH_MAX)
+		# Picking: a plane heading at a ball is helped into it; Y flies it into the NEW! ball (_pick_aim).
+		var orb: Variant = _pick_aim(f, p, fwd, mv) if phase == "pick" else null
+		if orb != null:
+			var d: Vector3 = (orb as Vector3) - p
+			var homing := f.homing >= 0
+			var lim := TURN_RATE * (HOME_TURN if homing else 0.9)
+			yaw_rate += clampf(wrapf(atan2(-d.x, -d.z) - f.yaw, -PI, PI) * (4.0 if homing else 1.6), -lim, lim)
+			if homing or absf(mv.y) < 0.3:
+				want_pitch = clampf(atan2(d.y, Vector2(d.x, d.z).length()), -PITCH_MAX, PITCH_MAX)
+		else:
+			f.homing = -1
+			if phase != "pick":
+				f.pick_steered = false
 		# Stay in the sky over the park.
 		if absf(p.x) > 14.0 or p.z < -21.0 or p.z > 11.0:
 			var c := Vector3(-p.x, 0.0, -4.0 - p.z)
@@ -972,19 +990,46 @@ func _assist_target(pos: Vector3, dir: Vector3, max_dist: float, max_angle: floa
 	return best
 
 
-## The middle of the pick orb a VR paper plane is flying at (within 0.35 rad), or null.
-func _orb_assist(pos: Vector3, dir: Vector3) -> Variant:
+## The middle of the pick orb a paper plane is flying at (within max_angle rad, nearer than max_dist m), or null:
+## a thrown VR plane curves a little towards it, a TV plane is helped into it.
+func _orb_assist(pos: Vector3, dir: Vector3, max_angle := 0.35, max_dist := INF) -> Variant:
 	var best: Variant = null
-	var best_a := 0.35
+	var best_a := max_angle
 	for i in picks.orbs.orbs.size():
 		var c: Vector3 = picks.orb_position(i)
 		if c == Vector3.INF:
 			continue
 		var a := dir.angle_to(c - pos)
-		if a < best_a:
+		if a < best_a and pos.distance_to(c) < max_dist:
 			best_a = a
 			best = c
 	return best
+
+
+## A TV plane on the pick (every machine flies its own planes): where to help it. Steering into a ball was hard for a
+## little one (2026-12-02: even the offscreen bot missed WIND ISLES twice), so:
+##  - Y while a NEW! ball shows (PRESS Y under its tag, picks.gd): the plane flies itself into it (HOME_TURN: turns
+##    tighter than the ball is wide, so it never circles one); a firm stick push takes the controls back;
+##  - else a plane its player steered on this pick, heading roughly at a ball (PICK_ASSIST_ANGLE, PICK_ASSIST_DIST), is
+##    turned into it, like the hoops (a plane nobody steers is never pulled into a ball: the middle one waits for them).
+func _pick_aim(f: Flyer, p: Vector3, fwd: Vector3, mv: Vector2) -> Variant:
+	if picks == null or not picks.showing():
+		f.homing = -1
+		f.pick_steered = false
+		return null
+	f.pick_steered = f.pick_steered or mv.length() > 0.3
+	var ni: int = picks.orbs.new_index()
+	if ni >= 0 and party.just_pressed(f.slot, "y"):
+		f.homing = ni
+		sfx.play("whoosh", -6.0, 1.2)
+	if f.homing >= 0 and (mv.length() > 0.7 or f.homing >= picks.orbs.orbs.size()):
+		f.homing = -1
+	if f.homing >= 0:
+		var c: Vector3 = picks.orb_position(f.homing)
+		if c != Vector3.INF:
+			return c
+		f.homing = -1
+	return _orb_assist(p, fwd, PICK_ASSIST_ANGLE, PICK_ASSIST_DIST) if f.pick_steered else null
 
 
 static func _mult(c: int) -> int:
@@ -1629,7 +1674,7 @@ func _start_pick() -> void:
 	# What Pip says before this flight.
 	var chap: int = nx[0]
 	if not mode_picked and offer_isles and not IslesData.tried(save.data):  # WIND ISLES not visited yet: Tilly points at its NEW! orb
-		_story({"who": "TILLY", "line": "NEW! Fly into the WIND ISLES ball!", "pic": "isles", "color": "9fd8ff", "duration": 4.0}, 3.0)
+		_story({"who": "TILLY", "line": "NEW! Fly into the WIND ISLES ball! (Pads: press Y!)", "pic": "isles", "color": "9fd8ff", "duration": 4.0}, 3.0)
 	elif not mode_picked:  # the session's first pick: today's season sky
 		var sd := Deep.season_data(_season())
 		_story({"who": "PIP", "line": String(sd.line), "pic": String(sd.pic), "color": (sd.drift as Color).to_html(false), "duration": 3.0}, 4.2)

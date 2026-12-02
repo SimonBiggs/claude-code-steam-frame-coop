@@ -14,6 +14,7 @@ const Story := preload("res://games/balloon_pop/story.gd")
 const Skies := preload("res://games/balloon_pop/skies.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -21,7 +22,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 10
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var seen := {}  # ride -> {kind: n}
 	var busy := {}  # built -> balloons per minute
@@ -49,7 +50,7 @@ func _initialize() -> void:
 							for st in rd.sets:
 								sets[st[1]] = int(sets.get(st[1], 0)) + 1
 							busy[built] = float(busy.get(built, 0.0)) + rd.spawns.size() / 2.0 / 10.0 / Story.RIDES.size()
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("balloon gen: %.3f ms per round incl. check (%d rounds)" % [per_ms, gens])
 	_expect(per_ms < 25.0, "a round generates + checks in under 25 ms here (%.2f ms; Decks are slower, aim < 100)" % per_ms)
 	# Every ride's own specials show up.

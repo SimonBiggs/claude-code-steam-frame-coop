@@ -18,6 +18,7 @@ const Goblin := preload("res://games/giants_table/goblin.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
 const PARTIES := [[0, true], [0, false], [1, false], [2, false], [3, false], [4, false]]  # [extra knights, solo]
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -26,7 +27,7 @@ func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
 	W.field(false, false)  # (the flow fields are built once per game; don't time them)
 	W.field(true, false)
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var res := Seeded.validate(func(s: int) -> Array:
 			var all: Array = []
 			for party in PARTIES:
@@ -41,7 +42,7 @@ func _initialize() -> void:
 		seeds, 1, [0, 999999, G.daily_seed("2026-10-29")], "RAID")
 	fails += (res.failures as Array).size()
 	var plans := seeds * PARTIES.size() * G.MAX_WAVE
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, plans)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, plans)
 	var longest := 0.0
 	for i in seeds:
 		var s: int = 1 + i * 7919

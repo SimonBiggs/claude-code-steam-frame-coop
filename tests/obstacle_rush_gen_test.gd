@@ -14,6 +14,7 @@ extends SceneTree
 const CourseGen := preload("res://games/obstacle_rush/coursegen.gd")
 const Story := preload("res://games/obstacle_rush/story.gd")
 const Seeded := preload("res://core/seeded.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -21,7 +22,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var kinds := {}
 	var pieces := {}
@@ -48,7 +49,7 @@ func _initialize() -> void:
 			_expect(var_to_str(CourseGen.make(d).floors) == var_to_str(c.floors) and var_to_str(CourseGen.make(d).stars) == var_to_str(c.stars),
 				"tier %d seed %d: the compact description rebuilds the course" % [tier, 900 + s * 13])
 		gaps[tier] = wide
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("course gen: %.2f ms per course + check (%d courses)" % [per_ms, gens])
 	_expect(per_ms < 40.0, "a course generates and checks in under 40 ms here (%.2f ms)" % per_ms)
 	for k in CourseGen.KINDS:

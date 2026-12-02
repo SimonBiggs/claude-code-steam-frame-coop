@@ -18,13 +18,14 @@ const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
 const Deep := preload("res://games/penalty_shootout/deep.gd")
 const PickOrbs := preload("res://core/pick_orbs.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 150
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var res := Seeded.validate(func(s: int) -> Array:
 			var all: Array = []
 			for n in range(1, G.MAX_MATCH + 1):
@@ -50,7 +51,7 @@ func _initialize() -> void:
 					ok += 1
 			hardest = mini(hardest, ok)
 		plans += G.MAX_MATCH
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, plans * 3.0)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, plans * 3.0)
 	print("match gen: %.3f ms per match plan incl. checks (%d plans); hardest solo match: %d of %d computer kicks reachable" % [
 		per_ms, plans, hardest, G.CPU_TURNS])
 	_expect(per_ms < 20.0, "a match plan generates + checks in under 20 ms here (%.2f ms; Decks are ~3x slower, aim < 100)" % per_ms)

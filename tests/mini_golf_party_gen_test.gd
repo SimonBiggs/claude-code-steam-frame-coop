@@ -16,13 +16,14 @@ const Garden := preload("res://games/mini_golf_party/garden.gd")
 const Seeded := preload("res://core/seeded.gd")
 const Deep := preload("res://games/mini_golf_party/deep.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var acc := [0, 0, 0]  # sims, sim microseconds, extra tries (lambdas capture ints by value: use an Array)
 	var putts := {}  # gimmick -> [total putts, holes, worst]
@@ -34,9 +35,9 @@ func _initialize() -> void:
 					var why := G.check(d)
 					if int(d["try"]) < 0:
 						why.append("needed the classic fallback")
-					var t1 := Time.get_ticks_usec()
+					var t1 := TestTime.cpu_usec()
 					var r := G.sim(d)
-					acc[1] += Time.get_ticks_usec() - t1
+					acc[1] += int(TestTime.cpu_usec() - t1)
 					acc[0] += 1
 					if not bool(r["sunk"]):
 						why.append("the aiming putter didn't sink %s/%s in %d putts" % [d["gimmick"], d["shape"], G.MAX_PUTTS])
@@ -57,7 +58,7 @@ func _initialize() -> void:
 					return why, seeds, 3 + lv * 11 + i, [0, 999999], "HOLE level %d hole %d" % [lv, i + 1])
 			gens += int(res.checked)
 			fails += (res.failures as Array).size()
-	var per_ms := float(Time.get_ticks_usec() - t0 - int(acc[1])) / 1000.0 / maxf(1.0, gens * 2)
+	var per_ms := maxf(0.0, TestTime.ms_since(t0) - int(acc[1]) / 1000.0) / maxf(1.0, gens * 2)
 	print("hole gen: %.3f ms per hole incl. check + proof sim (%d holes); sim %.2f ms per hole (%d)" % [per_ms, gens, int(acc[1]) / 1000.0 / maxf(1, int(acc[0])), int(acc[0])])
 	print("tries: %.2f extra per hole" % (float(acc[2]) / maxf(1, int(acc[0]))))
 	for g in putts:

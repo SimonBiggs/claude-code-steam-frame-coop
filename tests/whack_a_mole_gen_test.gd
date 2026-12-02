@@ -13,6 +13,7 @@ const Story := preload("res://games/whack_a_mole/story.gd")
 const Seeded := preload("res://core/seeded.gd")
 const Deep := preload("res://games/whack_a_mole/deep.gd")
 const PickOrbs := preload("res://core/pick_orbs.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -20,7 +21,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 30
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var seen := {}  # crop -> {kind: n}
 	var busy := {}  # level -> moles per minute
@@ -45,7 +46,7 @@ func _initialize() -> void:
 							for m in rd.spawns:
 								seen[c.id][int(m[2])] = int(seen[c.id].get(int(m[2]), 0)) + 1
 							busy[beds] = float(busy.get(beds, 0.0)) + rd.spawns.size() / 2.0 / 10.0 / Story.CROPS.size()
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("whack gen: %.3f ms per round (%d rounds)" % [per_ms, gens])
 	_expect(per_ms < 20.0, "a round generates in under 20 ms here (%.2f ms; Decks are slower, aim < 100)" % per_ms)
 	# Every crop's own visitors show up; a crop without them doesn't get them (bed 0 = nothing met yet).

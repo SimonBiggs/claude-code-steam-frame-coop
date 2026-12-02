@@ -47,10 +47,10 @@ func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 120
 	var t0 := Time.get_ticks_msec()
 	var total := 0
-	var t_deep := Time.get_ticks_usec()
+	var t_deep := TestTime.start()
 	_deep_checks()
 	# (a busy machine can slow one pass: TestTime.worst times it again and keeps the fastest)
-	var deep_ms := TestTime.worst(100.0 - 0.001, (Time.get_ticks_usec() - t_deep) / 1000.0, func() -> Variant:
+	var deep_ms := TestTime.worst(100.0 - 0.001, TestTime.ms_since(t_deep), func() -> Variant:
 		var f0 := fails
 		_deep_checks()
 		fails = f0  # (failures were counted the first time)

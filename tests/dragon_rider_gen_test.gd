@@ -14,13 +14,14 @@ const Course := preload("res://games/dragon_rider/course.gd")
 const Dragon := preload("res://games/dragon_rider/dragon.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var gentle := 0
 	var avg_rings := {}
@@ -45,7 +46,7 @@ func _initialize() -> void:
 				_expect((r.rings as Array).is_empty(), "boss stages have no rings")
 			_expect((r.golden != null) == (lv >= 3), "the golden balloon comes from stage 3 (stage %d)" % lv)
 			_expect((r.stars as Array).is_empty() == (lv < 2), "stars come from stage 2 (stage %d)" % lv)
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("route gen: %.3f ms per route incl. check (%d routes)" % [per_ms, gens])
 	print("rings per stage: %s" % str(avg_rings))
 	print("routes that needed a gentler try: %d of %d" % [gentle, 20 * G.MAX_STAGE])

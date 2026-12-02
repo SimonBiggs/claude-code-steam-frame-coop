@@ -28,13 +28,14 @@ const Districts := preload("res://games/tower_stack/districts.gd")
 const PickOrbs := preload("res://core/pick_orbs.gd")
 const Gifts := preload("res://games/tower_stack/gifts.gd")
 const MAX_STEP := 4.5  # difficulty never jumps more than this from one job to the next
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 120
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var seen := {}
 	var avg_top := {}
@@ -71,7 +72,7 @@ func _initialize() -> void:
 				seen["sway"] = true
 			for c in st.palette:
 				seen["c:%d" % int(c)] = true
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("tower gen: %.3f ms per job incl. check (%d jobs)" % [per_ms, gens])
 	_expect(per_ms < 5.0, "a job generates + checks in under 5 ms here (%.2f ms; Decks are slower, aim < 100)" % per_ms)
 	print("average top per level: %s" % str(avg_top))

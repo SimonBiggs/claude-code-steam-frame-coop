@@ -12,6 +12,7 @@ const Story := preload("res://games/treasure_dig/story.gd")
 const Seeded := preload("res://core/seeded.gd")
 const Deep := preload("res://games/treasure_dig/deep.gd")
 const PickOrbs := preload("res://core/pick_orbs.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -19,7 +20,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 100
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var boots := {}
 	var gems := {}
@@ -39,7 +40,7 @@ func _initialize() -> void:
 						boots[key] = int(boots.get(key, 0)) + 1
 					if int(k) == Story.KIND_GEM:
 						gems[isl.id] = int(gems.get(isl.id, 0)) + 1
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("island gen: %.3f ms per island (%d islands)" % [per_ms, gens])
 	_expect(per_ms < 20.0, "an island generates in under 20 ms here (%.2f ms)" % per_ms)
 	_expect(int(boots["sunny:8"]) > int(boots["sunny:0"]), "more boots on later islands (%s)" % str(boots))

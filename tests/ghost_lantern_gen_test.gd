@@ -12,6 +12,7 @@ extends SceneTree
 const HouseGen := preload("res://games/ghost_lantern/housegen.gd")
 const Museum := preload("res://games/ghost_lantern/museum.gd")
 const Seeded := preload("res://core/seeded.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -19,7 +20,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 40
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	for level in 4:
 		var r := Seeded.validate(func(s: int) -> Dictionary: return HouseGen.generate(s, {"level": level}),
@@ -27,14 +28,14 @@ func _initialize() -> void:
 		total += int(r.checked)
 		gens += int(r.checked)
 		fails += (r.failures as Array).size()
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("house gen: %.2f ms per house generated twice + checked (%d houses)" % [per_ms, gens])
 	_expect(per_ms < 20.0, "a house generates and checks in under 20 ms here (%.2f ms)" % per_ms)
 	# Quick: generating one house (what the game does at the start) is fast.
-	var t1 := Time.get_ticks_usec()
+	var t1 := TestTime.start()
 	for s in 20:
 		HouseGen.generate(500 + s, {"level": 3})
-	var gen_ms := float(Time.get_ticks_usec() - t1) / 1000.0 / 20.0
+	var gen_ms := TestTime.ms_since(t1) / 20.0
 	print("house gen: %.2f ms to generate a house" % gen_ms)
 	_expect(gen_ms < 8.0, "a house generates in under 8 ms (%.2f)" % gen_ms)
 	# Variety: every hiding place kind and every room turns up, houses differ.
