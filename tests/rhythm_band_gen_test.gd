@@ -17,13 +17,14 @@ const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
 const Deep := preload("res://games/rhythm_band/deep.gd")
 const PickOrbs := preload("res://core/pick_orbs.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 100
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var seen := {}
 	var avg_bpm := {}
@@ -64,7 +65,7 @@ func _initialize() -> void:
 					dt.append(s.d_t[i])
 					dp.append(int(s.d_pad[i]))
 			avg_kd[pos] = float(avg_kd.get(pos, 0.0)) + G.kid_drums(dt, dp, code) / 40.0
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens * 2.0)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens * 2.0)
 	print("song gen: %.3f ms per song incl. check (%d songs)" % [per_ms, gens * 2])
 	_expect(per_ms < 5.0, "a song generates + checks in under 5 ms here (%.2f ms; Decks are slower, aim < 100)" % per_ms)
 	print("average BPM per show position: %s" % str(avg_bpm))

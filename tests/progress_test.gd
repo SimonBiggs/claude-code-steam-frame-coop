@@ -9,6 +9,7 @@ extends SceneTree
 const Progress := preload("res://core/progress.gd")
 const Hall := preload("res://arcade/hall.gd")
 const Seeded := preload("res://core/seeded.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 var frames := 0
@@ -30,7 +31,12 @@ func _initialize() -> void:
 		ids.append(String(g.id))
 	Progress.ids()
 	print("PROGRESS: found %d games in %.1f ms" % [Progress.ids().size(), Progress.scan_ms])
-	_expect(Progress.scan_ms < 5.0, "finding the games' progress.gd took %.1f ms (want < 5: the lobby does it at startup)" % Progress.scan_ms)
+	# (one wall-clock reading inside the game: over the budget, re-scan with TestTime.settle, on-CPU x load scale)
+	var scan_ms := TestTime.settle(Progress.scan_ms, 5.0, func() -> Variant:
+		Progress._scanned = false
+		Progress._scan()
+		return null)
+	_expect(scan_ms < 5.0, "finding the games' progress.gd took %.1f ms (want < 5: the lobby does it at startup)" % scan_ms)
 	_expect(Progress.load_ms == 0.0, "finding them loads no script")
 	# The lobby loads them a few a frame: one step stays near its budget.
 	# Every step, not just the first: one heavy progress.gd (preloading its game's data) used to hitch the lobby.
@@ -41,13 +47,14 @@ func _initialize() -> void:
 	# checked (the per-step budget below is), and a 10 s cap failed "never finished loading" when the 4 test threads were
 	# busy (SCHED_IDLE behind a landing's bots); 120 s still ends a stuck load.
 	while Time.get_ticks_msec() - t_all < 120000:  # wall-clock-ok: real-time thread loads (see above)
-		var t_step := Time.get_ticks_usec()
+		var t_step := TestTime.cpu_usec()  # on-CPU time: waiting behind a busy test CPU isn't the lobby's hitch
 		var all_done := Progress.load_some(3.0)
-		worst = maxf(worst, (Time.get_ticks_usec() - t_step) / 1000.0)  # timing-spike-ok: load_some() steps can't be re-run
+		worst = maxf(worst, (TestTime.cpu_usec() - t_step) / 1000.0)  # timing-spike-ok: load_some() steps can't be re-run
 		steps += 1
 		if all_done:
 			break
 		OS.delay_msec(4)  # (a frame passes in the lobby)
+	worst *= TestTime.load_scale()  # (x the machine's slowness right now, like every timing budget: tests/test_time.gd)
 	print("PROGRESS: loaded in %d steps, the slowest %.1f ms" % [steps, worst])
 	_expect(worst < 8.0, "a load_some(3 ms) step took %.1f ms (load progress.gd scripts off the main thread)" % worst)
 	for id in Progress.ids():
@@ -98,9 +105,9 @@ func _initialize() -> void:
 	_expect(not Progress.unpack(stale).tower_stack.daily, "yesterday's golden star is not today's")
 	_expect(Progress.unpack([]).is_empty() and Progress.unpack([today, "x"]).is_empty(), "short packets read as nothing")
 	# Speed: every game's save read (empty test saves here; a Deck reads small real ones). Scripts load once.
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var rows := Progress.summaries()
-	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	var ms := TestTime.ms_since(t0)
 	print("PROGRESS: read %d games in %.1f ms" % [rows.size(), ms])
 	_expect(ms < 50.0, "reading the hall took %.1f ms (want < 50)" % ms)
 	# Tiles (TV) and the VR wall build for every game, with and without progress.

@@ -23,12 +23,13 @@ const Deep := preload("res://games/elemental_bender/deep.gd")
 
 var fails := 0
 const E_FIRE := 3
+const TestTime := preload("res://tests/test_time.gd")
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
 	W.layout()  # (built once per game; don't time it)
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var res := Seeded.validate(func(s: int) -> Array:
 			var all: Array = []
 			for players in range(1, G.MAX_PLAYERS + 1):
@@ -72,7 +73,7 @@ func _initialize() -> void:
 		seeds, 1, [0, 999999, G.daily_seed("2026-10-30")], "TEMPLE")
 	fails += (res.failures as Array).size()
 	var plans := seeds * (G.MAX_PLAYERS * G.MAX_WAVE + 3 * 3 * (G.MAX_WAVE - Arenas.SEGMENT))
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, plans)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, plans)
 	var longest := 0.0
 	var busiest := 0
 	for i in seeds:

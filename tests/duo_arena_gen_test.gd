@@ -33,7 +33,7 @@ var checks := 0
 
 func _initialize() -> void:
 	var seeds := Seeded.test_count(int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 120)
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var res := Seeded.validate(func(s: int) -> Array:
 			var all: Array = []
 			for z in Gen.zone_ids():
@@ -60,7 +60,7 @@ func _initialize() -> void:
 	fails += (res.failures as Array).size()
 	checks += int(res.checked)
 	var arenas := seeds * Gen.ZONES.size() * 2
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, arenas)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, arenas)
 	print("arena gen: %.3f ms per arena incl. checks (%d arenas)" % [per_ms, arenas])
 	_expect(per_ms < 30.0, "an arena generates + checks in under 30 ms here (%.2f ms; Decks ~3x slower, aim < 100)" % per_ms)
 	# Variety and determinism.

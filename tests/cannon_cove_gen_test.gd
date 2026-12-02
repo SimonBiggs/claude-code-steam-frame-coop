@@ -16,13 +16,14 @@ const Ship := preload("res://games/cannon_cove/enemy_ship.gd")
 const World := preload("res://games/cannon_cove/world.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 120
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	for simple in [true, false]:
 		for extra in [0, 1, 2, 4]:
@@ -41,7 +42,7 @@ func _initialize() -> void:
 					fails += 1
 					if fails < 40:
 						print("SCRIPT ERROR: VOYAGE simple=%s extra=%d seed %d: %s" % [simple, extra, s, why])
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens * 2)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens * 2)
 	print("voyage gen: %.4f ms per wave plan incl. checks (%d plans)" % [per_ms, gens])
 	_expect(per_ms < 1.0, "a wave plan generates + checks in under 1 ms here (%.3f ms; Decks are slower, aim < 100)" % per_ms)
 	# Variety: seeds give different voyages, the same seed the same one.

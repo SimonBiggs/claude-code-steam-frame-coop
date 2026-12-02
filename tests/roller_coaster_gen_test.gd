@@ -14,13 +14,14 @@ const Main := preload("res://games/roller_coaster/main.gd")
 const Train := preload("res://games/roller_coaster/train.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	# 1) Whole coasters: section after section from the practice track until the table is full.
 	var sections_per_coaster := 0.0
@@ -59,7 +60,7 @@ func _initialize() -> void:
 		for why in G.check(plan):
 			_expect(false, "messy track %d: %s" % [k, why])
 	print("plans on messy tracks marked full: %d of %d" % [full, seeds])
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("plan gen: %.2f ms per section incl. check (%d sections)" % [per_ms, gens])
 	_expect(per_ms < 40.0, "a section generates in under 40 ms here, busy machine (%.2f ms; once per ride, at the cheer)" % per_ms)
 	# 3) Determinism and growth.

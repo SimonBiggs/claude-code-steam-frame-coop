@@ -8,6 +8,7 @@ const Contrast := preload("res://core/contrast.gd")
 
 ## History (why MIN is what it is): [fg, bg, should pass, what]. These are the colours as they WERE, kept here on
 ## purpose (not read from the games, which have moved on).
+const TestTime := preload("res://tests/test_time.gd")
 const SAMPLES := [
 	[Color(0.97, 0.96, 0.92), Color(0.86, 0.9, 0.95), false, "Sheep Round-Up: white sheep on the old snowy winter grass"],
 	[Color(1.0, 0.99, 0.97), Color(0.86, 0.9, 0.95), false, "Sheep Round-Up: a lamb on the old snowy winter grass"],
@@ -50,9 +51,9 @@ func _initialize() -> void:
 	var bad_games := 0
 	for g in games:
 		var id := String(g.id)
-		var tg := Time.get_ticks_usec()
+		var tg := TestTime.cpu_usec()  # on-CPU time (tests/test_time.gd): a busy CPU's waiting isn't a slow palette
 		var probs := Contrast.check_game(id)
-		var gms := (Time.get_ticks_usec() - tg) / 1000.0
+		var gms := (TestTime.cpu_usec() - tg) / 1000.0
 		# check_game already refuses a palette.gd that loads main.gd; this only catches a scene / big script load.
 		# (A busy Steam Machine ran the whole test 2.1-2.7 s, 2026-11-11, so small times are not a verdict.)
 		if gms > 400.0:
@@ -64,7 +65,7 @@ func _initialize() -> void:
 			_expect(false, p)
 	var ms := Time.get_ticks_msec() - t0
 	print("CONTRAST: %d games, %d colour pairs, %d games with problems, %d ms" % [games.size(), pairs, bad_games, ms])
-	if ms > 2000:  # a note, not a FAIL: the total swings with machine load (dev.land runs this on every landing)
+	if ms > 2000:  # timing-ok: a note, not a FAIL: the total swings with machine load (dev.land runs this on every landing)
 		print("CONTRAST: note: %d ms is over the 2 s aim (slow palette.gd files show above when > 400 ms)" % ms)
 	print("CONTRAST: PASS" if fails == 0 else "CONTRAST: FAIL (%d)" % fails)
 	quit(0 if fails == 0 else 1)

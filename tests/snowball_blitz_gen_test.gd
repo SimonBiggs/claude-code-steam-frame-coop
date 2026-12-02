@@ -20,13 +20,14 @@ const StoryCard := preload("res://core/story_card.gd")
 const Bosses := preload("res://games/snowball_blitz/bosses.gd")
 const Gifts := preload("res://games/snowball_blitz/gifts.gd")
 const PickOrbs := preload("res://core/pick_orbs.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 120
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var seen := {}
 	var avg_count := {}
@@ -50,7 +51,7 @@ func _initialize() -> void:
 					seen["side:%d" % (int(roundf(wrapf(float(g), 0.0, TAU) / (TAU / 4.0))) % 4)] = true
 			avg_count[lv] = float(avg_count.get(lv, 0.0)) + c / 40.0
 			avg_kid[lv] = float(avg_kid.get(lv, 0.0)) + G.hold(G.wave_plan(s, 3), G.KID_RATE, G.KID_SPOT) / 40.0
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("siege gen: %.3f ms per siege incl. check (%d sieges)" % [per_ms, gens])
 	_expect(per_ms < 5.0, "a siege generates + checks in under 5 ms here (%.2f ms; Decks are slower, aim < 100)" % per_ms)
 	print("snowmen per siege by level: %s" % str(avg_count))

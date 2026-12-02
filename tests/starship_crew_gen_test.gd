@@ -13,6 +13,7 @@ const MissionGen := preload("res://games/starship_crew/missiongen.gd")
 const Story := preload("res://games/starship_crew/story.gd")
 const Seeded := preload("res://core/seeded.gd")
 const Space := preload("res://games/starship_crew/space.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -20,7 +21,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 40
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var busy := {}
 	for kind in MissionGen.KINDS:
@@ -35,7 +36,7 @@ func _initialize() -> void:
 			for s in 20:
 				b += MissionGen.busyness(MissionGen.generate(500 + s * 17, kind, tier))
 			busy["%s%d" % [kind, tier]] = b
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("mission gen: %.2f ms per mission + check (%d missions)" % [per_ms, gens])
 	_expect(per_ms < 30.0, "a mission generates and checks in under 30 ms here (%.2f ms)" % per_ms)
 	for kind in MissionGen.KINDS:

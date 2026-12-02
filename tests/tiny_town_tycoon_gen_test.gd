@@ -15,17 +15,18 @@ const Wishes := preload("res://games/tiny_town_tycoon/wishes.gd")
 const Town := preload("res://games/tiny_town_tycoon/town.gd")
 const Defs := preload("res://games/tiny_town_tycoon/defs.gd")
 const Seeded := preload("res://core/seeded.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 120
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var r := Seeded.validate(func(s: int) -> Dictionary: return IslandGen.generate(s),
 		func(isl: Dictionary) -> Array: return IslandGen.check(isl), seeds, 1, [0, 1, 999999], "ISLAND")
 	fails += (r.failures as Array).size()
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, float(r.checked) * 2.0)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, float(r.checked) * 2.0)
 	print("island gen: %.2f ms per island + check (%d islands)" % [per_ms, int(r.checked)])
 	_expect(per_ms < 60.0, "an island generates and checks in under 60 ms here (%.2f ms)" % per_ms)
 	# Variety.

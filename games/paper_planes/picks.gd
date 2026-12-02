@@ -11,6 +11,7 @@ extends "res://core/pick_flow.gd"
 ## joining mid-pick sees the orbs too) and "take" [i, slot].
 
 const Deep := preload("res://games/paper_planes/deep.gd")
+const NEW_PRESS := "PRESS Y"  ## under a NEW! orb's tag on pad screens (main.gd: Y flies the plane into it)
 
 var wait_s := 12.0  # main sets the wait (its pick_time) before tick()
 
@@ -27,12 +28,17 @@ func begin(new_stage: String, entries: Array, opts: Array, done: Callable) -> vo
 	publish([new_stage, entries, spots])
 
 
-## Every machine: the row of orbs ("" stage: none).
+## Every machine: the row of orbs ("" stage: none). A NEW! orb (WIND ISLES until the family's first visit) says PRESS Y
+## on screens with pads (main.gd _pick_steer: Y flies that player's plane into it); a VR player throws (no Y there).
 func show_row(new_stage: String, entries: Array, at: Array) -> void:
 	if new_stage == "" or entries.is_empty() or at.size() < entries.size():
 		orbs.clear()
 		return
-	orbs.show_orbs(new_stage, entries, Vector3(0.0, (at[0] as Vector3).y, 0.0), 4.0, 0.0, {"at": at, "scale": Deep.ORB_SCALE,
+	var list := entries
+	if main.vr_rig == null:
+		list = entries.map(func(e: Variant) -> Variant:
+			return (e as Dictionary).merged({"press": NEW_PRESS}) if bool((e as Dictionary).get("new", false)) else e)
+	orbs.show_orbs(new_stage, list, Vector3(0.0, (at[0] as Vector3).y, 0.0), 4.0, 0.0, {"at": at, "scale": Deep.ORB_SCALE,
 		"pop": true, "font": 72, "label_y": 1.1, "label_px": 0.006, "two_lines": true, "bob": 0.2})  # (names over the orbs: under them is the grass)
 
 

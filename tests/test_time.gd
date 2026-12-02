@@ -15,6 +15,47 @@ extends RefCounted
 static func worst(worst_ms: float, ms: float, again: Callable) -> float:
 	if ms <= worst_ms:
 		return worst_ms
+	return maxf(worst_ms, _retime(ms, worst_ms, again))
+
+
+## A single call checked against a budget (gen_budget_test's worst seed, a one-off read): over the budget, it is
+## re-timed like worst() (on-CPU x load scale, spread-out retries, the fastest counts); under it, kept as is.
+##   ms = TestTime.settle(ms, BUDGET_MS, func() -> Variant: return Gen.make(seed))
+static func settle(ms: float, budget_ms: float, again: Callable) -> float:
+	return ms if ms <= budget_ms else _retime(ms, budget_ms, again)
+
+
+## A loop's or an average's budget (2026-12-02: a landing failed ghost_lantern at 60 ms "worst", mean 47.7 ms, on a
+## house that takes 17 ms on a quiet machine: a sustained busy spell made EVERY call 2.7x slower on the wall clock,
+## the first call included, so re-timing at once didn't help). Time it in on-CPU time and scale by the machine's
+## slowness at the start and end (the slower counts), never Time.get_ticks_* minus a start:
+##   var tc := TestTime.start()
+##   for ...: Gen.make(s)
+##   var per_ms := TestTime.ms_since(tc) / n
+## (dev.debt "test-timing-wall-budget" flags a budget _expect on a get_ticks difference.)
+static func start() -> Dictionary:
+	return {"cpu": cpu_usec(), "scale": load_scale()}
+
+
+static func ms_since(started: Dictionary) -> float:
+	return (cpu_usec() - float(started.cpu)) / 1000.0 * minf(float(started.scale), load_scale())
+
+
+## The best of `runs` timings of `again` (spread out RETRY_GAP_MS), on-CPU x load scale, in ms: per-frame work
+## (arcade_frame_time_test) where any one window can land in a busy spell.
+static func best_ms(again: Callable, runs := RETRIES + 1) -> float:
+	var best := INF
+	for i in runs:
+		if i > 0:
+			OS.delay_msec(RETRY_GAP_MS)
+		var tc := start()
+		again.call()
+		best = minf(best, ms_since(tc))
+	return best
+
+
+## Re-time `again` until it reads at or under `limit` (or the retries run out); the fastest reading counts.
+static func _retime(ms: float, limit: float, again: Callable) -> float:
 	# Tiny calls never matter for a 5-100 ms budget, and re-timing them made a would-be worst that never settles (the
 	# caller's wall clock vs the retries' on-CPU time): Cannon Cove's 0.1 ms waves took 92 s instead of 4 (2026-11-20).
 	if ms < MIN_RETRY_MS:
@@ -31,9 +72,9 @@ static func worst(worst_ms: float, ms: float, again: Callable) -> float:
 		var t := cpu_usec()
 		again.call()
 		ms = minf(ms, (cpu_usec() - t) / 1000.0 * scale)
-		if ms <= worst_ms:
+		if ms <= limit:
 			break
-	return maxf(worst_ms, ms)
+	return ms
 
 
 static var _scale := 1.0

@@ -12,6 +12,7 @@ extends SceneTree
 const CourseGen := preload("res://games/block_builders/coursegen.gd")
 const Story := preload("res://games/block_builders/story.gd")
 const Seeded := preload("res://core/seeded.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -19,7 +20,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 80
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var kinds := {}
 	var nch := {}
@@ -34,7 +35,7 @@ func _initialize() -> void:
 			for k in lv.challenges:
 				kinds[k] = int(kinds.get(k, 0)) + 1
 			nch[adv] = int(nch.get(adv, 0)) + (lv.challenges as Array).size()
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("sky gen: %.3f ms per course (%d courses)" % [per_ms, gens])
 	_expect(per_ms < 20.0, "a course generates in under 20 ms here (%.2f ms)" % per_ms)
 	for k in CourseGen.KINDS:

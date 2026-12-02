@@ -6,10 +6,14 @@ extends SceneTree
 ## it through core/bg_gen.gd (BgGen.prefetch / take: made on a worker thread before the round starts).
 ## It also FAILS when a games/*/*gen.gd file has no entry below (add one when you write a new generator).
 ##   godot-test --headless --path . -s res://tests/gen_budget_test.gd      (SEEDS=40 for a closer look)
-## Each entry: [game, generator file, label, func(seed) -> Variant]. The worst seed is re-timed twice (the
-## fastest of the three counts) so a busy machine doesn't fail it.
+## Each entry: [game, generator file, label, func(seed) -> Variant]. Calls are timed in on-CPU time (TestTime.cpu_usec:
+## waiting behind a busy CPU doesn't count), and a worst seed over the budget is re-timed by TestTime.settle (scaled by
+## the machine's slowness, spread-out retries, the fastest counts): 2026-12-02 a landing's busy spell made every
+## ghost_lantern house ~2.7x slower on the wall clock (60 ms worst, 47.7 ms mean; 17 ms quiet) and the two instant
+## wall-clock re-times were just as slow.
 
 const BUDGET_MS := 40.0
+const TestTime := preload("res://tests/test_time.gd")
 
 const BalloonWaves := preload("res://games/balloon_pop/wavegen.gd")
 const ArenaGen := preload("res://games/duo_arena/arenagen.gd")
@@ -234,7 +238,7 @@ func _initialize() -> void:
 			if ms > worst:
 				worst = ms
 				worst_s = s
-		worst = minf(worst, minf(_time(job, worst_s), _time(job, worst_s)))
+		worst = TestTime.settle(worst, BUDGET_MS, job.bind(worst_s))
 		var main_src := FileAccess.get_file_as_string("res://games/%s/main.gd" % game)
 		var threaded := main_src.contains("BgGen.")
 		rows.append([worst, "%-16s %7.1f ms max  %6.1f ms mean  %6.1f ms first call  %s  %s" % [game, worst, total / seeds,
@@ -260,6 +264,6 @@ func _initialize() -> void:
 
 
 func _time(job: Callable, s: int) -> float:
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.cpu_usec()
 	job.call(s)
-	return (Time.get_ticks_usec() - t0) / 1000.0
+	return (TestTime.cpu_usec() - t0) / 1000.0

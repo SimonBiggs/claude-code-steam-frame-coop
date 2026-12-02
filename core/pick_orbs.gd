@@ -22,6 +22,9 @@ extends Node3D
 ##   pop (the picks grow in one after another), punch (picture pops this much on a take)
 ## An entry with "new": true (a feature the family hasn't tried yet) gets the arcade's NEW! tag and a gold arrow over
 ## its orb (core/new_badge.gd); a game marks the new choice the default too (opts.def) when it wants it one press away.
+## A NEW! choice that's hard to reach (Paper Planes' WIND ISLES: steering a plane into a ball is hard for a little one,
+## 2026-12-02) also gets a button: "press": "PRESS Y" adds that line under NEW!, and the game takes new_index() when
+## the button goes down (only on screens where that button exists: not in a VR player's view).
 ##   for_others (true: only other players can take these, never the VR player - Obstacle Rush's runners' orbs over
 ##   the start while the giant watches; VrViewCheck.pick_hidden doesn't ask the VR head to see them)
 ## THE TEAM PICK FLOW (mode once a session, gifts between rounds: open, dwell, take, the middle one for nobody, finish)
@@ -264,7 +267,7 @@ func show_orbs(new_stage: String, list: Array, origin: Vector3, gap: float = 2.6
 		o2.add_child(l)
 		if bool(d.get("new", false)):  # not tried yet: NEW! and a gold arrow over it (over its name when that's on top)
 			var ly := float(_o("label_y", -0.95))
-			var b := NewBadge.tag_3d("", sc)
+			var b := NewBadge.tag_3d(String(d.get("press", "")), sc)
 			b.position = Vector3(0, (ly + (0.55 if bool(_o("two_lines", false)) else 0.3)) * sc if ly > 0.0 else (BALL_R + 0.15) * sc, 0)
 			o2.add_child(b)
 		o2.dots = Node3D.new()
@@ -314,6 +317,14 @@ func clear() -> void:
 	orbs.clear()
 	entries.clear()
 	stage = ""
+
+
+## The first orb whose entry is "new" (-1: none showing).
+func new_index() -> int:
+	for i in mini(entries.size(), orbs.size()):
+		if bool((entries[i] as Dictionary).get("new", false)):
+			return i
+	return -1
 
 
 func showing() -> bool:

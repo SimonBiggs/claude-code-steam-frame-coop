@@ -15,6 +15,7 @@ const Main := preload("res://games/paint_and_guess/main.gd")
 const Canvas := preload("res://games/paint_and_guess/canvas.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -23,7 +24,7 @@ func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 120
 	for why in G.check_packs():
 		_expect(false, "packs: %s" % why)
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var tiers: Array[float] = [0.0, 0.0, 0.0, 0.0, 0.0]
 	var tier_n := 0
@@ -42,7 +43,7 @@ func _initialize() -> void:
 				tiers[ri] += float(G.tier(str(rd.target)))
 				targets_seen[str(rd.target)] = true
 				themes_seen[int(rd.theme)] = true
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens * 2.0)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens * 2.0)
 	print("game gen: %.2f ms per game incl. check (%d games)" % [per_ms, gens * 2])
 	_expect(per_ms < 25.0, "a game generates + checks fast (%.2f ms here; Decks ~3x slower, aim < 100)" % per_ms)
 	for ri in G.ROUNDS:

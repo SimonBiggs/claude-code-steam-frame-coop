@@ -14,13 +14,14 @@ const G := preload("res://games/dodge_ball/courtgen.gd")
 const Main := preload("res://games/dodge_ball/main.gd")
 const Seeded := preload("res://core/seeded.gd")
 const StoryCard := preload("res://core/story_card.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
 
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var avg := {}
 	var seen := {}
@@ -39,7 +40,7 @@ func _initialize() -> void:
 			a.stars += float((d.stars as Array).size()) / 30.0
 			seen[str(d.name).split(" ")[0]] = true
 		avg[lv] = a
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens * 2.0)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens * 2.0)
 	print("round gen: %.2f ms per round incl. check (%d rounds)" % [per_ms, gens * 2])
 	_expect(per_ms < 25.0, "a round generates + checks fast (%.2f ms here; Decks ~3x slower, aim < 100)" % per_ms)
 	for lv in range(1, G.MAX_LEVEL + 1):

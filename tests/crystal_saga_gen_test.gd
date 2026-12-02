@@ -26,6 +26,7 @@ const Seeded := preload("res://core/seeded.gd")
 const Realm := preload("res://games/crystal_saga/realm.gd")
 const Classes := preload("res://games/crystal_saga/classes.gd")
 const Hazards := preload("res://games/crystal_saga/hazards.gd")
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -33,7 +34,7 @@ var fails := 0
 func _initialize() -> void:
 	var seeds := int(OS.get_environment("SEEDS")) if OS.has_environment("SEEDS") else 60
 	var total := 0
-	var t0 := Time.get_ticks_usec()
+	var t0 := TestTime.start()
 	var gens := 0
 	var hard := {}
 	for tier in SagaGen.TIERS:
@@ -113,7 +114,7 @@ func _initialize() -> void:
 				for w5 in SagaGen.check(Saga.plan_for(jn, wseed, hard2)):
 					_fail("world %d region %d: %s" % [wseed, int(order[k]), w5])
 				total += 1
-	var per_ms := float(Time.get_ticks_usec() - t0) / 1000.0 / maxf(1.0, gens)
+	var per_ms := TestTime.ms_since(t0) / maxf(1.0, gens)
 	print("saga gen: %.2f ms per road + check (%d roads)" % [per_ms, gens])
 	_expect(per_ms < 30.0, "a road generates and checks in under 30 ms here (%.2f ms)" % per_ms)
 	for tier in range(1, SagaGen.TIERS):

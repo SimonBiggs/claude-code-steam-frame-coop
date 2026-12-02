@@ -12,6 +12,7 @@ extends SceneTree
 const FloorGen := preload("res://games/dungeon_delve/floorgen.gd")
 const Wishes := preload("res://games/dungeon_delve/wishes.gd")
 const SEEDS := 40
+const TestTime := preload("res://tests/test_time.gd")
 
 var fails := 0
 
@@ -33,9 +34,9 @@ func _initialize() -> void:
 				for fl in FloorGen.FLOORS_PER_ZONE:
 					for k in ["floor", "shop"]:
 						var f := FloorGen.generate(seed_v, z, fl, heroic, k)
-						var t0 := Time.get_ticks_usec()
+						var t0 := TestTime.cpu_usec()  # on-CPU time x load scale (tests/test_time.gd)
 						var w := Wishes.pick(f)
-						pick_us += Time.get_ticks_usec() - t0
+						pick_us += int(TestTime.cpu_usec() - t0)
 						floors += 1
 						var where := "seed %d zone %d floor %d %s%s" % [seed_v, z, fl, k, " heroic" if heroic else ""]
 						var p := Wishes.problem(f, w)
@@ -48,7 +49,7 @@ func _initialize() -> void:
 	for id in Wishes.KINDS:
 		if int(seen.get(id, 0)) == 0:
 			_fail("the %s wish never comes up" % id)
-	var avg_ms := float(pick_us) / 1000.0 / maxf(1.0, float(floors))
+	var avg_ms := float(pick_us) / 1000.0 / maxf(1.0, float(floors)) * TestTime.load_scale()
 	if avg_ms > 1.0:
 		_fail("picking a wish takes %.2f ms a floor (want < 1 ms)" % avg_ms)
 	print("WISH: %d floors, wishes %s, %.3f ms a pick" % [floors, str(seen), avg_ms])
