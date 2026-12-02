@@ -5,7 +5,7 @@ extends RefCounted
 ## t = the picture's clock, bob = its gentle bob, color = the card's colour.
 ## (Pip is the shared "bird", TODAY'S SKY the shared "sun", COMET Dragon Rider's... any picture works in every game.)
 
-const NAMES: Array[String] = ["glider", "paperdart", "stuntplane", "swallowplane", "goose", "hangar"]
+const NAMES: Array[String] = ["glider", "paperdart", "stuntplane", "swallowplane", "goose", "hangar", "isles", "note"]
 
 const PAPER := Color(1.0, 0.98, 0.92)
 const FOLD := Color(0.82, 0.8, 0.74)
@@ -14,6 +14,24 @@ const INK := Color(0.2, 0.22, 0.3)
 
 static func draw(pic, kind: String, t: float, bob: float, color: Color) -> void:
 	match kind:
+		"isles":  # WIND ISLES: two little islands on a calm sea, a striped lighthouse, a paper plane gliding over
+			pic._poly([[0.0, 0.7], [1.0, 0.7], [1.0, 1.0], [0.0, 1.0]], Color(0.55, 0.8, 0.88))
+			pic._circle(0.32, 0.74, 0.22, Color(0.98, 0.9, 0.74))
+			pic._circle(0.32, 0.72, 0.18, Color(0.64, 0.85, 0.58))
+			pic._circle(0.78, 0.76, 0.12, Color(0.98, 0.9, 0.74))
+			pic._circle(0.78, 0.75, 0.09, Color(0.7, 0.87, 0.6))
+			pic._poly([[0.27, 0.62], [0.37, 0.62], [0.35, 0.3], [0.29, 0.3]], Color(1.0, 0.97, 0.9))
+			pic._poly([[0.28, 0.5], [0.36, 0.5], [0.355, 0.42], [0.285, 0.42]], Color(1.0, 0.6, 0.6))
+			pic._poly([[0.27, 0.3], [0.37, 0.3], [0.32, 0.22]], Color(0.45, 0.5, 0.65))
+			pic._circle(0.32, 0.33, 0.025, Color(1.0, 0.9, 0.5))
+			var gx := 0.62 + sin(t * 0.8) * 0.06
+			pic._poly([[gx - 0.12, 0.3 + bob], [gx + 0.12, 0.28 + bob], [gx, 0.24 + bob]], PAPER)
+			pic._poly([[gx - 0.12, 0.3 + bob], [gx + 0.12, 0.28 + bob], [gx, 0.33 + bob]], FOLD)
+		"note":  # a folded-paper note with a little red seal
+			pic._poly([[0.18, 0.32 + bob], [0.82, 0.32 + bob], [0.82, 0.72 + bob], [0.18, 0.72 + bob]], PAPER)
+			pic._poly([[0.18, 0.32 + bob], [0.82, 0.32 + bob], [0.5, 0.56 + bob]], FOLD)
+			pic._circle(0.5, 0.56 + bob, 0.06, Color(0.95, 0.4, 0.42))
+			pic._poly([[0.26, 0.64 + bob], [0.6, 0.64 + bob], [0.6, 0.66 + bob], [0.26, 0.66 + bob]], INK)
 		"glider":  # a wide paper glider floating along (its wing edge in `color`)
 			var tilt := sin(t * 1.5) * 0.03
 			pic._poly([[0.1, 0.5 + bob - tilt], [0.9, 0.5 + bob + tilt], [0.5, 0.38 + bob]], PAPER)
