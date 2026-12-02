@@ -20,6 +20,8 @@ extends Node3D
 ##   icon_y, icon_scale, bob (m), label_y, label_px, font, two_lines (one word a line), dot_r, dot_y, dot_size
 ##   touch (m, walking in), hit_r / hit_height (shots), max_y (at_point ignores players above), group (node group),
 ##   pop (the picks grow in one after another), punch (picture pops this much on a take)
+## An entry with "new": true (a feature the family hasn't tried yet) gets the arcade's NEW! tag and a gold arrow over
+## its orb (core/new_badge.gd); a game marks the new choice the default too (opts.def) when it wants it one press away.
 ##   for_others (true: only other players can take these, never the VR player - Obstacle Rush's runners' orbs over
 ##   the start while the giant watches; VrViewCheck.pick_hidden doesn't ask the VR head to see them)
 ## THE TEAM PICK FLOW (mode once a session, gifts between rounds: open, dwell, take, the middle one for nobody, finish)
@@ -37,6 +39,7 @@ const KEEP_CLEAR := preload("res://core/vr_view_check.gd").KEEP_CLEAR
 const PICK_GROUP := "pick_orb"
 const FOR_OTHERS := preload("res://core/vr_view_check.gd").FOR_OTHERS_META
 const UiKit := preload("res://core/ui_kit.gd")
+const NewBadge := preload("res://core/new_badge.gd")
 
 const MODES: Array[Dictionary] = [
 	{"id": "gentle", "name": "GENTLE", "pic": "heart", "color": Color(0.45, 1.0, 0.55), "waves": 0, "fx": []},
@@ -259,6 +262,11 @@ func show_orbs(new_stage: String, list: Array, origin: Vector3, gap: float = 2.6
 		l.render_priority = 3
 		l.outline_render_priority = 2
 		o2.add_child(l)
+		if bool(d.get("new", false)):  # not tried yet: NEW! and a gold arrow over it (over its name when that's on top)
+			var ly := float(_o("label_y", -0.95))
+			var b := NewBadge.tag_3d("", sc)
+			b.position = Vector3(0, (ly + (0.55 if bool(_o("two_lines", false)) else 0.3)) * sc if ly > 0.0 else (BALL_R + 0.15) * sc, 0)
+			o2.add_child(b)
 		o2.dots = Node3D.new()
 		o2.dots.position.y = float(_o("dot_y", 0.0 if not _custom() else float(_o("icon_y", 0.0)))) * sc
 		o2.add_child(o2.dots)

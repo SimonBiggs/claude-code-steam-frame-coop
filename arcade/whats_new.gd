@@ -18,9 +18,10 @@ const StoryCard := preload("res://core/story_card.gd")
 const Progress := preload("res://core/progress.gd")
 const Save := preload("res://core/save.gd")
 const Seeded := preload("res://core/seeded.gd")
+const NewBadge := preload("res://core/new_badge.gd")
 
 const SAVE_ID := "arcade_whats_new"
-const GOLD := Color(1.0, 0.86, 0.3)
+const GOLD := NewBadge.GOLD
 const SPARKLE := Color(1.0, 0.95, 0.55)
 ## News older than this many days leaves the board.
 const SHOW_DAYS := 60
@@ -521,25 +522,9 @@ static func still(kind: String, px: float, color: Color) -> Control:
 	return p
 
 
-## The sparkly NEW! badge (a gold tag that gently pulses, two twinkles).
+## The sparkly NEW! badge (a gold tag that gently pulses): the arcade's one NEW! look, core/new_badge.gd.
 static func badge(s: float = 1.0) -> Control:
-	var tag := PanelContainer.new()
-	tag.name = "NewBadge"
-	tag.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	tag.add_theme_stylebox_override("panel", UiKit.stylebox(GOLD, 1.0, 12.0 * s, Color(1, 1, 1, 0.9), 2.0 * s, 0.0, Vector2(8, 1) * s))
-	var l := Label.new()
-	l.text = "NEW!"
-	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	l.add_theme_font_size_override("font_size", int(22 * s))
-	l.add_theme_color_override("font_color", Color(0.25, 0.08, 0.2))
-	tag.add_child(l)
-	tag.rotation = deg_to_rad(-10.0)
-	tag.ready.connect(func() -> void:
-		tag.pivot_offset = tag.size * 0.5
-		var tw := tag.create_tween().set_loops()
-		tw.tween_property(tag, "scale", Vector2.ONE * 1.1, 0.6).set_trans(Tween.TRANS_SINE)
-		tw.tween_property(tag, "scale", Vector2.ONE, 0.6).set_trans(Tween.TRANS_SINE))
-	return tag
+	return NewBadge.tag(s)
 
 
 static func twinkle(px: float, delay: float) -> Control:
