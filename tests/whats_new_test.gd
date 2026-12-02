@@ -4,7 +4,9 @@ extends SceneTree
 ## starts with the game's name, after WhatsNew.CHECK_FROM, needs an entry from the FRESH_DAYS before it: add one at
 ## the top of ENTRIES), seen ids save / merge like one family, unseen tiles come first with a NEW! badge and seen ones
 ## lose it, the tiles fit inside their cards at TV and Deck size, and in VR the board's wall (and the Trophy Hall's)
-## pass core/vr_view_check.gd from the lobby's head position.
+## pass core/vr_view_check.gd from the lobby's head position. THE ONE NEW! LOOK (core/new_badge.gd): the board's badge is
+## it, a pick orb entry with "new" gets its 3D tag, no other script builds its own "NEW!" tag, and Telemetry.feature
+## writes the "features" / "first" fields play-record reads.
 ##   godot-test --headless --path . -s res://tests/whats_new_test.gd     Prints WHATS NEW: PASS / FAIL.
 
 const WhatsNew := preload("res://arcade/whats_new.gd")
@@ -38,6 +40,7 @@ func _initialize() -> void:
 	# The data.
 	for p in WhatsNew.check(ids):
 		_expect(false, p)
+	_new_badge_checks()
 	var n := WhatsNew.ENTRIES.size()
 	_expect(n >= 1, "there is news (%d entries)" % n)
 	_expect(not WhatsNew.check(ids, [{"id": "x", "date": "2026-1-1", "game": "nope", "pic": "nothing", "line": "This line is far too long for a little one to read"}]).size() < 4,
@@ -142,3 +145,46 @@ func _process(_delta: float) -> bool:
 	print("WHATS NEW: %s" % ("PASS" if fails == 0 else "FAIL (%d)" % fails))
 	quit(0 if fails == 0 else 1)
 	return true
+
+
+## core/new_badge.gd is the arcade's one NEW! look (the board, pick orbs, games' own NEW! pointers) and
+## Telemetry.feature the one way to measure a new feature's use.
+func _new_badge_checks() -> void:
+	const NewBadge := preload("res://core/new_badge.gd")
+	const PickOrbs := preload("res://core/pick_orbs.gd")
+	const Telemetry := preload("res://core/telemetry.gd")
+	var b := WhatsNew.badge(1.0)
+	_expect(b.name == "NewBadge" and b.get_child(0) is Label and (b.get_child(0) as Label).text == "NEW!", "the board's NEW! badge is core/new_badge.gd's tag")
+	b.free()
+	var t3 := NewBadge.tag_3d("A LINE")
+	_expect(t3.name == NewBadge.NAME_3D and t3.get_node_or_null("New") is Label3D and t3.get_node_or_null("Line") is Label3D and t3.get_node_or_null("Arrow") != null, "NewBadge.tag_3d has NEW!, its line and the arrow")
+	t3.free()
+	var orbs := PickOrbs.new()
+	orbs.show_orbs("mode", [{"id": "a", "name": "A"}, {"id": "b", "name": "B", "new": true}], Vector3.ZERO)
+	var with := 0
+	for o in orbs.orbs:
+		if (o as Node).get_node_or_null(NewBadge.NAME_3D) != null:
+			with += 1
+	_expect(with == 1 and (orbs.orbs[1] as Node).get_node_or_null(NewBadge.NAME_3D) != null, "a pick orb entry with \"new\" (and only it) gets the NEW! tag (%d)" % with)
+	orbs.free()
+	var d := Telemetry.feature({"mode": "x"}, "grabber", 12.34, true)
+	Telemetry.feature(d, "grabber", 1.0)
+	_expect(is_equal_approx(float((d["features"] as Dictionary)["grabber"]), 13.3) and d["first"] == ["grabber"], "Telemetry.feature adds features / first (%s)" % str(d))
+	_expect(not Telemetry.feature({}, "isles", 5.0).has("first"), "Telemetry.feature: no first unless asked")
+	# Nobody builds their own NEW! tag (one look; one place to change it).
+	for dir in ["res://games", "res://arcade", "res://core"]:
+		for f in _gd_files(dir):
+			if f == "res://core/new_badge.gd":
+				continue
+			var src := FileAccess.get_file_as_string(f)
+			_expect(not src.contains("text = \"NEW!\""), "%s builds its own NEW! tag: use core/new_badge.gd (NewBadge.tag / tag_3d / show_3d)" % f)
+
+
+func _gd_files(dir: String) -> Array[String]:
+	var out: Array[String] = []
+	for f in DirAccess.get_files_at(dir):
+		if f.ends_with(".gd"):
+			out.append(dir.path_join(f))
+	for sub in DirAccess.get_directories_at(dir):
+		out.append_array(_gd_files(dir.path_join(sub)))
+	return out

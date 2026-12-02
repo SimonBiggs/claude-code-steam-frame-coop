@@ -47,6 +47,10 @@ extends Node3D
 ##    bombs, sparks for the build, Soot's sock, sometimes a STAR RELIC or a heart piece). 3 grabs alone, 2 each for two.
 ##    Seeded piles, proven fair (tests/dungeon_delve_grabber_test.gd): aim over the top thing = a sure grab, and never
 ##    more than Grabber.MAX_EMPTY empty grabs in a row (then Cinder puffs one in).
+##    Until the family's first grab (save deep.grabber.grabs == 0, host net state d_grab_new) a NEW! tag + gold arrow
+##    (core/new_badge.gd) stands over the BRAVE pad and over the grabber's pad, and a BRAVE run starts AT A CAMP (opening_camp:
+##    sparks, then the grabber, then floor 1), so the What's New tile (DD_TRY=brave) reaches it in seconds.
+##    Telemetry: features {"grabber": seconds at the claw}, first ["grabber"] on the family's first use.
 ##  - QUICK DIVE (the green pad): one biome, floors QUICK_FLOORS (1, 2, then the boss) with a spark camp between, ~10
 ##    minutes, BRAVE rules, a clock on the HUD; the results show the time vs the best and where the next dive goes (the
 ##    open biomes in turn: quick_zone_for). Saved in deep.quick {runs, best {biome: s}, sparks}.
@@ -78,6 +82,7 @@ const Rumble := preload("res://games/dungeon_delve/rumble.gd")
 const Story := preload("res://games/dungeon_delve/story.gd")
 const Sparks := preload("res://games/dungeon_delve/sparks.gd")
 const Grabber := preload("res://games/dungeon_delve/grabber.gd")
+const NewBadge := preload("res://core/new_badge.gd")
 const SeasonKit := preload("res://core/season_kit.gd")
 const SEASON_DRIFT := {"spring": Color(1.0, 0.8, 0.9), "summer": Color(1.0, 0.95, 0.5), "autumn": Color(0.95, 0.55, 0.2), "winter": Color(0.97, 0.98, 1.0)}
 
@@ -224,6 +229,7 @@ var shower: Array = []  ## Host: this camp's CINDER'S SPARKS still to throw (spa
 var shower_t := 0.0  ## Host: seconds since the camp started
 var shower_out := 0  ## Host: sparks thrown at this camp
 var grab := {}  ## Host: SOOT'S GRABBER at this camp (grabber.gd; _grab_start): pile, claw, whose turn, grabs left
+var opening_camp := false  ## Host: this BRAVE run began at a camp (the family's first go at SOOT'S GRABBER: start_run)
 var grab_empty := 0  ## Host: empty grabs in a row this run (never more than Grabber.MAX_EMPTY: Cinder's puff)
 var grab_nodes := {}  ## every machine: the crane's nodes (_build_grabber)
 var _claw_sent := {}
@@ -465,6 +471,8 @@ func _animate_lobby(delta: float) -> void:
 		_build_lobby()
 	var show_pads: bool = not active and String(net.state_get("phase", "")) in ["practice", "cleared"] and int(net.state_get("room", 0)) == 0
 	lobby.visible = show_pads or (not active and int(net.state_get("room", 0)) == 0)
+	# SOOT'S GRABBER not tried yet: NEW! over BRAVE (a BRAVE run then opens at the grabber's camp).
+	NewBadge.show_3d(lobby, bool(net.state_get("d_grab_new", false)), PADS["brave"] + Vector3(0.0, 2.35, 0.0), "SOOT'S GRABBER")
 	var h := int(net.state_get("d_hoard", 0))
 	if h != _hoard_shown and hoard_node != null:
 		_hoard_shown = h
@@ -530,6 +538,7 @@ func _animate_lobby(delta: float) -> void:
 
 ## Host: the lobby pads fill while players stand on them; full = the run starts.
 func lobby_step(delta: float) -> void:
+	_publish_grab_new()
 	if not net.state_has("d_best") and main.save != null:
 		var pb: Dictionary = progress()["best"]
 		net.state_set("d_best", pb.duplicate())
@@ -1044,7 +1053,8 @@ func start_run(m: String) -> void:
 		var s0: int = (pl as Dictionary)["slot"]
 		kinds.append("vr" if _is_knight(s0) else party.machine_kind(s0))
 	grab_empty = 0
-	runrec = {"mode": mode, "daily": daily, "quick": quick, "sparks": [0, 0, 0], "grabs": [0, 0, 0, 0, 0], "seed": seed_v, "players": kinds, "solo": kinds.size() == 1,
+	var grab_new := int(_grab_progress()["grabs"]) == 0
+	runrec = {"grabber_t": 0.0, "grabber_first": grab_new, "mode": mode, "daily": daily, "quick": quick, "sparks": [0, 0, 0], "grabs": [0, 0, 0, 0, 0], "seed": seed_v, "players": kinds, "solo": kinds.size() == 1,
 		"floor_times": [], "kos": [], "gold_in": 0, "gold_out": 0, "items": [], "relics": [], "bosses": [],
 		"clock": 0.0, "floor_t0": 0.0, "boss_t0": 0.0, "boss_phase": 1, "done": false,
 		"start_floor": FloorGen.global_floor(zone, floor_i), "classes": [], "hoard0": hoard(), "unlocks": [], "offers": [], "wishes": [],
@@ -1059,7 +1069,17 @@ func start_run(m: String) -> void:
 	net.state_set("phase", "deep")
 	main.monsters.clear()
 	story_zones = {zone: true}
-	load_floor(zone, floor_i, "floor")
+	# SOOT'S GRABBER not tried yet: a BRAVE run opens at a camp (sparks, the grabber, then this floor). Not for forced
+	# test modes (DD_MODE; DD_CAMP_FIRST=1 tests it), deeper starts, or a VR knight alone (his hands are his sword).
+	opening_camp = grab_new and mode == "brave" and not daily and not quick and start_gear_g == 0 \
+		and (net.forced_mode("DD_MODE") == "" or OS.has_environment("DD_CAMP_FIRST")) \
+		and (_players().is_empty() or _players().any(func(pl: Variant) -> bool: return not bool((pl as Dictionary)["knight"])))  # (the What's New tile starts before anyone joins)
+	if opening_camp:
+		runrec["opening_camp"] = true  # (telemetry: this run began at the grabber's camp)
+		after = [zone, floor_i]
+		load_floor(zone, floor_i, "shop")
+	else:
+		load_floor(zone, floor_i, "floor")
 	tell_story(Story.intro(int(pd["runs"]) - 1, ending_seen()))
 	print("Dungeon Delve: %s run, seed %d" % [m, seed_v])
 
@@ -1231,8 +1251,11 @@ func _telemetry(end: String) -> void:
 		return
 	runrec["done"] = true
 	var r := runrec.duplicate(true)
-	for k in ["clock", "floor_t0", "boss_t0", "done"]:
+	for k in ["clock", "floor_t0", "boss_t0", "done", "grabber_t", "grabber_first"]:
 		r.erase(k)
+	var used := int((runrec.get("grabs", [0]) as Array)[0]) if not (runrec.get("grabs", []) as Array).is_empty() else 0
+	if used > 0 or float(runrec.get("grabber_t", 0.0)) > 0.0:  # SOOT'S GRABBER: seconds at the claw (play-record)
+		Telemetry.feature(r, "grabber", float(runrec.get("grabber_t", 0.0)), bool(runrec.get("grabber_first", false)) and used > 0)
 	var kinds: Array = []
 	for pl in _players():
 		var s0: int = (pl as Dictionary)["slot"]
@@ -3127,7 +3150,8 @@ func _grab_start(z: int, fl: int) -> void:
 	var left := {}
 	for s in heroes_l:
 		left[s] = each
-	grab = {"pile": Grabber.pile(seed_v, z, fl, maxi(1, _players().size())), "open": false, "who": -1, "st": "", "t": 0.0, "each": each,
+	grab = {"pile": Grabber.pile(seed_v + (7 if opening_camp else 0), z, fl, maxi(1, _players().size())),  # (the opening camp's pile differs from floor 1's camp)
+		"open": false, "who": -1, "st": "", "t": 0.0, "each": each,
 		"claw": Vector2.ZERO, "stick": Vector2.ZERO, "y": Grabber.TOP_Y, "res": {}, "pile0": [], "held": [], "left": left,
 		"n": 0, "slipped": false, "told_knight": false}
 	_grab_sync()
@@ -3165,8 +3189,11 @@ func _grab_type(id: int) -> int:
 
 ## Host, every frame at a camp: the pad opens once Cinder's sparks are done; a hero on it steers the claw.
 func _grab_step(delta: float) -> void:
+	_publish_grab_new()
 	if grab.is_empty() or kind != "shop":
 		return
+	if int(grab["who"]) >= 0 and not runrec.is_empty():
+		runrec["grabber_t"] = float(runrec.get("grabber_t", 0.0)) + delta  # telemetry features.grabber: time at the claw
 	if not bool(grab["open"]):
 		if shower.is_empty() and shower_out == -1:
 			grab["open"] = true
@@ -3382,6 +3409,15 @@ func _grab_relic(slot: int) -> String:
 	return cands[absi(hash([seed_v, zone, floor_i, slot, "grab_relic"])) % cands.size()]
 
 
+## Host: d_grab_new = nobody in the family has grabbed yet (every machine shows the NEW! tags; core/new_badge.gd).
+func _publish_grab_new() -> void:
+	if main.save == null:
+		return
+	var gn := int(_grab_progress()["grabs"]) == 0
+	if bool(net.state_get("d_grab_new", false)) != gn:
+		net.state_set("d_grab_new", gn)
+
+
 func _grab_progress() -> Dictionary:
 	var pd := progress()
 	if typeof(pd.get("grabber")) != TYPE_DICTIONARY:
@@ -3580,6 +3616,9 @@ func _grab_view(delta: float) -> void:
 		if not want.has(int((h as Array)[0])):
 			want[int((h as Array)[0])] = [int((h as Array)[1]), Vector3.INF]
 	var root: Node3D = grab_nodes["root"]
+	# Nobody has grabbed yet: NEW! and a gold arrow over its pad, where to stand (gone while someone is at the claw).
+	NewBadge.show_3d(root, bool(net.state_get("d_grab_new", false)) and int(gs.get("who", -1)) < 0,
+		Vector3(Grabber.PAD.x - Grabber.AT.x, 1.25, Grabber.PAD.y - Grabber.AT.y), "", 1.2)
 	# The claw.
 	var cl: Variant = net.state_get("d_claw", Vector3(0.0, Grabber.TOP_Y, 0.0))
 	var cv: Vector3 = cl if cl is Vector3 else Vector3(0.0, Grabber.TOP_Y, 0.0)
@@ -3701,6 +3740,7 @@ func _stairs_step(delta: float, alive: Array) -> void:
 
 func _next_floor() -> void:
 	if kind == "shop":
+		opening_camp = false
 		load_floor(int(after[0]), int(after[1]), "floor")
 		return
 	if FloorGen.is_boss_floor(floor_i):

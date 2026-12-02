@@ -18,6 +18,9 @@ extends Node
 ## DD_RELICS=all, BOT_END): plays until BOT_END and checks a long, crowded fight with every relic held (dev.LAND_GUARDS).
 ## BOT_GOAL=retry: wipes the party on floor 2 and checks BRAVE tries floor 2 again (not floor 1).
 ## DD_MODE=quick BOT_GOAL=quick: plays a whole QUICK DIVE (one biome, sparks at each camp) to its results.
+## DD_MODE=brave DD_CAMP_FIRST=1 BOT_GOAL=camp: the family's first go at SOOT'S GRABBER (fresh test save): the run opens
+## at a camp with the NEW! tag (core/new_badge.gd), the bots grab, the tag goes, floor 1 follows; the RUN line has
+## features.grabber and first ["grabber"] (play-record).
 ## Checks: the floors went by in order, monsters died, keys opened doors, the boss fell (zone goal),
 ## knocked-out heroes got back up (or none were), heroes stayed on walkable ground, the TV machine
 ## built the same kind of floor and mirrored monsters and hearts. Flat host: DUO_FLAT_HOST=1 on the host.
@@ -67,6 +70,7 @@ var camps_seen := {}  ## camps this machine built (Cinder's sparks fly in each)
 var goal_texts := {}  ## every "what now?" line the guide showed (deep.floor_goal)
 var goal_some := 0.0  ## hero-seconds (sampled) on a quiet floor with a goal to follow
 var goal_none := 0.0  ## ... and with none
+var new_tag_seen := false  ## SOOT'S GRABBER's NEW! tag (core/new_badge.gd) stood at a camp on this machine
 var short := false  ## the run ends before the bot's whole run (solo VR host BOT_END=62, a 60 s local run)
 
 
@@ -137,6 +141,9 @@ func _watch() -> String:
 			floors_seen[dp.built_key] = true
 			if String(dp.f.get("kind", "")) == "shop":
 				camps_seen[dp.built_key] = true
+				if not dp.grab_nodes.is_empty() and is_instance_valid(dp.grab_nodes["root"]):
+					var nb: Node3D = (dp.grab_nodes["root"] as Node3D).get_node_or_null(preload("res://core/new_badge.gd").NAME_3D)
+					new_tag_seen = new_tag_seen or (nb != null and nb.visible)
 			if main.net.mode != "client" and Rumble.in_room(dp.f, dp.lock_room):
 				rumble_fight += 0.25
 			max_foes = maxi(max_foes, dp.foes.mons.size())
@@ -167,6 +174,8 @@ func _watch() -> String:
 				reached = int(t["bosses"]) >= 1
 			elif goal == "floor":
 				reached = (t["floors"] as Array).size() >= 2
+			elif goal == "camp":  # the opening camp: grabbed there, then floor 1 began and a monster fell
+				reached = int((dp.runrec.get("grabs", [0]) as Array)[0]) >= 1 and (t["floors"] as Array).size() >= 1 and int(t["kills"]) >= 1
 			elif goal == "quick":  # DD_MODE=quick: the QUICK DIVE's boss fell and the dive's results showed
 				reached = dp.quick and String(main.net.state_get("d_phase", "")) == "won"
 			elif goal == "retry":  # BRAVE Slime Caves: a wipe on floor 2 tries floor 2 again (deep.FLOOR_CHECKPOINT_ZONES)
@@ -571,6 +580,12 @@ func _deep_checks(mode: String) -> void:
 		kit.assert_true(rg.size() >= 5 and int(rg[0]) >= 1 and int(rg[1]) >= 1, "%s: the heroes used Soot's grabber and got things (%s)" % [mode, str(rg)])
 		kit.assert_true(rg.size() >= 5 and int(rg[4]) <= preload("res://games/dungeon_delve/grabber.gd").MAX_EMPTY, "%s: never too many empty grabs in a row (%s)" % [mode, str(rg)])
 		kit.assert_true(int(dp._grab_progress()["grabs"]) >= int(rg[0]), "%s: grabs were saved (%s)" % [mode, str(dp._grab_progress())])
+	if goal == "camp":
+		var keys0: Array = floors_seen.keys()
+		kit.assert_true(goal_done, "%s: grabbed at the opening camp, then floor 1 (%s)" % [mode, str(dp.runrec.get("grabs", []))])
+		kit.assert_true(not keys0.is_empty() and camps_seen.has(keys0[0]) and bool(dp.runrec.get("opening_camp", false)), "%s: the family's first BRAVE run opened at Soot's grabber's camp (%s)" % [mode, str(keys0)])
+		kit.assert_true(kit.seen("d_grab_new", true) > 0 and not bool(main.net.state_get("d_grab_new", true)), "%s: NEW! showed until the first grab, then went (%d)" % [mode, kit.seen("d_grab_new", true)])
+		kit.assert_true(new_tag_seen, "%s: the NEW! tag and arrow stood at the grabber on this machine" % mode)
 	if goal == "quick":
 		kit.assert_true(goal_done, "%s: the QUICK DIVE was finished: %s" % [mode, str(t)])
 		kit.assert_eq((fl as Array).size(), dp.QUICK_FLOORS.size(), "%s: a dive is %d of one biome's floors (%s)" % [mode, dp.QUICK_FLOORS.size(), str(fl)])
@@ -623,6 +638,14 @@ func _deep_checks(mode: String) -> void:
 	# Only THIS run's line (its run id): other bots and runs share the test telemetry file.
 	var run_id := String(dp.runrec.get("run", ""))
 	var runs: Array = preload("res://core/telemetry.gd").read("dungeon_delve").filter(func(r: Dictionary) -> bool: return String(r.get("run", "")) == run_id)
+	# New features (core/telemetry.gd feature): a run that used SOOT'S GRABBER says how long ("features": {"grabber": s})
+	# and, on a fresh test save (never grabbed before), that it was the family's first go ("first": ["grabber"]).
+	if runs.size() == 1 and int((dp.runrec.get("grabs", [0]) as Array)[0]) >= 1:
+		var r0: Dictionary = runs[0]
+		kit.info("%s: grabber telemetry features %s first %s" % [mode, str(r0.get("features")), str(r0.get("first"))])
+		kit.assert_true(r0.get("features") is Dictionary and float((r0["features"] as Dictionary).get("grabber", 0.0)) > 0.0, "%s: the RUN line has features.grabber (%s)" % [mode, str(r0.get("features"))])
+		if bool(dp.runrec.get("grabber_first", false)):
+			kit.assert_true(r0.get("first") is Array and (r0["first"] as Array).has("grabber"), "%s: the RUN line says it was the first grab (%s)" % [mode, str(r0.get("first"))])
 	kit.assert_true(run_id != "" and runs.size() == 1 and String((runs[0] as Dictionary).get("end", "")) == want_end and (runs[0] as Dictionary).has("dmg_by") and (runs[0] as Dictionary).has("floor_times") and (runs[0] as Dictionary).has("falls") and (runs[0] as Dictionary).has("friends"), "%s: this run wrote one telemetry line (%s)" % [mode, str(runs).left(200)])
 	kit.assert_eq(String(main.net.state_get("phase", "")), "results", "%s: a finished run shows the results" % mode)
 	main.on_request(0, "again", [])
