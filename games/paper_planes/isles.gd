@@ -108,7 +108,8 @@ var _seen_finds := -1
 func build(w: Dictionary) -> void:
 	world = w
 	seed_v = int(w.seed)
-	started_ms = Time.get_ticks_msec()
+	if started_ms == 0:
+		started_ms = Time.get_ticks_msec()
 	name = "WindIsles"
 	_hide_valley()
 	_build_sea()
@@ -128,7 +129,7 @@ func build(w: Dictionary) -> void:
 func _build_sea() -> void:
 	var sea := MeshInstance3D.new()
 	var pm := PlaneMesh.new()
-	pm.size = Vector2(2600.0, 2600.0)
+	pm.size = Vector2(7000.0, 7000.0)
 	sea.mesh = pm
 	var m := StandardMaterial3D.new()
 	m.albedo_color = SEA
@@ -229,7 +230,7 @@ func _build_landmark(i: int) -> void:
 			b.cylinder(foot, foot, 0.4, MeshKit.at(Vector3(0.0, hgt - 0.2, 0.0)), Color(0.95, 0.85, 0.7), 16)
 			for k in 4:
 				var a := k * TAU / 4.0 + 0.4
-				var tip := Vector3(cos(a) * 3.5, hgt + 4.0 + k * 0.6, sin(a) * 3.5)
+				var tip := Vector3(cos(a) * 7.0, hgt + 3.0 + k * 0.6, sin(a) * 7.0)  # (out over the edge: never a string in a VR face)
 				b.tube(Vector3(cos(a) * foot * 0.9, hgt, sin(a) * foot * 0.9), tip, 0.04, 0.03, Color(0.4, 0.35, 0.3), 4)
 				b.box(Vector3(1.4, 1.4, 0.06), MeshKit.at(tip, Vector3.ONE, Vector3(0.0, -a, PI * 0.25)), [Color(1.0, 0.6, 0.65), Color(0.6, 0.8, 1.0), Color(1.0, 0.88, 0.45), Color(0.7, 0.95, 0.75)][k])
 			for k in 6:
@@ -367,7 +368,7 @@ func _build_updraft(i: int) -> void:
 			if k > 0:
 				b.tube(prev, p, 0.14, 0.14, Color(1.0, 1.0, 1.0, 0.0).lerp(Color(0.45, 0.55, 0.6), sin(t * PI)), 4)
 			prev = p
-	var swirl := MeshKit.instance(b.build(MeshKit.additive_material()), false)
+	var swirl := MeshKit.instance(b.build(_swirl_material()), false)
 	node.add_child(swirl)
 	var pt := CPUParticles3D.new()
 	pt.amount = 22
@@ -384,7 +385,7 @@ func _build_updraft(i: int) -> void:
 	pt.angular_velocity_max = 90.0
 	pt.scale_amount_min = 0.7
 	pt.scale_amount_max = 1.3
-	pt.mesh = ResCache.get_or_make("pp_isles_scrap_v1", func() -> Resource:
+	pt.mesh = ResCache.get_or_make("pp_isles_scrap_v2", func() -> Resource:
 		var q := QuadMesh.new()
 		q.size = Vector2(0.45, 0.32)
 		var m := StandardMaterial3D.new()
@@ -392,11 +393,31 @@ func _build_updraft(i: int) -> void:
 		m.albedo_color = Color(1.0, 0.98, 0.92)
 		m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
 		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		UiKit.see_through(m)
+		m.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_ALPHA  # (scraps never pass across the lens)
+		m.distance_fade_min_distance = 3.0
+		m.distance_fade_max_distance = 9.0
 		q.material = m
 		return q) as Mesh
 	pt.position = Vector3(0.0, 0.5, 0.0)
 	node.add_child(pt)
 	up_nodes.append({"node": node, "swirl": swirl})
+
+
+## The updraft's ribbon: additive like MeshKit.additive_material, but fading out near a camera (a plane circling inside
+## the column sees the swirl round it, not a white band across the screen).
+func _swirl_material() -> Material:
+	return ResCache.get_or_make("pp_isles_swirl_mat_v1", func() -> Resource:
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		m.vertex_color_use_as_albedo = true
+		m.vertex_color_is_srgb = true
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		m.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_ALPHA
+		m.distance_fade_min_distance = 6.0
+		m.distance_fade_max_distance = 22.0
+		return m) as Material
 
 
 ## A folded-paper note: a little envelope that bobs and turns, with a soft sparkle.
@@ -447,6 +468,21 @@ func _build_pad(isl: Dictionary) -> void:
 	var mi := MeshKit.instance(b.build(), false)
 	mi.position = p
 	add_child(mi)
+
+
+## A deploy changed this script or the generator: rebuild the archipelago from the same seed (planes keep flying).
+func _on_hot_reload() -> void:
+	if world.is_empty():
+		return
+	for c in get_children():
+		c.queue_free()
+	for slot in flies:
+		(flies[slot] as Fly).wind = null
+	lm_nodes.clear()
+	note_nodes.clear()
+	up_nodes.clear()
+	build(IslesGen.make(seed_v))
+	apply_state(state)
 
 
 # --- The valley steps aside ---------------------------------------------------------------------
@@ -555,6 +591,7 @@ func _shared_view(delta: float) -> void:
 	if cam == null:
 		return
 	_shared_a += delta * 0.05
+	cam.far = 4000.0
 	var sp: Vector3 = world.spawn
 	cam.global_position = Vector3(sin(_shared_a) * 120.0, 60.0, cos(_shared_a) * 120.0)
 	UiKit.look(cam, Vector3(sp.x, 8.0, sp.z), Vector3.UP)
@@ -585,7 +622,14 @@ func _fly_of(slot: int) -> Fly:
 	f.pitch = 0.0
 	f.node.basis = Basis.from_euler(Vector3(0.0, f.yaw, 0.0))
 	fs.ap_side = 1.0 if slot % 2 == 0 else -1.0
-	# The wind you can see: long soft streaks drifting past this plane.
+	_make_wind(fs)
+	_make_card(slot)
+	main.hints.hint("isles_fly", "Glide! Ride the swirls up!", {"to": slot, "icon": "star"})
+	return fs
+
+
+## The wind you can see: long soft streaks drifting past this plane.
+func _make_wind(fs: Fly) -> void:
 	var w := CPUParticles3D.new()
 	w.amount = 36
 	w.lifetime = 3.0
@@ -600,7 +644,7 @@ func _fly_of(slot: int) -> Fly:
 	w.initial_velocity_min = 9.0
 	w.initial_velocity_max = 13.0
 	w.particle_flag_align_y = true
-	w.mesh = ResCache.get_or_make("pp_isles_streak_v1", func() -> Resource:
+	w.mesh = ResCache.get_or_make("pp_isles_streak_v2", func() -> Resource:
 		var cm := CylinderMesh.new()
 		cm.top_radius = 0.025
 		cm.bottom_radius = 0.025
@@ -611,13 +655,13 @@ func _fly_of(slot: int) -> Fly:
 		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		m.albedo_color = Color(1.0, 1.0, 1.0, 0.4)
 		UiKit.see_through(m)
+		m.distance_fade_mode = BaseMaterial3D.DISTANCE_FADE_PIXEL_ALPHA  # (a streak never sweeps across the lens)
+		m.distance_fade_min_distance = 5.0
+		m.distance_fade_max_distance = 14.0
 		cm.material = m
 		return cm) as Mesh
 	add_child(w)
 	fs.wind = w
-	_make_card(slot)
-	main.hints.hint("isles_fly", "Glide! Ride the swirls up!", {"to": slot, "icon": "star"})
-	return fs
 
 
 func _drop_fly(slot: int) -> void:
@@ -764,6 +808,8 @@ func _found(kind: String, i: int) -> bool:
 
 func _finish(slot: int, f, fs: Fly, delta: float) -> void:
 	f.node.basis = Basis.from_euler(Vector3(f.pitch, f.yaw, 0.0))
+	if fs.wind == null:
+		_make_wind(fs)
 	if fs.wind != null:
 		fs.wind.global_position = f.node.position + (world.wind as Vector3).normalized() * -20.0
 	var isle := -1
@@ -795,12 +841,13 @@ func _chase(slot: int, f, fs: Fly, delta: float) -> void:
 		return
 	var p: Vector3 = f.node.position
 	var back := Vector3(-sin(f.yaw), 0.0, -cos(f.yaw))
-	var want := p - back * 7.5 + Vector3.UP * (2.6 if fs.state != 1 else 3.4)
+	var want := p - back * 5.2 + Vector3.UP * (1.9 if fs.state != 1 else 2.8)
 	var g := IslesGen.ground(world, Vector2(want.x, want.z))
 	want.y = maxf(want.y, maxf(g, 0.0) + 1.2)
 	if not fs.cam_ready:
 		fs.cam_ready = true
 		cam.global_position = want
+		cam.far = 4000.0  # (the whole archipelago and the sea to the horizon; the valley's views stop nearer)
 	cam.global_position = cam.global_position.lerp(want, 1.0 - exp(-3.5 * delta))
 	var look := p + back * 4.0 + Vector3.UP * 0.6
 	if cam.global_position.distance_to(look) > 0.1:
