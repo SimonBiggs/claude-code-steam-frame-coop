@@ -16,9 +16,15 @@ Noise: empty / [BLANK_AUDIO] / (music) results are dropped; Whisper's silence ha
 Deck off/asleep: retries with backoff (10 s -> 2 min). Local copy: ~/GodotProjects/duo-arena/.dev/deck-voice/ALIAS.log
 Memory (2026-11-30, voice_idle): under memory pressure, after 5 min without speech, the model is released (~0.3-0.9 GB)
 and reloaded on the next utterance (~1 s); listening never stops, both are said in ALIAS.out and ALIAS-timing.log.
+Two mics (2026-12-02): from 11-29 15:18 Samuel's USB mic went dead (flat ~6 RMS) and this feed wrote nothing for 3 days
+while the link, the service and the Deck all looked fine. Now the link sends both the default mic and the Deck's internal
+mic (deck-voice-link --two, stereo). The default mic is transcribed; only when it has heard nothing loud for DEAD_S while
+the internal mic hears the room does the bridge switch to the internal mic, and it says so: a "(mic)" line in the feed,
+the .out log, the brepl channel, and a standing family-link ALERT (voice_health "deadmic") until the default mic hears
+sound again (then it switches back, also said). Loudness counters (never audio) go to .dev/voice-health/ (voice_health).
 Repo copy: ~/GodotProjects/duo-arena/tools/deck-voice-bridge (installed to ~/.local/bin).
 """
-import os, queue, re, subprocess, sys, threading, time
+import collections, os, queue, re, subprocess, sys, threading, time
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +68,7 @@ def timing(s):
 
 from faster_whisper import WhisperModel
 from voice_idle import IdleModel
+from voice_health import LOUD_RMS, Meter
 
 
 def note(s):
@@ -120,6 +127,64 @@ class Link:
 
 
 link = Link()
+meter = Meter(f"deck-voice@{ALIAS}", ("default", "internal")) if not FILE else None
+
+
+def brepl_say(text):
+    try:
+        subprocess.run([str(Path.home() / ".local/bin/brepl"), "--pipe", "voice-source"], input=f"\u26a0 voice: {text}\n",
+                       text=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+class MicChoice:
+    """Which of the link's two channels to transcribe: 0 = the Deck's default mic (Samuel's USB mic), 1 = its internal
+    mic. Switch to 1 only when 0 heard nothing loud for DEAD_S while 1 heard >= HEARS loud frames in that time (people
+    are around); back to 0 as soon as 0 hears BACK loud frames within a minute. Every switch is said out loud."""
+    DEAD_S, HEARS, BACK = 600.0, 30, 10
+
+    def __init__(self, clock=time.time):
+        self.clock, self.use = clock, 0
+        self.last0 = clock()
+        self.loud0, self.loud1 = collections.deque(), collections.deque()
+
+    def frame(self, r0, r1):
+        now = self.clock()
+        if r0 > LOUD_RMS:
+            self.last0 = now
+            self.loud0.append(now)
+        if r1 > LOUD_RMS:
+            self.loud1.append(now)
+        while self.loud0 and now - self.loud0[0] > 60:
+            self.loud0.popleft()
+        while self.loud1 and now - self.loud1[0] > self.DEAD_S:
+            self.loud1.popleft()
+        if self.use == 0 and now - self.last0 > self.DEAD_S and len(self.loud1) >= self.HEARS:
+            self.use = 1
+            self.say(f"{ALIAS}'s main mic (default source) has heard nothing for {(now - self.last0) / 60:.0f} min while the "
+                     f"Deck's internal mic hears the room: transcribing the INTERNAL mic now (worse: it also hears the "
+                     f"Deck's speaker). Check the USB mic plug / switch on {ALIAS}.", dead=True)
+        elif self.use == 1 and len(self.loud0) >= self.BACK:
+            self.use = 0
+            self.say(f"{ALIAS}'s main mic hears sound again: back to transcribing it", dead=False)
+        return self.use
+
+    def say(self, text, dead):
+        note(f"deck-voice: {text}")
+        link.send(f"[voice {time.strftime('%H:%M:%S')}] (mic) {text}")
+        if meter:
+            meter.state(src="internal" if dead else "default",
+                        deadmic=(f"main mic silent since {time.strftime('%a %H:%M', time.localtime(self.last0))} while the internal "
+                                 f"mic hears the room - feed is on the internal mic; check the USB mic plug/switch on {ALIAS}")
+                        if dead else None)
+        threading.Thread(target=brepl_say, args=(text,), daemon=True).start()
+
+
+choice = MicChoice()
+if meter and meter.h.get("deadmic"):   # it was already on the internal mic before this restart: stay there, say so
+    choice.use = 1
+    note(f"deck-voice: {ALIAS}: still on the internal mic after a restart ({meter.h['deadmic']})")
 jobs: queue.Queue = queue.Queue()
 last = {"text": "", "t": 0.0}
 
@@ -149,6 +214,8 @@ def worker():
         last.update(text=norm(text), t=time.time())
         stamp = time.strftime("%H:%M:%S", time.localtime(t0))
         link.send(f"[voice {stamp}{' ?' if low else ''}] {text}")
+        if meter:
+            meter.line()
         timing(f"sent dur={len(audio)/RATE:.1f} took={tt:.2f} lag_after_speech={time.time()-t_end:.2f}")
 
 
@@ -188,6 +255,8 @@ def segment(read_frame):
                     t_end = time.time() if not FILE else now
                     jobs.put((t_start if FILE else time.time() - dur, t_end, audio))
                     timing(f"utt dur={dur:.1f} noise={noise:.0f}")
+                    if meter:
+                        meter.utt()
                 cur, sil = [], 0
         elif speech:
             cur = pre + [fr]
@@ -230,34 +299,61 @@ if FILE:
     sys.exit(0)
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-       "-o", "ServerAliveCountMax=3", ALIAS, "exec ~/.local/bin/deck-voice-link"]
+       "-o", "ServerAliveCountMax=3", ALIAS, "exec ~/.local/bin/deck-voice-link --two"]
+
+
+def readn(f, n):
+    """Exactly n bytes (b'' / short at end of stream)."""
+    b = b""
+    while len(b) < n:
+        d = f.read(n - len(b))
+        if not d:
+            break
+        b += d
+    return b
+
+
+def mono(raw, stereo):
+    """One frame off the link -> the bytes to transcribe; feeds the meter + the mic choice."""
+    x = np.frombuffer(raw, dtype=np.int16)
+    if not stereo:
+        r = float(np.sqrt(np.mean(x.astype(np.float32) ** 2)))
+        meter.frame([r, 0.0])
+        return raw
+    x = x.reshape(-1, 2).astype(np.float32)
+    r0, r1 = (float(v) for v in np.sqrt(np.mean(x * x, axis=0)))
+    meter.frame([r0, r1])
+    return x[:, choice.frame(r0, r1)].astype(np.int16).tobytes()
 backoff, online = 10, None
 while True:
     link.proc = subprocess.Popen(SSH, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    got = [False]
-
-    def rf():
-        fr = link.proc.stdout.read(FRAME * 2)
-        if not fr or len(fr) < FRAME * 2:
-            return None
-        if not got[0]:
-            got[0] = True
-        return fr
     with link.lock:
         try:
             link.proc.stdin.write(b"#hb\n"); link.proc.stdin.flush()
         except Exception:
             pass
-    first = link.proc.stdout.read(FRAME * 2)
-    if first and len(first) == FRAME * 2:
+    head = readn(link.proc.stdout, 4)
+    stereo = head == b"DVL2"
+    if head and not stereo:   # an old deck-voice-link on the Deck: mono, no internal-mic check - say so, keep going
+        note(f"deck-voice: {ALIAS} runs an OLD deck-voice-link (mono): no dead-mic check; install tools/deck-voice-link there")
+    width = FRAME * 2 * (2 if stereo else 1)
+    first = (b"" if stereo else head) + readn(link.proc.stdout, width - (0 if stereo else len(head)))
+    if len(first) == width:
         if online is not True:
-            print(f"deck-voice: {ALIAS} connected, listening", flush=True)
+            print(f"deck-voice: {ALIAS} connected, listening ({'default + internal mic' if stereo else 'mono'})", flush=True)
         online, backoff = True, 10
+        if not choice.use:
+            choice.last0 = max(choice.last0, time.time())   # judge the main mic from now, not from before a long gap
+        meter.state(link=True, src="internal" if choice.use else "default")
         buf = [first]
 
         def rf2():
-            return buf.pop() if buf else rf()
+            fr = buf.pop() if buf else readn(link.proc.stdout, width)
+            if len(fr) < width:
+                return None
+            return mono(fr, stereo)
         segment(rf2)
+        meter.state(link=False)
         print(f"deck-voice: {ALIAS} link closed", flush=True)
     elif online is not False:
         print(f"deck-voice: {ALIAS} not reachable; retrying quietly", flush=True)

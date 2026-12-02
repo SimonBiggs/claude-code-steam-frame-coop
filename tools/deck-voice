@@ -1,0 +1,82 @@
+#!/usr/bin/python3
+"""deck-voice: what Samuel says to this Deck, as text (whisper runs on the Steam Machine; see ~/CLAUDE-TOOLS.md section 5).
+
+  deck-voice --print        print each new line as it is heard (for a Claude Code Monitor). Only ONE copy may run.
+  deck-voice --status       is the voice link up? which mic? the last few lines
+  deck-voice --test "text"  silent self-test: speaks TEXT with espeak-ng straight into the pipeline (not the speakers)
+
+Lines look like:
+  [voice 10:31:02] Claude, can you make the castle bigger?
+  [voice 10:31:40 ?] make it blue           <- "?" = low confidence (noisy / unclear), treat with care
+"""
+import fcntl, json, os, subprocess, sys, time
+
+D = os.path.expanduser("~/.cache/deck-voice")
+LOG = os.path.join(D, "voice.log")
+os.makedirs(D, exist_ok=True)
+args = sys.argv[1:]
+
+if args[:1] == ["--test"]:
+    text = " ".join(args[1:]) or "Claude, please make the castle taller."
+    wav = os.path.join(D, "test.wav")
+    subprocess.run(["espeak-ng", "-v", "en-gb", "-s", "150", "-w", wav, text], check=True)
+    tmp = os.path.join(D, "inject", ".test.part")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", wav, "-ar", "16000", "-ac", "1", "-f", "s16le", tmp], check=True)
+    os.replace(tmp, os.path.join(D, "inject", f"test-{int(time.time())}.raw"))
+    print("injected; the transcript should appear in", LOG, "within a few seconds")
+    sys.exit(0)
+
+if args[:1] == ["--status"]:
+    try:
+        st = json.load(open(os.path.join(D, "status.json")))
+    except Exception:
+        st = {}
+    age = time.time() - st.get("heartbeat", 0)
+    print("link:", "UP" if age < 90 else f"DOWN (last heartbeat {age:.0f} s ago; the Steam Machine may be off)")
+    print("mic: ", st.get("mic", "?"))
+    try:
+        print("".join(open(LOG).readlines()[-5:]), end="")
+    except FileNotFoundError:
+        print("(nothing heard yet)")
+    sys.exit(0)
+
+if args[:1] != ["--print"]:
+    print(__doc__)
+    sys.exit(0)
+
+# Only ONE Claude session may act on Samuel's voice (the Konsole one): a second copy exits at once.
+lock = open(os.path.join(D, "print.lock"), "w")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("deck-voice: another Claude session already has the voice feed; not starting", flush=True)
+    sys.exit(1)
+
+
+def stat():
+    try:
+        s = os.stat(LOG)
+        return s.st_ino, s.st_size
+    except FileNotFoundError:
+        return None, 0
+
+
+ino, pos = stat()  # start at the end: never replay old lines
+buf = b""
+while True:
+    time.sleep(0.2)
+    new_ino, size = stat()
+    if new_ino != ino or size < pos:
+        ino, pos, buf = new_ino, 0 if new_ino != ino else size, b""
+        if new_ino is None:
+            continue
+    if size <= pos:
+        continue
+    with open(LOG, "rb") as f:
+        f.seek(pos)
+        buf += f.read(size - pos)
+    pos = size
+    *lines, buf = buf.split(b"\n")
+    for l in lines:
+        if l.strip():
+            print(l.decode("utf-8", "replace"), flush=True)

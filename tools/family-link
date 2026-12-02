@@ -1768,6 +1768,28 @@ json.dump(st, open(S, "w"))
                                  "`const { x } = await import(`./y.ts?t=${Date.now()}`)` like dev.ts")
     AUTOFIX_SAID, ALERT_STATE, AUTOFIX_STATE, AUTOFIX_LOG, LINK_STATE = real_paths
     shutil.rmtree(d, ignore_errors=True)
+    # voice feeds: one ALERT per feed+kind, not re-printed while only its details change, OK when it ends
+    class FakeVH:
+        KINDS = ("stale", "silent")
+        out = {"deck-voice@x": [("silent", "no transcript for 3.1 h")]}
+
+        def all_problems(self, online):
+            return self.out
+    vl = []
+    va = AlertState(out=vl.append, path=f"{tempfile.mkdtemp()}/voice.json")
+    fv = FakeVH()
+    apply_voice({}, va, fv)
+    fv.out = {"deck-voice@x": [("silent", "no transcript for 3.3 h")]}
+    apply_voice({}, va, fv)
+    check(len(vl) == 1 and vl[0].startswith("ALERT deck-voice@x voice feed"), f"voice ALERT lines: {vl}")
+    fv.out = {"deck-voice@x": []}
+    apply_voice({}, va, fv)
+    check(len(vl) == 2 and vl[1].startswith("OK deck-voice@x"), f"voice OK line: {vl}")
+    try:
+        vh = load_voice_health()
+        check(set(vh.KINDS) >= {"stale", "nolink", "frames", "silent", "deadmic"}, "voice_health KINDS changed")
+    except Exception as e:  # noqa
+        check(False, f"voice_health does not load: {e}")
     # queued installs wait for an idle Deck too
     check("--if-idle" in open(os.path.realpath(__file__)).read().split("def queue", 1)[1].split("def install", 1)[0],
           "queue() jobs must pass --if-idle")
@@ -2021,6 +2043,34 @@ def apply_alerts(dev, found, alerts):
             alerts.clear(pk, f"OK {dev} {group} healthy again")
 
 
+def load_voice_health():
+    sys.path.insert(0, f"{HOME}/.local/share/voice-bridge")
+    import voice_health
+    return voice_health
+
+
+def apply_voice(res, alerts, vh=None):
+    """Voice feeds (voice_health, 2026-12-02): Samuel's Deck feed - the room's only mic - wrote nothing for 3 days while
+    its service, link and Deck all looked fine (the USB mic had gone dead). One ALERT per feed and problem kind (stale /
+    nolink / frames / silent / deadmic) while it lasts, OK when it ends. A feed's device is online when this cycle's
+    health probe reached it (res); the room's loudness decides 'silent', so a quiet room never alarms."""
+    try:
+        vh = vh or load_voice_health()
+        found = vh.all_problems(online=lambda d: d in res)
+    except Exception as e:  # noqa - never take the watcher down
+        alerts.set("voice:health", "load", f"ALERT voice feeds: the voice_health check fails ({type(e).__name__}: {e})")
+        return
+    alerts.clear("voice:health", "OK voice feeds: the voice_health check works again")
+    for name, ps in found.items():
+        kinds = dict(ps)
+        for k in vh.KINDS:
+            key = f"voice:{name}:{k}"
+            if k in kinds:   # text = kind only: the details ("2.1 h ago") change every cycle and must not re-ALERT
+                alerts.set(key, k, f"ALERT {name} voice feed: {kinds[k]}")
+            else:
+                alerts.clear(key, f"OK {name} voice feed: {k} cleared")
+
+
 def deck_addr_issues():
     try:
         r = subprocess.run([f"{HOME}/.local/bin/deck-addr", "--check", "--json"], capture_output=True, text=True, timeout=120)
@@ -2105,6 +2155,7 @@ def watch_brepl_health():
         [t.join() for t in th]
         addr = deck_addr_issues() if n % max(1, AUTOFIX_EVERY_S // BREPL_CHECK_S) == 0 else False
         health_cycle(res, core, md5s, alerts, af, msync, addr)
+        apply_voice(res, alerts)
         n += 1
         time.sleep(BREPL_CHECK_S)
 

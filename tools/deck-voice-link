@@ -1,0 +1,151 @@
+#!/usr/bin/python3
+"""deck-voice-link: the Deck half of deck-voice (run by the Steam Machine over ssh; nothing to start by hand).
+
+stdout: this Deck's mic (the DEFAULT PipeWire source, so a plugged-in USB/headset mic is used when there is one,
+        else the internal mic) as 16 kHz s16 mono, niced.
+stdin:  transcript lines from the Steam Machine's whisper -> appended to ~/.cache/deck-voice/voice.log
+        (control lines start with '#': '#hb' heartbeats -> status.json).
+Test mode: a 16 kHz s16 mono .raw dropped in ~/.cache/deck-voice/inject/ replaces the mic audio while it plays
+(silent: nothing comes out of the speakers). `deck-voice --test "words"` does that for you.
+--two (2026-12-02, what deck-voice-bridge asks for): stdout starts with b"DVL2", then 16 kHz s16 STEREO: left = the
+default mic, right = the Deck's internal mic. Why: from 11-29 15:18 Samuel's USB mic (the default) went dead (flat, never
+a sound) for 3 days while the internal mic heard the room; the Steam Machine now sees both, measures both
+(voice_health) and transcribes the internal one - saying so loudly - only while the default one is dead.
+Repo copy: ~/GodotProjects/duo-arena/tools/deck-voice-link (master ~/.local/share/deck-voice/, installed on the Deck).
+"""
+import json, os, subprocess, sys, threading, time
+
+D = os.path.expanduser("~/.cache/deck-voice")
+INJ = os.path.join(D, "inject")
+os.makedirs(INJ, exist_ok=True)
+LOG = os.path.join(D, "voice.log")
+CHUNK = 3200  # 100 ms
+
+
+def status(**kw):
+    try:
+        st = json.load(open(os.path.join(D, "status.json")))
+    except Exception:
+        st = {}
+    st.update(kw)
+    tmp = os.path.join(D, "status.json.tmp")
+    json.dump(st, open(tmp, "w"))
+    os.replace(tmp, os.path.join(D, "status.json"))
+
+
+def source():
+    try:
+        return subprocess.run(["pactl", "get-default-source"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return "?"
+
+
+def channel(line):
+    """Optional copy into the brepl channel (off unless ~/.cache/deck-voice/channel-on exists)."""
+    if not os.path.exists(os.path.join(D, "channel-on")):
+        return
+    try:
+        subprocess.run([os.path.expanduser("~/.local/bin/bun"), os.path.expanduser("~/.local/bin/brepl"), "--pipe", "voice"],
+                       input=line + "\n", text=True, capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+def lines_in():
+    for raw in sys.stdin:
+        line = raw.rstrip("\n")
+        if line.startswith("#hb"):
+            status(heartbeat=time.time(), mic=source(), link_pid=os.getpid())
+            continue
+        if line.startswith("#"):
+            continue
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 2_000_000:
+            os.replace(LOG, LOG + ".1")  # keep it small; deck-voice --print follows the new file
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+        with open(os.path.join(D, "timing.log"), "a") as f:
+            f.write(f"recv {time.time():.2f} {line[:60]}\n")
+        threading.Thread(target=channel, args=(line,), daemon=True).start()
+    os._exit(0)  # Steam Machine went away
+
+
+threading.Thread(target=lines_in, daemon=True).start()
+status(connected=time.time(), mic=source(), link_pid=os.getpid())
+TWO = "--two" in sys.argv[1:]
+
+
+def internal_source():
+    try:
+        out = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return ""
+    for l in out.splitlines():
+        p = l.split("\t")
+        if len(p) > 1 and "Internal_Mic" in p[1] and not p[1].endswith(".monitor"):
+            return p[1]
+    return ""
+
+
+def record(target=None):
+    return subprocess.Popen(["nice", "-n", "10", "pw-record"] + (["--target", target] if target else [])
+                            + ["--rate", "16000", "--channels", "1", "--format", "s16", "-"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+rec = record()
+second = {"buf": b"", "lock": threading.Lock()}
+if TWO:
+    isrc = internal_source()
+    status(internal=isrc)
+    if isrc and isrc != source():
+        rec2 = record(isrc)
+
+        def read2():
+            while True:
+                d = rec2.stdout.read(CHUNK)
+                if not d:
+                    return
+                with second["lock"]:
+                    second["buf"] = (second["buf"] + d)[-32000:]   # at most 1 s behind
+        threading.Thread(target=read2, daemon=True).start()
+    else:
+        second["same"] = True   # no internal mic, or it IS the default: right = left
+
+
+def interleave(a, b):
+    out = bytearray(len(a) * 2)
+    out[0::4], out[1::4], out[2::4], out[3::4] = a[0::2], a[1::2], b[0::2], b[1::2]
+    return bytes(out)
+
+
+inj, out = b"", sys.stdout.buffer
+if TWO:
+    out.write(b"DVL2")
+while True:
+    data = rec.stdout.read(CHUNK)
+    if not data:
+        break
+    data = data[:len(data) // 2 * 2]
+    if not inj:
+        for name in sorted(os.listdir(INJ)):
+            if name.endswith(".raw"):
+                p = os.path.join(INJ, name)
+                inj = b"\0" * 32000 + open(p, "rb").read()  # 1 s quiet before it
+                os.remove(p)
+                inj += b"\0" * (16000 * 2 * 2)  # and 2 s after, so it is its own utterance
+                with open(os.path.join(D, "timing.log"), "a") as f:
+                    f.write(f"inject {time.time():.2f} {name} {len(inj) / 32000:.1f}s\n")
+                break
+    injected = bool(inj)
+    if inj:
+        data, inj = inj[:len(data)].ljust(len(data), b"\0"), inj[len(data):]
+    if TWO:
+        if injected or second.get("same"):
+            right = data
+        else:
+            with second["lock"]:
+                right, second["buf"] = second["buf"][:len(data)], second["buf"][len(data):]
+            right = right.ljust(len(data), b"\0")
+        data = interleave(data, right)
+    out.write(data)
+    out.flush()

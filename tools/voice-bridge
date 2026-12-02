@@ -31,6 +31,7 @@ from faster_whisper import WhisperModel
 
 sys.path.insert(0, str(Path.home() / ".local/share/voice-bridge"))
 from voice_idle import IdleModel
+from voice_health import Meter  # loudness counters (never audio) -> .dev/voice-health/voice-bridge.json (2026-12-02)
 
 KEY = str(Path.home() / ".config/steamos-devkit/devkit_rsa")
 HOST = "steamos@frame"
@@ -550,11 +551,14 @@ def main() -> None:
         fixer.start()
     record = f"exec pw-record --target \"$src\" --rate {RATE} --channels 1 --format s16 -"
     sources = MicSources(record)
+    meter = Meter("voice-bridge", ("mic",))
     backoff = 3
     was_listening = False
     while True:
         mic, cmd = sources.pick()
         if cmd is None:  # no mic here at all: the notice (MicSources) says where the room is heard instead
+            if meter.h["link"] or meter.h["src"] is not None:
+                meter.state(link=False, src=None)
             time.sleep(backoff)
             backoff = min(backoff * 2, 20)
             continue
@@ -578,12 +582,14 @@ def main() -> None:
                 break
             if not got_audio:
                 got_audio = True
+                meter.state(link=True, src=mic)
                 backoff = 3
                 if not was_listening:
                     print(f"listening to {mic}", flush=True)
                     was_listening = True
             chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
             rms = float(np.sqrt(np.mean(chunk * chunk)))
+            meter.frame([rms])
             loud = rms > max(FLOOR, noise * 3.0)
             if not speech:
                 noise = noise * 0.98 + rms * 0.02 if not loud else noise
@@ -620,6 +626,7 @@ def main() -> None:
                         continue  # (a clip the fast model hears as nothing is not re-done either)
                     turns, streams = [(speakers.identify(audio, text), text)], None
                 log_turns(turns, stamp)
+                meter.line()
                 if SAVE_DIR:
                     try:
                         save_utterance(stem, audio)
@@ -633,6 +640,8 @@ def main() -> None:
                        f"transcribe {time.time() - t_tx:.2f}s" + (f" overlap-split {len(turns)}" if streams else "")
                        + f" {'single' if one else 'fast'} logged {time.time():.2f} | {text[:40]}")
         proc.kill()
+        if got_audio:
+            meter.state(link=False)
         if was_listening:
             print(f"{mic} stopped - picking the best mic again", flush=True)
             was_listening = False
