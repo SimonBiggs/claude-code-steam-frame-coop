@@ -12,6 +12,9 @@ extends Node3D
 ## chapters bring numbered chain hoops, tiny hoops, grumpy clouds (bump = combo lost) and Gust's
 ## golden hoop. Quick passes build a COMBO (x2, x3). Stars unlock trails, golden planes, crowns.
 ## Every flight writes one telemetry line (core/telemetry.gd) so goals can be tuned from real play.
+## WIND ISLES (isles.gd): a calm exploring mode, an orb beside GENTLE / BRAVE / HARD (and MY ISLAND once one is kept;
+## PP_ISLES=1 / =kept on the host starts in it: the arcade's What's New "try"). No timer, no score: glide a seeded
+## archipelago, land on landmarks for stamps, find the islanders' notes, unlock paper colours and patterns.
 
 const Contrast := preload("res://core/contrast.gd")
 const NetScript := preload("res://core/net.gd")
@@ -42,6 +45,10 @@ const PicksScript := preload("res://games/paper_planes/picks.gd")
 const HazardsScript := preload("res://games/paper_planes/hazards.gd")
 const HangarScript := preload("res://games/paper_planes/hangar.gd")
 const SeasonKit := preload("res://core/season_kit.gd")
+const IslesGen := preload("res://games/paper_planes/isles_gen.gd")
+const IslesData := preload("res://games/paper_planes/isles_data.gd")
+const IslesScript := preload("res://games/paper_planes/isles.gd")
+const BgGen := preload("res://core/bg_gen.gd")
 
 const GAME_ID := "paper_planes"
 const SAVE_VERSION := 2
@@ -66,6 +73,9 @@ var round_time := 100.0  ## seconds per flight (bots shorten it)
 var pick_time := 14.0  ## seconds to pick a breeze (then the first gate is picked for you)
 var results_wait := 12.0  ## then the next round starts by itself
 var force_chapter := -1  ## tests: fly this chapter instead of the save's
+var offer_isles := true  ## the WIND ISLES orbs on the mode pick (the hoop bots turn them off)
+var isles_autopilot := false  ## bots: WIND ISLES planes fly themselves to every landmark
+var isles: Node3D  # isles.gd while WIND ISLES is on (every machine)
 
 
 class Hoop:
@@ -234,7 +244,9 @@ func _ready() -> void:
 	save = Save.new()
 	save.game_id = GAME_ID
 	save.version = SAVE_VERSION
-	save.defaults = Story.save_defaults()
+	var dflt := Story.save_defaults()
+	dflt.merge(IslesData.save_defaults())
+	save.defaults = dflt
 	add_child(save)
 	sfx = SfxScript.new()
 	add_child(sfx)
@@ -307,7 +319,11 @@ func _setup(mode: String) -> void:
 		net.state_set("best", int(save.data["best"]))
 		_publish_progress()
 		_send_deep()
-		_start_pick()
+		var try_isles := OS.get_environment("PP_ISLES")  # the arcade's What's New tile (hosting machine only)
+		if try_isles != "":
+			_start_isles("kept" if try_isles == "kept" else "today")
+		else:
+			_start_pick()
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	ready_to_play = true
 	print("Paper Planes: %s mode%s" % [mode, " with a VR player" if vr_rig != null else ""])
@@ -506,6 +522,8 @@ func _flight_title(fl: Dictionary) -> String:
 			return "EASY OR HARD?" if String(fl.get("stage", "")) == "mode" else "PICK A FOLD!"
 		"daily":
 			return "DAILY SKY"
+		"isles":
+			return "WIND ISLES"
 		"bonus":
 			return "BONUS SKY"
 		"story":
@@ -519,8 +537,9 @@ func _place_sign(phase: String) -> void:
 	if sign_score == null:
 		return
 	var picking := phase == "pick"
-	sign_score.visible = not picking
-	sign_time.visible = not picking
+	sign_score.visible = not picking and phase != "isles"  # (WIND ISLES: the valley's sign steps aside)
+	sign_time.visible = not picking and phase != "isles"
+	sign_chapter.visible = phase != "isles"
 	sign_chapter.position = SIGN_POS + Vector3(0.0, 4.2 if picking else 1.9, 0.0)
 
 
@@ -539,7 +558,8 @@ func _on_player_joined(slot: int, _device: int) -> void:
 	if party.is_local(slot) and split != null:
 		_make_hud(slot, split.hud(slot))
 		hints.add_view(huds[slot], slot)
-		hints.hint("fly", "Fly through the hoops!", {"to": slot, "icon": "star"})
+		if String(net.state_get("phase", "")) != "isles":
+			hints.hint("fly", "Fly through the hoops!", {"to": slot, "icon": "star"})
 	awards.set_player(slot, party.name_of(slot))
 	_refresh_hud()
 	sound("ui_notify", -6.0)
@@ -774,6 +794,8 @@ func on_remote_state(slot: int, pos: Vector3, yaw: float, pitch: float) -> void:
 	if not f.has_target:
 		f.has_target = true
 		f.node.position = pos
+	if String(net.state_get("phase", "")) == "isles":
+		return  # (finds come as requests from the plane's own machine)
 	if String(net.state_get("phase", "")) == "pick":
 		var o: int = picks.hit_at(pos)
 		if o >= 0:
@@ -1627,6 +1649,17 @@ func _next_pick() -> void:
 		for id in ids:
 			entries.append({"id": id, "name": PickOrbs.mode_name(String(id)), "pic": String(PickOrbs.mode(String(id)).pic),
 				"color": PickOrbs.mode_color(String(id))})
+		if offer_isles:  # WIND ISLES (and the family's kept island) at the end of the row; the default stays the middle mode
+			ids = ids.duplicate()
+			ids.append("isles")
+			entries.append({"id": "isles", "name": "WIND ISLES", "pic": "isles", "color": Color(0.62, 0.86, 1.0)})
+			var kept := int(save.data.get("isles_kept", 0))
+			if kept != 0 and kept != IslesGen.daily_seed():
+				ids.append("my_isle")
+				entries.append({"id": "my_isle", "name": "MY ISLAND", "pic": "isles", "color": Color(1.0, 0.74, 0.82)})
+				BgGen.prefetch("pp_isles_%d" % kept, func() -> Variant: return IslesGen.make(kept))
+			var today := IslesGen.daily_seed()
+			BgGen.prefetch("pp_isles_%d" % today, func() -> Variant: return IslesGen.make(today))
 		picks.begin("mode", entries, ids, _on_picked)
 		return
 	var ch := Deep.fold_choices(Deep.hangar(_stamps()), String(save.data.get("fold", "")), Seeded.fresh_seed())
@@ -1641,6 +1674,9 @@ func _next_pick() -> void:
 
 ## Host / local: an orb was taken (slot -1: nobody, the middle one).
 func _on_picked(stage: String, opt: Variant, slot: int) -> void:
+	if stage == "mode" and (String(opt) == "isles" or String(opt) == "my_isle"):
+		_start_isles("kept" if String(opt) == "my_isle" else "today")
+		return
 	if stage == "mode":
 		play_mode = Deep.mode_of(String(opt))
 		if net.forced_mode("PP_MODE") != "":  # tests: this mode
@@ -1665,6 +1701,42 @@ func _on_picked(stage: String, opt: Variant, slot: int) -> void:
 		_story({"who": "PIP", "line": String(Deep.fold(choice).get("line", "Let's fly!")), "pic": String(Deep.fold(choice).get("pic", "bird")),
 			"color": (Deep.fold(choice).get("color", Color.WHITE) as Color).to_html(false), "duration": 2.5})
 	_start_flight(choice, "orb" if slot >= 0 else "timeout")
+
+
+## Host / local: WIND ISLES ("today": today's archipelago, "kept": the family's kept island). Stays on for the visit.
+func _start_isles(which: String) -> void:
+	_clear_sky()
+	hazards.reset([])
+	hazards.clear()
+	net.event("hazard_clear", [])
+	var kept := int(save.data.get("isles_kept", 0))
+	var sv := kept if which == "kept" and kept != 0 else IslesGen.daily_seed()
+	mode_picked = true
+	var fl := _flight()
+	fl["mode"] = "isles"
+	net.state_set("flight", fl)
+	net.state_set("isles", IslesScript.make_state(sv, save.data))
+	net.state_set("phase", "isles")
+	var first := int(save.data.get("isles_notes", 0)) == 0 and IslesData.finds(save.data) == 0
+	_story({"who": "TILLY", "line": "Welcome to the Wind Isles! Ride the swirls up, glide, and land on the roofs." if first
+		else "The wind is kind today. Happy gliding!", "pic": "isles", "color": "9fd8ff", "duration": 4.5}, 1.5)
+	print("Paper Planes: WIND ISLES %s (seed %d)" % [which, sv])
+
+
+## Every machine: build the archipelago the host chose (the same seed makes the same isles everywhere), then its finds.
+func _ensure_isles(st: Dictionary) -> void:
+	var sv := int(st.get("seed", 0))
+	if isles != null and int(isles.seed_v) != sv:
+		isles.queue_free()
+		isles = null
+	if isles == null:
+		isles = IslesScript.new()
+		isles.main = self
+		isles.autopilot = isles_autopilot
+		add_child(isles)
+		var w: Dictionary = BgGen.take("pp_isles_%d" % sv, func() -> Variant: return IslesGen.make(sv))
+		isles.build(w)
+	isles.apply_state(st)
 
 
 ## Stamps: every star ever won (the hangar grows from them).
@@ -1949,9 +2021,11 @@ func results_showing() -> bool:
 	return String(net.state_get("phase", "")) == "results"
 
 
-func on_request(_slot: int, action: String, _args: Array) -> void:
+func on_request(slot: int, action: String, args: Array) -> void:
 	if action == "next_round" and results_showing():
 		_start_pick()
+	elif action.begins_with("isles_") and isles != null:
+		isles.host_request(slot, action, args)
 
 
 func on_pause_changed(paused: bool, by_slot: int) -> void:
@@ -2031,6 +2105,12 @@ func _on_state_changed(key: String, value: Variant) -> void:
 		"village":
 			if value is Array:
 				_build_village(value)
+		"isles":
+			if value is Dictionary:
+				_ensure_isles(value)
+		"isles_hour":
+			if isles != null and net.mode == "client":
+				isles.set_hour(float(value))
 		"unlocks":
 			for slot in flyers:
 				_apply_look(flyers[slot])
@@ -2039,6 +2119,12 @@ func _on_state_changed(key: String, value: Variant) -> void:
 			match String(value):
 				"results":
 					_show_results(net.state_get("results", {}))
+				"isles":
+					_hide_results()
+					music.play_mood("space")
+					HudKit.banner(_all_huds(), "WIND ISLES", "Glide and explore!", {"duration": 2.5, "style": "info", "y": 0.2})
+					if vr_rig != null:
+						HudKit.vr_banner(self, vr_rig.camera, "WIND ISLES", "Throw planes over the sea", {"duration": 2.5, "sound": ""})
 				"pick":
 					_hide_results()
 					music.play_mood("party")
@@ -2058,6 +2144,17 @@ func _process(delta: float) -> void:
 	if not ready_to_play:
 		return
 	clock += delta
+	if isles != null and String(net.state_get("phase", "")) == "isles":
+		isles.tick(delta)  # (flies this machine's planes)
+		_animate_flyers(delta)
+		if net.mode == "client":
+			_mirror_darts(delta)
+			return
+		_run_story_queue(delta)
+		if vr_rig != null:
+			_vr_hands(delta)
+		_fly_darts(delta)
+		return
 	if split != null:
 		_fly_local(delta)
 	_animate_flyers(delta)
@@ -2116,6 +2213,7 @@ func _process(delta: float) -> void:
 
 ## A flight that's cut short (the arcade menu, a quit) still writes its telemetry line.
 func _exit_tree() -> void:
+	BgGen.wait_all()  # (WIND ISLES archipelagos made ahead on a worker thread)
 	if net != null and net.mode != "client" and not tele.is_empty() and String(net.state_get("phase", "")) == "play":
 		var t := tele.duplicate(true)
 		t["score"] = int(net.state_get("score", 0))
@@ -2254,6 +2352,9 @@ func apply_event(kind: String, args: Array) -> void:
 				picks.show_row(String(args[0]), args[1], args[2])
 		"take":
 			picks.take_fx(int(args[0]), int(args[1]))
+		"isles_fx":
+			if isles != null and args.size() >= 3:
+				isles.fx(String(args[0]), int(args[1]), int(args[2]))
 		"hazard":
 			hazards.announce(Deep.unpack(args[0]), float(args[1]), float(args[2]))
 		"hazard_clear":

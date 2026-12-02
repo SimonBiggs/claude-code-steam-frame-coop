@@ -38,6 +38,7 @@ func _ready() -> void:
 	main.set("round_time", 24.0)
 	main.set("results_wait", 6.0)
 	main.set("pick_time", 7.0)
+	main.set("offer_isles", false)  # (the WIND ISLES orbs: tests/paper_planes_isles_bot.gd)
 	main.set("hazard_first", 4.0)  # the warned gusts and geese come early in a bot's short flight
 	main.set("hazard_scale", 2.0)
 	if OS.has_environment("BOT_CHAPTER"):

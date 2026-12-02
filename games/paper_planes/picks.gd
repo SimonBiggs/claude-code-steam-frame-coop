@@ -1,6 +1,7 @@
 extends "res://core/pick_flow.gd"
 ## PAPER PLANES PICKS on the shared pick orbs (core/pick_orbs.gd), picture first, team choices (deep.gd):
-##   "mode"  GENTLE / BRAVE / HARD once a session (the family's last mode in the middle).
+##   "mode"  GENTLE / BRAVE / HARD once a session (the family's last mode in the middle), then WIND ISLES (and MY
+##           ISLAND once the family kept one): main.gd's calm exploring mode (isles.gd).
 ##   "fold"  PIP'S PAPER FOLDS before every flight: three of GLIDER, DART, STUNT, RAINBOW, SWALLOW, COMET, plus
 ##           TODAY'S SKY as a fourth orb (the daily flight, the same sky for everyone).
 ## Big glass orbs float in an arc in the sky in front of the VR deck (deep.gd row_spots). A TV plane FLIES INTO one,
@@ -33,6 +34,14 @@ func show_row(new_stage: String, entries: Array, at: Array) -> void:
 		return
 	orbs.show_orbs(new_stage, entries, Vector3(0.0, (at[0] as Vector3).y, 0.0), 4.0, 0.0, {"at": at, "scale": Deep.ORB_SCALE,
 		"pop": true, "font": 72, "label_y": 1.1, "label_px": 0.006, "two_lines": true, "bob": 0.2})  # (names over the orbs: under them is the grass)
+
+
+## Nobody picked: the middle orb, except on the mode row, where WIND ISLES / MY ISLAND sit at the end: the middle MODE
+## (the family's last one) then, never the calm mode by accident.
+func default_pick() -> int:
+	if stage == "mode" and options.size() > 3 and options.has("isles"):
+		return 1
+	return super.default_pick()
 
 
 ## A plane at pos: the orb it flies into (-1 none or not yet). The game takes it.

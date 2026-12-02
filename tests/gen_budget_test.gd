@@ -43,6 +43,7 @@ const PaintGen := preload("res://games/paint_and_guess/paintgen.gd")
 const PlaneStory := preload("res://games/paper_planes/story.gd")
 const SnowStory := preload("res://games/snowman_maker/story.gd")
 const SkyGen := preload("res://games/paper_planes/skygen.gd")
+const IslesGen := preload("res://games/paper_planes/isles_gen.gd")
 const PartyGen := preload("res://games/party_board/partygen.gd")
 const PartyBoardData := preload("res://games/party_board/board_data.gd")
 const MatchGen := preload("res://games/penalty_shootout/matchgen.gd")
@@ -163,6 +164,9 @@ func _entries() -> Array:
 	# --- paper_planes: SkyGen.flight(seed, chapter, {lucky}) each flight.
 	out.append(["paper_planes", "skygen.gd", "SkyGen.flight (late chapters, lucky)",
 		func(s: int) -> Variant: return SkyGen.flight(s, PlaneStory.CHAPTERS.size() - 1 - s % 2, {"lucky": s % 2 == 0})])
+	# --- paper_planes: IslesGen.make(seed) when WIND ISLES starts (main.gd: BgGen.take).
+	out.append(["paper_planes", "isles_gen.gd", "IslesGen.make (WIND ISLES)",
+		func(s: int) -> Variant: return IslesGen.make(s)])
 	# --- party_board: PartyGen.generate(data, seed, desc) per party.
 	var board := PartyBoardData.new()
 	out.append(["party_board", "partygen.gd", "PartyGen.generate (level 20, 8 rounds)",
