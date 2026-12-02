@@ -829,7 +829,9 @@ export async function installTools(since: string) {
     }
     if (/\/\.local\/share\/brepl\/[^/]+\.ts$|\/gdev\/godot\.ts$/.test(dest)) {
       try { await (globalThis as any).writeModule(dest, await readFile(src, "utf8")); } catch (e) { done.push(`${rel}: NOT installed (${String(e).slice(0, 200)})`); continue; }
-    } else await sh(`cp --preserve=mode ${JSON.stringify(src)} ${JSON.stringify(dest)}`);
+    // atomic (copy beside it, then rename): a bash script reads its file as it runs, and an in-place overwrite made a
+    // running duo-catch-up (every 2 min, ~2 min long) carry on in the middle of the new text (2026-12-02)
+    } else await sh(`cp --preserve=mode ${JSON.stringify(src)} ${JSON.stringify(dest + ".installing")} && mv -f ${JSON.stringify(dest + ".installing")} ${JSON.stringify(dest)}`);
     done.push(`${rel} -> ${dest.replace(HOME, "~")}`);
     // A new or changed systemd unit does nothing until systemd reloads it, and a new timer until it is enabled
     // (2026-11-12: duo-nightly-tests.timer had to be enabled by hand after its landing).
