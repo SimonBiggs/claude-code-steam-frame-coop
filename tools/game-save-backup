@@ -91,6 +91,9 @@ stick-a-fork	5345040	Stick A Fork	pfx:AppData/LocalLow/FlowDot/Stick A Fork
 to-the-core	1988550	To The Core	reg
 wielders	3546610	Wielders of the Essence	pfx:AppData/LocalLow/Lavapotion/wielders-of-the-essence
 star-birds	2719750	Star Birds	pfx:AppData/LocalLow/Toukana Interactive/Star Birds
+solar-2	97000	Solar 2	cloud|home:Documents/My Games/Solar2
+unspottable	1243960	Unspottable	home:.config/unity3d/GrosChevaux/Unspottable|pfx:AppData/LocalLow/GrosChevaux/Unspottable
+unravel-two	1225570	Unravel Two	pfx:AppData/Local/UnravelTwo
 steamvr	250820	SteamVR	ignore	SteamVR runtime, not a game: no saves (room setup / chaperone are machine settings in Steam/config)
 spacewar	480	App 480	ignore	Steamworks test app (Spacewar) that some LAN/non-Steam games borrow; no saves of its own
 '
