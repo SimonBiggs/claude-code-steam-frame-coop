@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# deck-busy-exempt: read-only (ssh reads hostname + MACs; writes only ~/.ssh/config and its state here)
 """deck-addr: find a family Steam Deck on the LAN even after its hostname changed.
 
 2026-11-29: a kid renamed nathanael-deck to "dino" on the Deck itself, so nathanael-deck.local stopped resolving and
@@ -295,7 +296,7 @@ def queue_learn(alias):
     job = f"{HOME}/.cache/duo-pending-cmds/{alias}-deck-addr-learn.sh"
     if not os.path.exists(job):
         os.makedirs(os.path.dirname(job), exist_ok=True)
-        open(job, "w").write(f"#!/bin/bash\n# One-off (duo-catch-up): record {alias}'s hostname + MAC addresses for deck-addr (queued by deck-addr --check {time.strftime('%F')}).\nexec {HOME}/.local/bin/deck-addr --learn {alias}\n")
+        open(job, "w").write(f"#!/bin/bash\n# One-off (duo-catch-up): record {alias}'s hostname + MAC addresses for deck-addr (queued by deck-addr --check {time.strftime('%F')}).\n# deck-busy: ok (read-only: reads its hostname + MACs, changes nothing on the Deck)\nexec {HOME}/.local/bin/deck-addr --learn {alias}\n")
         os.chmod(job, 0o755)
 
 

@@ -10,7 +10,7 @@
                                            "Staying connected" section of ~/CLAUDE-TOOLS.md, and brepl-tunnel@<deck>
                                            here. An offline Deck gets a pending job (duo-catch-up runs it within
                                            2 min of the Deck coming online). --now: fail instead of queueing.
-                                           --if-idle: exit 1 (try later) while a game runs on the Deck (queued jobs).
+                                           --if-idle: exit 1 (try later) also when the game check fails (queued jobs); a busy Deck (deck_busy) is never installed to.
   family-link status                       one table: every Deck + the laptop (wifi column flags a Deck that is not
                                            on the living room Wi-Fi, or lacks the living-room autoconnect priority)
   family-link watch                        one line per new message from any device (brepl channel entries from
@@ -2128,12 +2128,15 @@ def main():
         targets = DECKS if a[1] == "all" else [a[1]]
         rc = 0
         for d in targets:
-            if "--if-idle" in a:   # queued jobs (duo-catch-up): never mid-game; exit 1 = it retries in 2 min
-                g = game_running(d)
-                if g is None or g:
-                    print(f"{d}: {busy_text(g) if g else 'offline / game check failed'} at {time.strftime('%T')}: not now, retried later")
-                    rc = 1
-                    continue
+            # Never mid-game, by hand too (2026-12-01: only queued --if-idle jobs asked; a manual install copied bun +
+            # mc-kit onto a Deck someone was playing on). Busy: a job is queued (duo-catch-up, --if-idle) and exit 1.
+            g = game_running(d)
+            if g or (g is None and "--if-idle" in a):
+                print(f"{d}: {busy_text(g) if g else 'offline / game check failed'} at {time.strftime('%T')}: not now, retried later")
+                if g and "--now" not in a:
+                    print(f"{d}: queued {queue(d)}")
+                rc = 1
+                continue
             try:
                 rc |= install(d, now="--now" in a)
             except Exception as e:  # noqa

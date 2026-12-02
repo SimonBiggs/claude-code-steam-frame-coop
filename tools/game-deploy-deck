@@ -5,13 +5,15 @@
 # non-Steam shortcut in the Steam library (Gaming Mode). It never starts the game. Godot = the arcade's ~/DuoArena/godot
 # (same 4.7 build); a Deck without the arcade gets its own copy. The game's gdev bridge hot-reloads code on redeploy.
 # Offline Decks: a one-off job in ~/.cache/duo-pending-cmds/ (run by duo-catch-up every 2 min) redoes this once the
-# Deck is back. The Steam shortcut waits while a game is running there (adding it can pop Steam up), same job retries.
+# Deck is back. Nothing is copied while someone plays there (deck_busy: a game now or closed < 10 min ago): queued the
+# same way. The Steam shortcut step checks again (adding it can pop Steam up), same job retries.
 # Steam art: if the game has art/{grid,portrait,hero,logo,icon}.png (e.g. rendered by its tools/cover_art.tscn), they
 # are copied into userdata/<user>/config/grid/ as <appid>.png, <appid>p.png, <appid>_hero.png, <appid>_logo.png and
 # <appid>_icon.png for every Steam user whose shortcuts.vdf has this game's shortcut (Exe = Games/<Slug>/run.sh, or
 # a wrapper script that runs it). The appid is read from shortcuts.vdf (Steam picks it when steamos-add-to-steam
 # adds the shortcut; it is not the old crc32 formula). Only files are written: Steam is never restarted.
-# game-deploy-deck --selftest checks the shortcuts.vdf reader and the art matching on a made-up library.
+# game-deploy-deck --selftest checks the shortcuts.vdf reader and the art matching on a made-up library, and deploys
+# to two fake Decks: a busy one gets nothing and keeps its catch-up job, an idle one gets the game.
 # Decks = deck-targets: no aliases = every Deck in ~/.config/duo-arena/decks; some aliases = those now AND every other
 # Deck queued (2026-11-30: a fix deployed to samuel-deck only left 5 Decks on the old copy); --only = exactly those.
 set -u
@@ -92,6 +94,33 @@ PY
   rm "$t/Steam/userdata/222/config/shortcuts.vdf"; rm "$t/Steam/userdata/111/config/shortcuts.vdf"
   [ "$(python3 -c "$ART_PY" TestHop "$t/art" "$t/Steam")" = art-none ] || { echo "FAIL: no shortcut should say art-none"; ok=0; }
   "$TARGETS" --selftest >/dev/null || { echo "FAIL: deck-targets --selftest: $("$TARGETS" --selftest | grep FAIL)"; ok=0; }
+  # A real deploy to two fake Decks (fake-decks: ssh/rsync on PATH map HOST:path to $t/decks.d/HOST): someone plays on busy-deck
+  # (deck_busy answers from busy-deck.busy) -> nothing copied there, its duo-catch-up job stays; idle-deck gets the
+  # game. Then busy-deck's game ends and its queued job (what duo-catch-up runs) delivers it and succeeds.
+  if [ -z "${GDD_NESTED:-}" ]; then
+    F=$t/decks.d H=$t/fakehome; mkdir -p "$t/bin" "$F/busy-deck/DuoArena" "$F/idle-deck/DuoArena" "$H/.local/bin" "$H/.config/family-games" "$t/proj"
+    for dk in busy-deck idle-deck; do printf '#!/bin/bash\n' > "$F/$dk/DuoArena/godot"; chmod +x "$F/$dk/DuoArena/godot"; mkdir -p "$F/$dk/Games/TestHop"; touch "$F/$dk/Games/TestHop/.steam-shortcut-ok"; done
+    printf 'busy-deck\nidle-deck\n' > "$t/decks"; echo '12345 ./godot --path ./game --fullscreen' > "$F/busy-deck.busy"
+    printf '[application]\nconfig/name="Test Hop"\n' > "$t/proj/project.godot"; echo 'extends Node' > "$t/proj/main.gd"
+    : > "$H/.local/bin/session-env"; ln -s "$(realpath "$0")" "$H/.local/bin/game-deploy-deck"
+    "$(dirname "$(realpath "$0")")/fake-decks" "$t" || { echo "FAIL: fake-decks missing (tools/fake-decks)"; exit 1; }
+    run() { env HOME="$H" PATH="$t/bin:$PATH" FAKE_PATH="$PATH" FAKE_DECKS="$F" DECKS_FILE="$t/decks" GDD_NESTED=1 "$@"; }
+    out=$(run "$0" "$t/proj" "Test Hop" 2>&1); drc=$?
+    job=$H/.cache/duo-pending-cmds/busy-deck-game-TestHop.sh
+    [ ! -e "$F/busy-deck/Games/TestHop/game/main.gd" ] || { echo "FAIL: copied onto a Deck where someone is playing"; ok=0; }
+    [ -e "$job" ] || { echo "FAIL: busy Deck's job not queued: $out"; ok=0; }
+    [ $drc -ne 0 ] || { echo "FAIL: deploy said done although busy-deck waits"; ok=0; }
+    [ -e "$F/idle-deck/Games/TestHop/game/main.gd" ] || { echo "FAIL: idle Deck did not get the game: $out"; ok=0; }
+    [ ! -e "$H/.cache/duo-pending-cmds/idle-deck-game-TestHop.sh" ] || { echo "FAIL: idle Deck left a job behind: $out"; ok=0; }
+    # still busy (a game that just closed counts too): the catch-up job copies nothing and stays
+    echo 'just-closed 1700000000 Sable' > "$F/busy-deck.busy"
+    run bash "$job" >/dev/null 2>&1 && { echo "FAIL: catch-up job succeeded while the Deck is busy"; ok=0; }
+    [ ! -e "$F/busy-deck/Games/TestHop/game/main.gd" ] && [ -e "$job" ] || { echo "FAIL: catch-up job copied onto a busy Deck or dropped its job"; ok=0; }
+    rm "$F/busy-deck.busy"   # nobody playing now
+    out=$(run bash "$job" 2>&1) || { echo "FAIL: catch-up job failed on the idle Deck: $out"; ok=0; }
+    [ -e "$F/busy-deck/Games/TestHop/game/main.gd" ] || { echo "FAIL: catch-up job did not copy once idle"; ok=0; }
+    [ ! -e "$job" ] || { echo "FAIL: job not removed after a full install"; ok=0; }
+  fi
   [ $ok = 1 ] && echo "selftest ok" && exit 0; exit 1
 fi
 # every deploy first checks the art installer on the made-up library (a broken one must never touch a Deck's Steam)
@@ -130,6 +159,15 @@ done
 for d in "${decks[@]}"; do
   if ! ssh -o ConnectTimeout=4 -o BatchMode=yes "$d" true 2>/dev/null; then
     echo "$d offline: queued, duo-catch-up installs $TITLE when it's back" >&2; queue "$d"; rc=1; continue
+  fi
+  # Never while someone plays (deck_busy: a game now, or one closed under 10 min ago): nothing is copied, the job stays
+  # queued and duo-catch-up retries every 2 min (2026-12-01: before, only the Steam shortcut step waited, so a queued
+  # install could land mid-game and hot-reload / stutter it).
+  b=$(bash "$GAMECHECK" --busy-on "$d"); brc=$?
+  if [ $brc -ne 1 ]; then
+    if [ $brc -eq 0 ]; then echo "$d: someone is playing ($(head -1 <<<"$b" | cut -c1-100)): nothing copied, queued" >&2
+    else echo "$d: could not ask whether a game is running: nothing copied, queued" >&2; fi
+    queue "$d"; rc=1; continue
   fi
   free=$(ssh -o BatchMode=yes "$d" 'df -Pk ~ | awk "NR==2{print \$4}"')
   if [ -n "$free" ] && [ "$free" -lt 409600 ]; then echo "⚠ $d: disk nearly full: queued" >&2; queue "$d"; rc=1; continue; fi

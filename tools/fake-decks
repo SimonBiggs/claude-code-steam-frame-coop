@@ -1,0 +1,23 @@
+#!/bin/bash
+# fake-decks DIR: test harness for tools that copy to / run on Steam Decks, without any real Deck.
+# Makes DIR/bin/ssh and DIR/bin/rsync. With DIR/bin first on PATH, FAKE_DECKS=DIR/decks.d and FAKE_PATH=<the real PATH>:
+#   ssh [opts] HOST CMD...  runs CMD with bash in DIR/decks.d/HOST, HOME = that folder, and deck_busy
+#                           (deck-game-check) answering from DIR/decks.d/HOST.busy (missing/empty = nobody playing);
+#                           a HOST without a folder is offline (exit 255)
+#   rsync ... HOST:path     copies to/from DIR/decks.d/HOST/path
+# Used by game-deploy-deck --selftest and duo-deploy-deck --selftest (busy Deck: nothing copied, job kept; idle: copied).
+set -eu
+D=${1:?usage: fake-decks DIR}; mkdir -p "$D/bin" "$D/decks.d"
+cat > "$D/bin/ssh" <<'FAKE'
+#!/bin/bash
+while [ $# -gt 0 ]; do case $1 in -o|-p|-i|-l|-F) shift 2 ;; -*) shift ;; *) break ;; esac; done
+h=$1; shift; [ -d "$FAKE_DECKS/$h" ] || exit 255
+[ $# -gt 0 ] || exit 0
+cd "$FAKE_DECKS/$h" && HOME="$FAKE_DECKS/$h" DECK_BUSY_FAKE="$FAKE_DECKS/$h.busy" PATH="$FAKE_PATH" exec bash -c "$*"
+FAKE
+cat > "$D/bin/rsync" <<'FAKE'
+#!/bin/bash
+a=(); for x in "$@"; do h=${x%%:*}; if [ "$h" != "$x" ] && [ -d "$FAKE_DECKS/$h" ]; then x="$FAKE_DECKS/$h/${x#*:}"; fi; a+=("$x"); done
+exec /usr/bin/rsync "${a[@]}"
+FAKE
+chmod +x "$D/bin/ssh" "$D/bin/rsync"

@@ -108,10 +108,13 @@ list_snapshots() {
 
 # put_back MACHINE FROM DEST ASIDE_DIR: copy FROM (a snapshot file or folder, local) to DEST on MACHINE, writable.
 # Whatever is at DEST first moves to ~/ASIDE_DIR/<name>-<ts> on the machine (ASIDE_DIR relative to that machine's
-# home, e.g. .cache/retroarch-restore-aside) - never deleted. The caller has already
-# checked the game is not running and taken a fresh snapshot.
+# home, e.g. .cache/retroarch-restore-aside) - never deleted. The caller has already checked the game is not running
+# and taken a fresh snapshot; put_back itself refuses while anyone plays anything there (deck_busy).
 put_back() {
-  local m="$1" from="$2" dest="$3" aside="$4" ts; ts=$(date +%F_%H%M%S)
+  local m="$1" from="$2" dest="$3" aside="$4" ts b brc; ts=$(date +%F_%H%M%S)
+  # never while someone plays on that machine, whatever game (deck_busy: a game now or closed < 10 min ago; 2026-12-01)
+  if [ "$m" = tv ]; then b=$(bash "$GAMECHECK" --busy); brc=$?; [ $brc = 0 ] || brc=1; else b=$(bash "$GAMECHECK" --busy-on "$m"); brc=$?; fi
+  [ $brc = 1 ] || { echo "$m: $([ $brc = 0 ] && echo "someone is playing ($(head -1 <<<"$b" | cut -c1-100))" || echo "can't tell whether a game runs") - not restoring now, run it again when they stop"; return 1; }
   on "$m" "$dest" "$aside" "$ts" <<'EOF' || { echo "could not move the current copy aside"; return 1; }
 [ -e "$1" ] || { mkdir -p "$(dirname "$1")"; exit 0; }
 a="$HOME/$2"; mkdir -p "$a" && mv "$1" "$a/$(basename "$1")-$3" && echo "old copy kept at ~/$2/$(basename "$1")-$3"

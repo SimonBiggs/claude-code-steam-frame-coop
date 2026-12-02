@@ -1,4 +1,5 @@
 #!/bin/bash
+# deck-busy-exempt: changes Decks only through stardew-smapi-deck, which asks deck_busy first
 # stardew-mod-sync [mod-folder...]: ship Stardew mod updates from the Windows laptop to every device.
 # The laptop scp's mod folders into ~/incoming/stardew-from-laptop/ and that's all: stardew-mod-sync.path (systemd
 # user unit) sees it and stardew-mod-sync-auto runs this once the folder has been unchanged for 20 s

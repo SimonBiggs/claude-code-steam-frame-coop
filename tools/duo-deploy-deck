@@ -4,10 +4,37 @@
 # Deck = pair it (devkit), add an ssh alias, add a line there. Run by every duo-deploy; offline Decks are skipped.
 # Which Decks: deck-targets (some aliases = those now and every other Deck marked pending for duo-catch-up, since
 # they all share one deck build; --only = exactly those: duo-catch-up and deck-pair use it).
+# duo-deploy-deck --selftest: busy / idle / arcade-running fake Decks (tools/fake-decks).
+# Never while someone plays ANOTHER game there (deck_busy: a game now or closed < 10 min ago): the Deck stays marked and
+# duo-catch-up retries every 2 min. The arcade itself running is the exception (Simon's always-deploy rule: the arcade
+# takes the new code live and switches at its next safe point), told apart by the game's working dir ~/DuoArena.
+if [ "${1:-}" = --selftest ]; then
+  # fake Decks (tools/fake-decks): busy-deck plays Sable -> not updated, stays marked; idle-deck -> updated, unmarked;
+  # arc-deck plays the arcade itself (a process whose cwd is its ~/DuoArena) -> updated live (always-deploy).
+  t=$(mktemp -d); sp=; trap 'kill $sp 2>/dev/null; rm -rf "$t"' EXIT; ok=1
+  "$(dirname "$(realpath "$0")")/fake-decks" "$t" || { echo "FAIL: fake-decks missing (tools/fake-decks)"; exit 1; }
+  F=$t/decks.d H=$t/home; mkdir -p "$H" "$t/build/game"; echo v2 > "$t/build/game/version.txt"
+  for dk in busy-deck idle-deck arc-deck; do mkdir -p "$F/$dk/DuoArena"; done
+  printf 'busy-deck\nidle-deck\narc-deck\n' > "$t/decks"; echo '4242 Sable.exe' > "$F/busy-deck.busy"
+  (cd "$F/arc-deck/DuoArena" && exec sleep 60) & sp=$!; sleep 0.2
+  echo "$sp ./godot --path ./game --fullscreen" > "$F/arc-deck.busy"
+  run() { env HOME="$H" PATH="$t/bin:$PATH" FAKE_PATH="$PATH" FAKE_DECKS="$F" DECKS_FILE="$t/decks" DUO_DECK_BUILD="$t/build" DECK_HOME="$F/arc-deck" "$0" "$@"; }
+  out=$(run 2>&1)
+  [ ! -e "$F/busy-deck/DuoArena/game/version.txt" ] || { echo "FAIL: arcade copied onto a Deck where someone plays another game"; ok=0; }
+  [ -e "$H/.cache/duo-deploy-pending/busy-deck" ] || { echo "FAIL: busy Deck not left marked for duo-catch-up: $out"; ok=0; }
+  [ -e "$F/idle-deck/DuoArena/game/version.txt" ] && [ ! -e "$H/.cache/duo-deploy-pending/idle-deck" ] || { echo "FAIL: idle Deck not updated: $out"; ok=0; }
+  [ -e "$F/arc-deck/DuoArena/game/version.txt" ] || { echo "FAIL: Deck playing the arcade itself not updated live: $out"; ok=0; }
+  rm "$F/busy-deck.busy"; out=$(run --only busy-deck 2>&1)   # = duo-catch-up's retry once nobody plays
+  [ -e "$F/busy-deck/DuoArena/game/version.txt" ] && [ ! -e "$H/.cache/duo-deploy-pending/busy-deck" ] || { echo "FAIL: catch-up retry did not update the now idle Deck: $out"; ok=0; }
+  [ $ok = 1 ] && echo "selftest ok" && exit 0; exit 1
+fi
 TARGETS=$(dirname "$(realpath "$0")")/deck-targets
+GAMECHECK=$(dirname "$(realpath "$0")")/deck-game-check
+[ -r "$GAMECHECK" ] || { echo "⚠⚠ $0: $GAMECHECK missing - can't tell if a game is running; not deploying" >&2; exit 1; }
 [ -x "$TARGETS" ] || { echo "⚠⚠ $0: $TARGETS missing - can't tell which Decks to deploy to; not deploying" >&2; exit 1; }
-B=~/GodotProjects/duo-arena-deck-build
-rsync -a --delete --exclude .dev --exclude .claude ~/GodotProjects/duo-arena-frame-build/game/ "$B/game/"
+B=${DUO_DECK_BUILD:-~/GodotProjects/duo-arena-deck-build}
+DECK_HOME=${DECK_HOME:-/home/deck}   # the Decks' home (same user as here)
+[ -z "${DUO_DECK_BUILD:-}" ] && rsync -a --delete --exclude .dev --exclude .claude ~/GodotProjects/duo-arena-frame-build/game/ "$B/game/"
 plan=$("$TARGETS" "$@")
 mapfile -t decks < <(sed -n 's/^now //p' <<<"$plan")
 for d in $(sed -n 's/^queue //p' <<<"$plan"); do   # not named: marked, so duo-catch-up brings it up to this build
@@ -18,6 +45,11 @@ rc=0
 for d in "${decks[@]}"; do
   if ! ssh -o ConnectTimeout=4 -o BatchMode=yes "$d" true 2>/dev/null; then echo "$d offline: duo-catch-up deploys it when it's back" >&2; mkdir -p ~/.cache/duo-deploy-pending; [ -e ~/.cache/duo-deploy-pending/"$d" ] || touch ~/.cache/duo-deploy-pending/"$d"; rc=1; continue; fi
   mkdir -p ~/.cache/duo-deploy-pending; [ -e ~/.cache/duo-deploy-pending/"$d" ] || touch ~/.cache/duo-deploy-pending/"$d"  # cleared only by a full success
+  b=$(bash "$GAMECHECK" --busy-on "$d"); brc=$?
+  if [ $brc -eq 2 ]; then echo "$d: could not ask whether a game is running: not updated, duo-catch-up retries" >&2; rc=1; continue; fi
+  if [ $brc -eq 0 ] && ! grep -qx "cwd=$DECK_HOME/DuoArena" <<<"$b"; then
+    echo "$d: someone is playing ($(head -1 <<<"$b" | cut -c1-100)): not updated, duo-catch-up retries" >&2; rc=1; continue
+  fi
   # A full disk would leave a half-updated copy (some files new, some old): need room for a whole new copy first.
   need=$(( $(du -sk "$B" | cut -f1) + 102400 )); free=$(ssh -o BatchMode=yes "$d" 'df -Pk ~ | awk "NR==2{print \$4}"' 2>/dev/null)
   if [ -n "$free" ] && [ "$free" -lt "$need" ]; then echo "⚠ $d: disk full ($((free / 1024)) MB free, needs $((need / 1024)) MB): not updated, duo-catch-up retries" >&2; rc=1; continue; fi

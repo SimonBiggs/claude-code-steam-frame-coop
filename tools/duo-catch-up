@@ -14,10 +14,29 @@ done
 # the fixed 120 s killed every try for weeks and nothing said so, 2026-11-28). Each try's output and exit code go to
 # ~/.cache/duo-pending-status/<job>.log / .status, and a time-out is logged loudly: dev.debt reports it (kind
 # job-timeout) instead of calling the device "offline".
+# A job for a Deck (<deck alias>-*.sh) only runs while nobody plays there (deck_busy via deck-game-check --busy-on,
+# asked once per Deck per run): never mid-game, whatever the job does (2026-12-01: game-deploy-deck jobs copied games
+# onto Decks mid-game). Unreachable Deck: not run either (it would only fail). A job that cannot disturb anyone
+# (read-only, e.g. deck-addr --learn) says so on a line "# deck-busy: ok (why)" and runs anyway.
 st=~/.cache/duo-pending-status; mkdir -p "$st"
+GC=$(dirname "$(realpath "$0")")/deck-game-check
+mapfile -t jdecks < <(grep -v '^\s*#' "${DECKS_FILE:-$HOME/.config/duo-arena/decks}" 2>/dev/null | grep . | awk '{print length, $0}' | sort -rn | cut -d' ' -f2-)
+declare -A dbusy
 for s in ~/.cache/duo-pending-cmds/*.sh; do
   [ -e "$s" ] || continue
   n=$(basename "$s")
+  dk=; for a in "${jdecks[@]}"; do case "$n" in "$a"-*) dk=$a; break ;; esac; done
+  if [ -n "$dk" ] && ! grep -q '^# deck-busy: ok' "$s"; then
+    if [ -z "${dbusy[$dk]+x}" ]; then
+      if [ -r "$GC" ]; then b=$(bash "$GC" --busy-on "$dk"); dbusy[$dk]="$?:$(head -1 <<<"$b")"
+      else dbusy[$dk]="3:deck-game-check missing"; echo "⚠⚠ duo-catch-up: $GC missing: Deck jobs wait (can't tell if a game runs)"; fi
+    fi
+    case "${dbusy[$dk]}" in
+      1:*) ;;
+      0:*) echo "rc=busy at=$(date +%FT%T) ${dbusy[$dk]#0:}" >"$st/$n.status"; continue ;;   # someone is playing: next run
+      *) echo "rc=1 at=$(date +%FT%T) not run: $dk unreachable (${dbusy[$dk]})" >"$st/$n.status"; continue ;;
+    esac
+  fi
   t=$(sed -n 's/^# catch-up-timeout: *\([0-9][0-9]*\).*/\1/p' "$s" | head -1); t=${t:-120}
   timeout "$t" bash "$s" >"$st/$n.log" 2>&1; rc=$?
   if [ $rc -eq 0 ]; then rm -f "$s" "$st/$n".*; echo "ran: $n"

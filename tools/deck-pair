@@ -31,6 +31,12 @@ while read -r host ip port <&3; do
   if ! grep -qx "$alias" "$LIST"; then
     echo "$alias" >> "$LIST"; echo "added $alias to the deploy list"
   fi
+  # Everything below copies to / changes the Deck: never while someone plays there (deck_busy), run deck-pair again later
+  b=$(bash "$(dirname "$(realpath "$0")")/deck-game-check" --busy-on "$alias" </dev/null); brc=$?
+  if [ $brc -ne 1 ]; then
+    echo "$alias: $([ $brc = 0 ] && echo "someone is playing ($(head -1 <<<"$b" | cut -c1-80))" || echo "can't tell whether a game runs"): arcade / recorder / Steam shortcut not touched, run deck-pair again later"
+    continue
+  fi
   # Installed (also when an earlier run was cut off between pairing and deploying).
   ssh -o BatchMode=yes "$alias" 'test -d ~/DuoArena/game' 2>/dev/null || duo-deploy-deck --only "$alias"
   # Its own screen recorder, installed but OFF: 5 s gamescopectl screenshots made gamescope glitch/crash on the TV

@@ -4,6 +4,8 @@
 #
 #   deck-game-check            check this machine (exit 0 = a game, 1 = none)
 #   deck-game-check --filter   classify "PID ARGS" lines from stdin (ps -eo pid=,args= format; tests use it)
+#   deck-game-check --busy-on HOST   (Steam Machine side) ask HOST's deck_busy over ssh: exit 0 busy, 1 idle, 2 unknown
+#   deck-game-check --guard    every Deck-changing tool next to this file asks deck_busy first (dev.debt runs it)
 #   deck-game-check --busy     someone is playing: a game now, or one closed under DECK_BUSY_GRACE_S (600 s) ago
 #                              ("just-closed EPOCH NAME"): use deck_busy before anything that would disturb them
 #   tests: family-link autofix-test (fixture ps lines: sandboxes, idle SteamVR, test Godots, real games)
@@ -141,6 +143,8 @@ deck_app_name() {   # Steam app id -> its name from appmanifest_ID.acf ("Steam a
 }
 
 deck_busy() {
+  # tests only: DECK_BUSY_FAKE=FILE answers with that file's contents (empty or missing = idle)
+  if [ -n "${DECK_BUSY_FAKE:-}" ]; then cat "$DECK_BUSY_FAKE" 2>/dev/null; return; fi
   local g now grace=$DECK_BUSY_GRACE_S st=${DECK_GAME_STATE:-$HOME/.cache/deck-game-check} r ts id stamp
   now=${DECK_GAME_NOW:-$(date +%s)}
   g=$(deck_game)
@@ -162,8 +166,47 @@ deck_busy() {
   fi
 }
 
+# deck_busy_on HOST (on the Steam Machine): ask HOST's deck_busy over ssh (this file on stdin, never in the command
+# line). Prints the busy line, then "cwd=DIR" of a running game's process. Exit 0 = busy, 1 = idle, 2 = could not
+# check (offline / ssh broke: callers treat it as "not now"). The one caller-side check for every tool that copies
+# files to a Deck or changes it (game-deploy-deck, duo-deploy-deck, duo-catch-up jobs, family-games-sync, deck-pair,
+# stardew-smapi-deck, save restores via save-backup-lib.sh put_back); `deck-game-check --guard` checks they use it.
+deck_busy_on() {
+  local out b self=${DECK_GAME_CHECK_FILE:-${BASH_SOURCE[0]}}
+  out=$({ cat "$self"; cat <<'EOS'
+b=$(deck_busy | head -1); echo "BUSY=$b"
+case "$b" in ""|just-closed*) ;; *) echo "CWD=$(readlink "/proc/${b%% *}/cwd" 2>/dev/null)" ;; esac
+echo END
+EOS
+  } | ssh -o BatchMode=yes -o ConnectTimeout=6 "$1" bash -s 2>/dev/null)
+  case "$out" in *END*) ;; *) return 2 ;; esac
+  b=$(sed -n 's/^BUSY=//p' <<< "$out")
+  [ -n "$b" ] || return 1
+  printf '%s\ncwd=%s\n' "$b" "$(sed -n 's/^CWD=//p' <<< "$out")"
+  return 0
+}
+
+# --guard: every tool in this folder that changes a Deck asks deck_busy first. A "Deck-changing tool" = one that
+# names the Deck list / deck-targets / duo-pending-cmds and copies (rsync/scp) or runs commands (ssh) there. It must
+# use deck_busy / --busy-on / game_running( (family-link), or say why not on a line "# deck-busy-exempt: WHY".
+deck_guard() {
+  local dir=${1:-$(dirname "$(realpath "${BASH_SOURCE[0]}")")} f bad=0
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.md|*.uid|*.gd|*.html|*.pyc) continue ;; esac
+    grep -qE 'duo-arena/decks|deck-targets|duo-pending-cmds|DECKS_FILE' "$f" 2>/dev/null || continue
+    grep -qE '\b(rsync|scp|ssh)\b' "$f" || continue
+    grep -qE 'deck_busy|--busy-on|game_running\(|deck-busy-exempt:' "$f" && continue
+    echo "FAIL: $(basename "$f") changes Decks but never asks deck_busy (use deck-game-check --busy-on HOST, or add '# deck-busy-exempt: why')"
+    bad=1
+  done
+  return $bad
+}
+
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
   case "${1:-}" in
+    --busy-on) deck_busy_on "${2:?usage: deck-game-check --busy-on HOST}"; exit $? ;;
+    --guard) deck_guard "${2:-}" && echo "guard ok"; exit $? ;;
     --filter) g=$(deck_game_filter) ;;
     --busy) g=$(deck_busy) ;;
     *) g=$(deck_game) ;;

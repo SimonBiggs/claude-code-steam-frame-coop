@@ -98,6 +98,13 @@ if [ -z "$CHECK" ]; then
   flock -n 9 || { echo "$D: another stardew-smapi-deck run is in progress - will retry"; exit 1; }
 fi
 "${SSH[@]}" "$D" true 2>/dev/null || { echo "$D offline"; [ -n "$CHECK" ] && echo "RESULT offline"; exit 1; }
+# never while someone plays on the Deck, any game (deck_busy: a game now or closed < 10 min ago; 2026-12-01: before,
+# only a running Stardew held off the SMAPI/mod copies): exit 1, the duo-catch-up job retries. --check only reads.
+if [ -z "$CHECK" ] && [ "$D" != tv ]; then
+  b=$(bash "$(dirname "$(realpath "$0")")/deck-game-check" --busy-on "$D"); brc=$?
+  [ $brc = 0 ] && { echo "$D: someone is playing ($(head -1 <<<"$b" | cut -c1-100)) - will retry later"; exit 1; }
+  [ $brc = 1 ] || { echo "$D: could not ask whether a game is running - will retry later"; exit 1; }
+fi
 
 # 1-3: find the game, free space, running check, current state
 LOCAL_DLL=$(md5sum "$LG/StardewModdingAPI.dll" | cut -d' ' -f1)

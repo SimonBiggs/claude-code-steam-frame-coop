@@ -302,7 +302,7 @@ case "$1" in
   echo broken > "$L/Saves/Slot_1.save"; head -c 999 /dev/urandom > "$CL/ac/WinAppDataLocalLow/Stray Fawn Studio/Dungeon Clawler/Saves/Slot_1.save"
   printf 'dungeon-clawler.native\t%s\t\ndungeon-clawler.cloud-42\t%s\t\nRUNNING=0\n' "$L" "$CL" > "$T/probe"
   GSB_FAKE_PROBE="$T/probe" BK="$T/bk2" backup_machine tv >/dev/null
-  E="HOME=$T GSB_FAKE_PROBE=$T/probe GAME_BK=$T/bk2 LOG=$T/log"
+  E="HOME=$T GSB_FAKE_PROBE=$T/probe GAME_BK=$T/bk2 LOG=$T/log DECK_BUSY_FAKE=$T/nobody-playing"
   ok "ambiguous PATH -> asks for LOC" '! env $E "$0" restore tv dungeon-clawler Slot_1.save >/dev/null 2>&1'
   env $E "$0" restore tv dungeon-clawler Slot_1.save latest dungeon-clawler.cloud-42 >"$T/r.out" 2>&1
   ok "restore cloud ac/ copy -> live folder" 'cmp -s "$L/Saves/Slot_1.save" "$CL/ac/WinAppDataLocalLow/Stray Fawn Studio/Dungeon Clawler/Saves/Slot_1.save" && [ -w "$L/Saves/Slot_1.save" ]'
@@ -311,6 +311,9 @@ case "$1" in
   ok "cloud folder untouched" '[ $(find "$CL" -type f | wc -l) = 1 ]'
   printf 'dungeon-clawler.native\t%s\t\nRUNNING\tdungeon-clawler\nRUNNING=0\n' "$L" > "$T/probe"
   ok "restore refuses while that game runs" '! env $E "$0" restore tv dungeon-clawler Saves/Slot_1.save latest dungeon-clawler.native >/dev/null 2>&1'
+  # someone plays ANOTHER game there (deck_busy, put_back in save-backup-lib.sh): nothing is written either
+  printf 'dungeon-clawler.native\t%s\t\nRUNNING=0\n' "$L" > "$T/probe"; echo '777 Sable.exe' > "$T/someone-plays"; before=$(md5sum < "$L/Saves/Slot_1.save")
+  ok "restore refuses while anyone plays anything there" '! env $E DECK_BUSY_FAKE=$T/someone-plays "$0" restore tv dungeon-clawler Saves/Slot_1.save latest dungeon-clawler.native >/dev/null 2>&1 && [ "$(md5sum < "$L/Saves/Slot_1.save")" = "$before" ]'
   # play-record coverage: a most-played game without a row is flagged; known rows / tools / non-Steam are not
   P="$T/pr"; mkdir -p "$P"
   printf '{"measured_30d":{"all":[["Sable",9],["Brand New Game",8],["Stardew Valley",7],["App 1207852026638106624",5]]},"people":{"X":{"top30":[["Mystery Game",3]]}}}' > "$P/summary.json"

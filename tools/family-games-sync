@@ -51,7 +51,7 @@ SL=~/.local/bin/steam-library
 machines=("$@"); [ ${#machines[@]} -eq 0 ] && { machines=(local); mapfile -t -O 1 machines < <(grep -v '^\s*#' ~/.config/duo-arena/decks 2>/dev/null | grep .); }
 slug() { echo "$1" | tr -cd '[:alnum:]'; }
 ST=~/.cache/family-games-sync/state; mkdir -p "$ST"
-GC=~/.local/bin/deck-game-check
+GC=$(dirname "$(realpath "$0")")/deck-game-check
 
 # --- 1 + 2 on the TV ---
 mkdir -p ~/.local/share/game-art
@@ -84,12 +84,13 @@ for m in "${machines[@]}"; do
   if [ "$m" = local ]; then r() { bash -c "$1"; }; busy() { "$GC" --busy; }
   else
     ssh -o ConnectTimeout=4 -o BatchMode=yes "$m" true 2>/dev/null || { echo "$m: offline, next time"; continue; }
+    # nothing is copied or changed on a Deck while someone plays there (deck_busy; 2026-12-01: the art + steam-library
+    # copies and the library sync used to run mid-game): the next run (15 min) tries again
+    g=$(bash "$GC" --busy-on "$m"); grc=$?
+    [ $grc = 0 ] && { echo "$m: someone is playing ($(head -1 <<<"$g" | cut -c1-100)): nothing touched, next time"; continue; }
+    [ $grc = 1 ] || { echo "$m: could not ask whether a game is running: nothing touched, next time"; continue; }
     r() { ssh -o BatchMode=yes "$m" "$1"; }
-    busy() { ssh -o BatchMode=yes "$m" bash -s <<BUSY
-$(cat "$GC")
-g=\$(deck_busy); [ -n "\$g" ] && printf '%s\n' "\$g"; exit 0
-BUSY
-    }
+    busy() { bash "$GC" --busy-on "$m" | head -1; }
     rsync -a "$SL" "$m:.local/bin/steam-library" 2>/dev/null || { ssh -o BatchMode=yes "$m" 'mkdir -p ~/.local/bin'; rsync -a "$SL" "$m:.local/bin/steam-library"; }
     rsync -a ~/.local/share/game-art/ "$m:.local/share/game-art/" 2>/dev/null || { ssh -o BatchMode=yes "$m" 'mkdir -p ~/.local/share/game-art'; rsync -a ~/.local/share/game-art/ "$m:.local/share/game-art/"; }
   fi

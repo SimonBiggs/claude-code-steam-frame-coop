@@ -150,7 +150,7 @@ case "$1" in
   head -c 8192 /dev/urandom > "$C/GameInstall/saves/mGBA/Zelda.srm"
   printf 'steam-saves\t%s\ncloud-123\t%s\nRUNNING=0\n' "$L" "$C" > "$T/probe"
   RSB_FAKE_PROBE="$T/probe" BK="$T/bk2" backup_machine tv >/dev/null
-  E="HOME=$T RSB_FAKE_PROBE=$T/probe RETROARCH_BK=$T/bk2 LOG=$T/log"
+  E="HOME=$T RSB_FAKE_PROBE=$T/probe RETROARCH_BK=$T/bk2 LOG=$T/log DECK_BUSY_FAKE=$T/nobody-playing"
   ok "ambiguous FILE -> asks for LOC" '! env $E "$0" restore tv Zelda.srm >/dev/null 2>&1'
   env $E "$0" restore tv "Zelda.srm" latest cloud-123 >"$T/r.out" 2>&1
   ok "restore from cloud copy -> live saves folder" 'cmp -s "$L/mGBA/Zelda.srm" "$C/GameInstall/saves/mGBA/Zelda.srm" && [ -w "$L/mGBA/Zelda.srm" ]'

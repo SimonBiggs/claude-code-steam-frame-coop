@@ -1,4 +1,5 @@
 #!/bin/bash
+# deck-busy-exempt: reads saves only; restore writes through put_back (save-backup-lib.sh), which asks deck_busy
 # stardew-save-backup: rolling backups of every machine's Stardew Valley saves, kept on the Steam Machine.
 #
 #   stardew-save-backup [--if-due MIN] [MACHINE...]   snapshot (default: tv + every Deck in ~/.config/duo-arena/decks)
@@ -91,11 +92,11 @@ case "$1" in
   ok "restored copy is writable and equal" '[ -w "$D/Farm_1/Farm_1" ] && cmp -s "$D/Farm_1/SaveGameInfo" "$L/Farm_1/SaveGameInfo"'
   # the real restore path against a fake machine (probe -> a temp Saves folder; HOME -> temp for the aside folder)
   R="$T/saves"; mkdir -p "$R/Farm_1"; printf '<SaveGame>broken' > "$R/Farm_1/Farm_1"; printf 'native\t%s\nRUNNING=0\n' "$R" > "$T/probe"
-  out=$(HOME="$T" SSB_FAKE_PROBE="$T/probe" STARDEW_BK="$T/bk" LOG="$T/log" "$0" restore tv Farm_1 latest native 2>&1)
+  out=$(DECK_BUSY_FAKE="$T/nobody-playing" HOME="$T" SSB_FAKE_PROBE="$T/probe" STARDEW_BK="$T/bk" LOG="$T/log" "$0" restore tv Farm_1 latest native 2>&1)
   ok "restore puts the snapshot's farm back" 'cmp -s "$R/Farm_1/Farm_1" "$T/bk/tv/native/latest/Farm_1/Farm_1" && [ -w "$R/Farm_1/Farm_1" ]'
   ok "restore keeps the replaced farm aside" 'grep -q broken "$T"/.cache/stardew-restore-aside/Farm_1-*/Farm_1'
   printf 'native\t%s\nRUNNING=1\n' "$R" > "$T/probe"
-  ok "restore refuses while Stardew runs" '! HOME="$T" SSB_FAKE_PROBE="$T/probe" STARDEW_BK="$T/bk" "$0" restore tv Farm_1 >/dev/null 2>&1'
+  ok "restore refuses while Stardew runs" '! DECK_BUSY_FAKE="$T/nobody-playing" HOME="$T" SSB_FAKE_PROBE="$T/probe" STARDEW_BK="$T/bk" "$0" restore tv Farm_1 >/dev/null 2>&1'
   mkdir -p "$T/e/Empty_1"; ok "an empty farm folder is not reported" '[ -z "$(save_health "$T/e")" ]'
   ok "probe lists the fixture-free machine's Saves format" 'probe tv | grep -q "^RUNNING=[01]$"'
   [ $fail = 0 ] && echo "stardew-save-backup self-test: PASS" || echo "stardew-save-backup self-test: FAIL"

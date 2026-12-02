@@ -1,3 +1,4 @@
+# deck-busy-exempt: read-only (reads journals / logs on the Decks, changes nothing there)
 """game-crash-check: crashes, out-of-memory kills and failed launches of the family's games, per machine (2026-11-30).
 
 Run: tools/game-crash-check [--collect] [--if-due MIN] [--report] [--debt] [--ack KEY|all] [--self-test]   (python3 -I)

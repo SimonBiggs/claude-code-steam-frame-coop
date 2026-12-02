@@ -1,4 +1,5 @@
 // dev.ts: Claude's dev-loop helpers, preloaded in brepl as `dev` (Simon, 2026-10-24: "pull in a bunch of
+// deck-busy-exempt: changes Decks only through duo-deploy-deck / game-deploy-deck, which ask deck_busy first
 // dev loop tooling into your brepl"). Everything returns data (or image paths, which the brepl MCP tool
 // shows as pictures). dev.help() lists it all.
 import { $ } from "bun";
@@ -353,6 +354,9 @@ async function debtScan() {
   { const r = await sh(`timeout 30 ${BIN}/deck-addr --self-test 2>&1`); if (r.code !== 0) issues.push({ kind: "family-autofix", what: `deck-addr --self-test: ${r.out.trim().split("\n").slice(0, 2).join("; ")}`, fix: "fix the drift rules in ~/.local/bin/deck-addr (tools/deck-addr)" }); }
   { const r = await sh(`timeout 30 ${BIN}/family-link autofix-test 2>&1`); if (r.code !== 0) issues.push({ kind: "family-autofix", what: `family-link autofix-test: ${r.out.trim().split("\n").pop()}`, fix: "fix AutoFix / drifts / GAME_CHECK in ~/.local/bin/family-link (tools/family-link)" }); }
   // which Decks a deploy reaches (deck-targets): naming some Decks must queue the rest (2026-11-30, Sheepdog Scramble)
+  // Never mid-game (2026-12-01): every tool that copies to / changes a Deck asks deck_busy first (deck-game-check
+  // --guard reads the tools), and the deploy tools prove it on fake Decks (busy: nothing copied, job kept; idle: copied).
+  { const r = await sh(`timeout 30 ${BIN}/deck-game-check --guard ${LIVE}/tools 2>&1; timeout 60 ${BIN}/game-deploy-deck --selftest 2>&1; timeout 60 ${BIN}/duo-deploy-deck --selftest 2>&1`); const bad = r.out.split("\n").filter((l) => l.startsWith("FAIL")); if (bad.length || (r.out.match(/selftest ok|guard ok/g) ?? []).length < 3) issues.push({ kind: "deck-busy", what: `a Deck-changing tool skips the "is someone playing?" check: ${bad.join("; ") || r.out.trim().split("\n").pop()}`, fix: "ask deck-game-check --busy-on HOST (exit 0 busy -> queue + retry) before copying; read-only tools say '# deck-busy-exempt: why'; install the tools to ~/.local/bin" }); }
   { const r = await sh(`timeout 30 ${BIN}/deck-targets --selftest 2>&1`); if (r.code !== 0) issues.push({ kind: "deck-targets", what: `deck-targets --selftest: ${r.out.trim().split("\n").filter((l) => l.startsWith("FAIL")).join("; ") || r.out.trim().split("\n").pop()}`, fix: "fix ~/.local/bin/deck-targets (tools/deck-targets) or the deploy script it names" }); }
   // Stardew (2026-11-30): rolling save backups of every machine + SMAPI/mod/launch-option health (both run hourly from duo-catch-up).
   { const r = await sh(`timeout 60 ${BIN}/stardew-save-backup --self-test 2>&1`); if (r.code !== 0) issues.push({ kind: "stardew-backup", what: `stardew-save-backup --self-test: ${r.out.trim().split("\n").filter(l => l.startsWith("FAIL")).join("; ") || r.out.trim().split("\n").pop()}`, fix: "fix ~/.local/bin/stardew-save-backup (tools/stardew-save-backup)" }); }
