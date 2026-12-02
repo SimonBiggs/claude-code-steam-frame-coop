@@ -64,7 +64,7 @@ while IFS=$'\t' read -r title proj; do
     if [ -x "$proj/launch.sh" ]; then start="exec \"$proj/launch.sh\" \"\$@\""
     else start="exec \"\$HOME/.local/bin/session-env\" \"\$HOME/.local/bin/godot\" --path \"$proj\" \"\$@\""; fi
     new=$(printf '#!/bin/bash\n# %s on the Steam Machine (family-games-sync): only starts the game on the live project folder.\n%s\n' "$title" "$start")
-    [ "$(cat "$G/run.sh" 2>/dev/null)" = "$new" ] || { echo "$new" > "$G/run.sh"; chmod +x "$G/run.sh"; }
+    [ "$(cat "$G/run.sh" 2>/dev/null)" = "$new" ] || { echo "$new" > "$G/run.sh.new"; chmod +x "$G/run.sh.new"; mv -f "$G/run.sh.new" "$G/run.sh"; }  # atomic: never rewrite a running script in place
     icon=applications-games; [ -f "$proj/art/icon.png" ] && icon=$proj/art/icon.png
     printf '[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nIcon=%s\nTerminal=false\nCategories=Game;\n' "$title" "$G/run.sh" "$icon" > "$G/$dsk"
   fi

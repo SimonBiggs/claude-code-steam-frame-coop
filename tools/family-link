@@ -75,7 +75,7 @@ def reachable(deck):
 
 
 def rsync(srcs, dest, extra=(), timeout=None):
-    r = subprocess.run(["rsync", "-tLz", "--partial", "--checksum", *extra, *srcs, dest], capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(["rsync", "-tLz", "--partial-dir=.rsync-partial", "--checksum", *extra, *srcs, dest], capture_output=True, text=True, timeout=timeout)
     if r.returncode:
         raise RuntimeError(f"rsync -> {dest}: {r.stderr.strip()[-300:]}")
     return r
@@ -143,7 +143,8 @@ def install(deck, now=False):
     say = lambda m: print(f"{deck}: {m}", flush=True)
     say(f"installing link kit ({time.strftime('%T')})")
     sh(deck, "mkdir -p ~/.local/bin ~/.local/share/brepl ~/.cache/brepl ~/.config/systemd/user ~/.local/state/family-link")
-    # bun (one ~90 MB binary; -z + --partial so a slow wifi copy resumes on the next try)
+    # bun (one ~90 MB binary; -z + --partial-dir so a slow wifi copy resumes on the next try; plain --partial would
+    # rename a half-copied bun over the working one when the copy breaks)
     r = sh(deck, "test -x ~/.local/bin/bun && ~/.local/bin/bun --version")
     mine = subprocess.run([f"{HOME}/.local/bin/bun", "--version"], capture_output=True, text=True).stdout.strip()
     if r.stdout.strip() != mine:
@@ -657,7 +658,7 @@ bad=""
 for f in $CHANGED; do cp "$ST/$f" "$f.flnew" && mv -f "$f.flnew" "$f" || bad="$bad $f"; done
 [ -x .local/bin/brepl ] || chmod +x .local/bin/brepl
 if [ -n "$bad" ]; then
-  for f in $CHANGED; do if [ -e "$BK/$f" ]; then cp -a "$BK/$f" "$f"; else rm -f "$f"; fi; done
+  for f in $CHANGED; do if [ -e "$BK/$f" ]; then cp -a "$BK/$f" "$f.flold" && mv -f "$f.flold" "$f"; else rm -f "$f"; fi; done
   echo "install failed:$bad (rolled back)"
 fi
 [ "$RESTART" = 1 ] && systemctl --user start brepl.service
@@ -665,7 +666,7 @@ fi
 '''
 
 PUSH_ROLLBACK = r'''cd ~ || exit 2
-for f in $CHANGED; do if [ -e "$BK/$f" ]; then cp -a "$BK/$f" "$f"; else rm -f "$f"; fi; done
+for f in $CHANGED; do if [ -e "$BK/$f" ]; then cp -a "$BK/$f" "$f.flold" && mv -f "$f.flold" "$f"; else rm -f "$f"; fi; done
 [ "${RESTART:-1}" = 0 ] || systemctl --user restart brepl.service
 '''
 

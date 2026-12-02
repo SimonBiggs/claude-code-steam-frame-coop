@@ -18,7 +18,7 @@ for P in "$@"; do
     cmp -s "$SRC" "$dst" && grep -q '^PlayReport="\*res://addons/play_report/play_report.gd"' "$pg" || { echo "$P: PlayReport missing or stale"; rc=1; }
     continue
   fi
-  if ! cmp -s "$SRC" "$dst"; then mkdir -p "$(dirname "$dst")"; cp "$SRC" "$dst"; echo "$P: play_report.gd updated"; fi
+  if ! cmp -s "$SRC" "$dst"; then mkdir -p "$(dirname "$dst")"; cp "$SRC" "$dst.new" && mv -f "$dst.new" "$dst"; echo "$P: play_report.gd updated"; fi
   if ! grep -q '^PlayReport=' "$pg"; then
     if grep -q '^\[autoload\]' "$pg"; then
       sed -i 's|^\[autoload\]$|[autoload]\n\nPlayReport="*res://addons/play_report/play_report.gd"|' "$pg"

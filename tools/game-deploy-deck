@@ -102,7 +102,8 @@ PY
     for dk in busy-deck idle-deck; do printf '#!/bin/bash\n' > "$F/$dk/DuoArena/godot"; chmod +x "$F/$dk/DuoArena/godot"; mkdir -p "$F/$dk/Games/TestHop"; touch "$F/$dk/Games/TestHop/.steam-shortcut-ok"; done
     printf 'busy-deck\nidle-deck\n' > "$t/decks"; echo '12345 ./godot --path ./game --fullscreen' > "$F/busy-deck.busy"
     printf '[application]\nconfig/name="Test Hop"\n' > "$t/proj/project.godot"; echo 'extends Node' > "$t/proj/main.gd"
-    : > "$H/.local/bin/session-env"; ln -s "$(realpath "$0")" "$H/.local/bin/game-deploy-deck"
+    : > "$H/.local/bin/session-env"; # atomic-ok: fake HOME in the selftest
+    ln -s "$(realpath "$0")" "$H/.local/bin/game-deploy-deck"
     "$(dirname "$(realpath "$0")")/fake-decks" "$t" || { echo "FAIL: fake-decks missing (tools/fake-decks)"; exit 1; }
     run() { env HOME="$H" PATH="$t/bin:$PATH" FAKE_PATH="$PATH" FAKE_DECKS="$F" DECKS_FILE="$t/decks" GDD_NESTED=1 "$@"; }
     out=$(run "$0" "$t/proj" "Test Hop" 2>&1); drc=$?
@@ -184,7 +185,7 @@ for d in "${decks[@]}"; do
   fi
   out=$({ cat "$GAMECHECK"; cat <<'EOF'
 SLUG=$1; TITLE=$2; DSK=$3; ART_PY=$4; G=~/Games/$SLUG
-cat > "$G/run.sh" <<RUN
+cat > "$G/run.sh.new" <<RUN
 #!/bin/bash
 # $TITLE launcher (game-deploy-deck): it only starts Godot; everything else is decided in the game's code.
 cd "\$(dirname "\$0")"
@@ -197,7 +198,7 @@ GODOT=./godot; [ -x ~/DuoArena/godot ] && [ ! -x ./godot ] && GODOT=~/DuoArena/g
 mkdir -p game/.dev; [ -f game/.dev/game.log ] && mv game/.dev/game.log game/.dev/game.log.1
 exec "\$GODOT" --path ./game --fullscreen "\$@" > game/.dev/game.log 2>&1
 RUN
-chmod +x "$G/run.sh"
+chmod +x "$G/run.sh.new" && mv -f "$G/run.sh.new" "$G/run.sh"  # atomic: never rewrite a running script in place
 ICON=applications-games; [ -f "$G/game/art/icon.png" ] && ICON=$G/game/art/icon.png
 printf '[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nIcon=%s\nTerminal=false\nCategories=Game;\n' \
   "$TITLE" "$G/run.sh" "$ICON" > "$G/$DSK"

@@ -33,7 +33,7 @@ if [ -n "$ahead" ]; then
   echo "$ahead" >&2; exit 1
 fi
 for d in core games arcade tests; do rsync -a --delete --exclude '*.uid' "$ST/$d/" "$LIVE/$d/"; done
-cp "$ST/arcade.tscn" "$LIVE/arcade.tscn"
+cp "$ST/arcade.tscn" "$LIVE/arcade.tscn.new" && mv -f "$LIVE/arcade.tscn.new" "$LIVE/arcade.tscn"  # atomic: the TV game hot-reloads it
 # LAN updates (docs/MULTI_MACHINE.md "Updates over the home network"): the boot guard + pinned root key travel with
 # deploys (addons/ is never part of a LAN update), then what's live is signed with this machine's root key, so every
 # machine it plays with picks it up over the home network (the Frame/Deck copies below carry the signed manifest too).

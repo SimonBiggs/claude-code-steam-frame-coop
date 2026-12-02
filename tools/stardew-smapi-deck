@@ -325,7 +325,7 @@ if [ "${FREE:-0}" -lt 400 ] || [ "${HFREE:-0}" -lt 400 ]; then say "too little s
 
 # 4: copy installer (resumable), run it non-interactively with this Deck's game path
 "${SSH[@]}" "$D" 'mkdir -p ~/Downloads/smapi-4.5.2' || exit 1
-rsync -a --partial -e "$RSH" "$SRC/" "$D:Downloads/smapi-4.5.2/" || { echo "$D: copy interrupted - will retry"; exit 1; }
+rsync -a --partial-dir=.rsync-partial -e "$RSH" "$SRC/" "$D:Downloads/smapi-4.5.2/" || { echo "$D: copy interrupted - will retry"; exit 1; }
 if [ "$(get DLL)" != "$LOCAL_DLL" ] || [ "$(get LAUNCHER)" != 1 ]; then
   "${SSH[@]}" "$D" "cd ~/Downloads/smapi-4.5.2/'SMAPI 4.5.2 installer' && ./internal/linux/SMAPI.Installer --install --game-path $(printf %q "$G") --no-prompt </dev/null" \
     > ~/.cache/stardew-smapi-"$D"-installer.log 2>&1 \

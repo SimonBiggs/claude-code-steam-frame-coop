@@ -319,6 +319,63 @@ export async function syncCallsInBrepl(): Promise<string[]> {
   return out;
 }
 
+// In-place installs (2026-12-02, two ants): a plain `cp` over ~/.local/bin/duo-catch-up while it ran made the running
+// bash (which reads its script as it goes) carry on in the middle of the new text. Every install of an executable /
+// script / module must copy beside it and rename (cp X D.new && mv -f D.new D; os.replace; rename()), or use rsync
+// (atomic per file) without --inplace and without plain --partial (an interrupted copy is renamed over the real
+// file: use --partial-dir). `install` is fine too (it unlinks first). A line that really is safe says "atomic-ok: why".
+// Targets: the install dirs, run.sh launchers, BepInEx, and installers' own dest/dst variables (installTools's
+// `cp ${JSON.stringify(src)} ${JSON.stringify(dest)}` was the original bug).
+const INPLACE_TARGET = /(\.local\/(bin|share\/(brepl|gdev))\/|\$\{?BIN\}?\/|\/run\.sh$|BepInEx\/|^\$\{?(JSON\.stringify\()?(dest|dst)\)?\}?$)/;
+const INPLACE_TEMP = /\.(new|tmp|installing|building|flnew|flold)$|mktemp|^\/tmp\//;
+/** Why this source line installs in place, or null. */
+export function inPlaceInstallLine(line: string): string | null {
+  const l = line.trim();
+  if (!l || /^(#|\/\/|\*)/.test(l) || /atomic-ok/.test(l)) return null;
+  if (/--inplace\b/.test(l)) return "rsync --inplace overwrites in place";  // atomic-ok: the guard itself
+  if (/\brsync\b/.test(l) && /--partial(?![-\w])/.test(l) || /["']--partial["']/.test(l)) return "rsync --partial renames an interrupted copy over the real file (use --partial-dir=.rsync-partial)";  // atomic-ok: the guard itself
+  const bad = (d: string) => { d = d.replace(/^["'(]+|["'\\)]+$/g, "").replace(/"/g, ""); return INPLACE_TARGET.test(d) && !INPLACE_TEMP.test(d) ? d : null; };
+  for (const m of l.matchAll(/(?<![\w.-])(cp|scp)\s+([^;&|`\n]+)/g)) {   // shell copies: the destination is the last word
+    const w = m[2].trim().split(/\s+/); const d = bad(w[w.length - 1]);
+    if (w.length >= 2 && d) return `${m[1]} writes ${d} in place`;
+  }
+  for (const m of l.matchAll(/(?:^|\s)>>?\s*([^\s;|&)<]+)/g)) { const d = bad(m[1]); if (d) return `a redirect writes ${d} in place`; }
+  for (const m of l.matchAll(/\b(copyFile|copyfile|copy2?|copy)\(([^()]*(\([^()]*\))?[^()]*)\)/g)) {   // js / python copies: last argument
+    const a = m[2].split(","); const d = bad(a[a.length - 1].trim());
+    if (a.length >= 2 && d) return `${m[1]}() writes ${d} in place`;
+  }
+  return null;
+}
+/** Self-test of inPlaceInstallLine on lines it must and must not flag. */
+export function inPlaceInstallSelfTest(): string[] {
+  const BAD = [
+    'cp tools/x ~/.local/bin/x', 'ssh d \'cp /tmp/a ~/.local/bin/a\'', 'cat foo > ~/.local/bin/foo', 'rsync -a --inplace a b',  // atomic-ok: fixture
+    'subprocess.run(["rsync", "-tLz", "--partial", src])', 'await copyFile(src, `${BIN}/gdev`)',  // atomic-ok: fixture
+    'shutil.copy2(src, HOME + "/.local/share/brepl/dev.ts")', 'cp "$G/a" "$H/.local/share/gdev/godot.ts" && echo ok',  // atomic-ok: fixture
+    'cat > "$G/run.sh" <<RUN', 'printf x > "$G/run.sh"; chmod +x "$G/run.sh"',  // atomic-ok: fixture
+    'await sh(`cp --preserve=mode ${JSON.stringify(src)} ${JSON.stringify(dest)}`)', 'cp "$SRC" "$dst"'];  // atomic-ok: fixture (the 2026-12-02 bug)
+  const GOOD = ['cp x ~/.local/bin/x.new && mv -f ~/.local/bin/x.new ~/.local/bin/x', 'install -m755 /tmp/a ~/.local/bin/', 'rsync -a x d:.local/bin/x',  // atomic-ok: fixture
+    'rsync -t --partial-dir=.rsync-partial a b', 'scp -q ~/.local/bin/a ~/.local/bin/b host:/tmp/', 'cmd 2>/dev/null', '# cp x ~/.local/bin/x',  // atomic-ok: fixture
+    'cat > "$G/run.sh.new" <<RUN', 'cp x ~/.local/bin/x  # atomic-ok: test fixture', 'shutil.copyfile(src, tmp)', 'grep -q x ~/.local/bin/duo-catch-up',  // atomic-ok: fixture
+    'Games = every ~/Games/<Slug>/run.sh with a .desktop'];  // atomic-ok: fixture
+  return [...BAD.filter(l => !inPlaceInstallLine(l)).map(l => `not flagged: ${l}`), ...GOOD.filter(l => inPlaceInstallLine(l)).map(l => `wrongly flagged: ${l} (${inPlaceInstallLine(l)})`)];
+}
+/** Every in-place install in the tool sources: duo-arena tools/ (and its git hooks), MinecraftKit/bin, WobblyMods/wl,
+ *  OuterWildsMods build scripts, CalcGames scripts. "file:line: why". */
+export async function inPlaceInstalls(): Promise<string[]> {
+  const files = [
+    ...(await sh(`git ls-files tools addons/gdev | grep -vE '\\.(gd|uid|png|json|md|html|service|timer|path)$'`, LIVE)).out.split("\n").filter(Boolean).map(f => join(LIVE, f)),
+    ...(await sh(`ls -d ${HOME}/MinecraftKit/bin/* ${HOME}/WobblyMods/wl ${HOME}/WobblyMods/*/build.sh ${HOME}/OuterWildsMods/*/*.py ${HOME}/OuterWildsMods/*/*.sh ${HOME}/CalcGames/*.sh ${HOME}/CalcGames/tools/* 2>/dev/null`)).out.split("\n").filter(Boolean),
+  ];
+  const out: string[] = [];
+  for (const f of files) {
+    const txt = await readFile(f, "utf8").catch(() => "");
+    if (txt.includes("\0")) continue;
+    txt.split("\n").forEach((l, i) => { const why = inPlaceInstallLine(l); if (why) out.push(`${f.replace(HOME, "~")}:${i + 1}: ${why}`); });
+  }
+  return out;
+}
+
 /** dev.debt(): one scan at a time. Calls made while a scan runs (the hourly alerts.ts scan + an agent's dev.debt(), or
  *  two agents) share that scan's result: they used to run side by side, and checks that save scratch files or watch
  *  modules tripped over each other (2026-11-30: moduleWatchFailures reported "atomic-rename save #1 did not reload"
@@ -416,6 +473,8 @@ async function debtScan() {
   // readFileSync on a timer or in a job freezes everyone (alerts.ts's freeze watchdog names the culprit afterwards).
   // Every server-side brepl file must use async versions; startup-only or CLI-side ones say "// sync-ok: <why>".
   for (const f of await syncCallsInBrepl()) issues.push({ kind: "sync-in-brepl", what: f, fix: "use the async version (Bun.spawn / Bun.$ / fs/promises / Bun.file): sync calls freeze every agent's brepl; startup- or CLI-only lines may say // sync-ok: <why>" });
+  for (const f of [...inPlaceInstallSelfTest().map(e => `inPlaceInstallLine self-test: ${e}`), ...await inPlaceInstalls()])
+    issues.push({ kind: "inplace-install", what: f, fix: "install atomically: copy beside it and rename (cp X D.new && mv -f D.new D / os.replace / rename()), or rsync without --inplace and with --partial-dir instead of --partial; a running script or loaded module must never be overwritten in place. Truly safe lines say 'atomic-ok: why'" });
   for (const pt of PATTERNS) {
     const hits = (await sh(`grep -rlE ${JSON.stringify(pt.files)} --include=*.gd ${pt.dirs ?? "core games arcade"}`, STAGE)).out.split("\n").filter(Boolean);
     for (const f of hits) {

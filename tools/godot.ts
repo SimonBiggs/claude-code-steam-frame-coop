@@ -20,7 +20,7 @@
 //     seats: [{slot, kind: remote/pad/keyboard/virtual (core/party.gd) or vr/remote/ghost/local (main.players), active}]}
 //   await godot.netStatus(g)  // the same for one Game;  godot.launch({..., duoPort}) picks the network port (default control+1000)
 import { spawn, type ChildProcess } from "node:child_process";
-import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";  // sync-ok: safeCwd's single stat per spawn
 import { join, resolve } from "node:path";
 
@@ -87,7 +87,9 @@ export async function install(proj: string) {
       (globalThis as any).send?.("godot.ts", msg);
       continue;
     }
-    await copyFile(src, join(dst, f));
+    // atomic (copy beside it, then rename): a running Godot hot-reloads these and must never read a half-written file
+    await copyFile(src, join(dst, f + ".installing"));
+    await rename(join(dst, f + ".installing"), join(dst, f));
   }
   const cfg = join(proj, "project.godot");
   let text = await readFile(cfg, "utf8");
