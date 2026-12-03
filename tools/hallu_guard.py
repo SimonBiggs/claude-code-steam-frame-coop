@@ -49,7 +49,16 @@ PHRASES = {
     "well see you next time", "see you in the next video", "bye", "bye bye", "goodbye", "you", "i", "so", "okay",
     "silence", "silence silence", "music", "applause", "laughter", "please subscribe", "like and subscribe",
     "subtitles by the amaraorg community", "transcription by castingwords", "well be right back", "well be in touch",
+    # non-word SOUND labels / sounds Whisper writes for a cough, laugh or gasp (samuel-deck 12-03 evening: "Ahem.",
+    # "Coughing.", "Cough cough cough", "Hahaha", "Whoa." all came through as unsure "?" lines). Still dropped only
+    # when unsure AND not loud, like every phrase: a loud "Whoa!" (level >= LOUD) is someone reacting and is kept.
+    "ahem", "a hem", "coughing", "coughs", "cough", "clears throat", "throat clearing", "laughing", "laughs",
+    "chuckles", "chuckling", "giggles", "giggling", "sigh", "sighs", "sighing", "gasp", "gasps", "sneeze", "sneezes",
+    "sneezing", "sniff", "sniffs", "sniffing", "groan", "groans", "groaning", "breathing", "heavy breathing",
+    "whoa", "woah", "whoa whoa",
 }
+_SND = r"(?:cough(?:s|ing)?|ahem|whoa|woah)"
+SOUNDS = re.compile(rf"{_SND}(?: {_SND})*|(?:h[ae] ?){{2,}}h?")   # "cough cough cough", "hahaha", "ha ha ha", "hehe"
 
 
 def norm(t):
@@ -58,7 +67,7 @@ def norm(t):
 
 def is_phrase(text):
     n = norm(text)
-    if n in PHRASES:
+    if n in PHRASES or SOUNDS.fullmatch(n):   # "cough cough cough", "hahaha", "ha ha ha", "hehe", "whoa whoa"
         return True
     w = n.replace(" ", "")
     return bool(w) and re.fullmatch(r"(?:m+h*m*|h*m+)+", w) is not None   # "mmmhmmhmmhmm", "mhmhm"
@@ -166,6 +175,25 @@ FIXTURES = [
     ("Who opened the arcade on the TV, please?", -0.22, 0.01, 0.91, 216, 4000, True),
     ("Take log.", -0.73, 0.16, 0.53, 228, 4000, True),   # = the whispered "Hey Claude": unsure, at the floor, but speech
     ("All right.", -1.35, 0.55, 0.56, 2629, 4000, True),  # int, measured: unsure, not a phrase -> kept with "?"
+    # non-word sound labels, int, measured 12-03 17:37-19:34 (samuel-deck-timing.log; all came through as "?")
+    ("Ahem.", -0.92, 0.19, 0.38, 2782, 4000, False),
+    ("Ahem.", -1.04, 0.54, 0.38, 2790, 4000, False),
+    ("Ahem.", -0.84, 0.16, 0.38, 3332, 4000, False),
+    ("Coughing.", -0.98, 0.06, 0.53, 2849, 4000, False),
+    ("Coughing.", -0.88, 0.06, 0.53, 3506, 4000, False),
+    ("Cough cough cough", -1.05, 0.11, 1.06, 3654, 4000, False),
+    ("Hahaha", -1.63, 0.43, 0.50, 3569, 4000, False),
+    ("Whoa.", -1.94, 0.53, 0.38, 660, 4000, False),
+    ("[Laughter]", -1.10, 0.50, 0.40, 1500, 4000, False),
+    ("Sigh.", -1.00, 0.45, 0.40, 1200, 4000, False),
+    ("mmmhmm…", -1.16, 0.44, 1.69, 1500, 4000, False),
+    # ...but real short speech / reactions are kept
+    ("Whoa!", -0.96, 0.48, 0.38, 5200, 4000, True),       # said LOUDLY: kept however unsure
+    ("Whoa, whoa.", -0.30, 0.25, 0.65, 900, 4000, True),  # confident: kept
+    ("Ha! Got you.", -0.95, 0.30, 0.50, 1500, 4000, True),   # a sound + words: not a phrase
+    ("I have a cough", -0.90, 0.20, 0.60, 1500, 4000, True), # talking ABOUT a cough
+    ("Mm. Mm. Yeah. Mm.", -1.16, 0.38, 0.85, 619, 4000, True),   # int, measured: has a real word
+    ("Hi!", -0.90, 0.30, 0.40, 1500, 4000, True),         # "hi" is a word: the laugh pattern needs 2+ syllables
 ]
 
 
@@ -187,7 +215,7 @@ def self_test():
         lv = level(a)
         if not 600 < lv < 800:
             fails.append(f"level of a 0.03-amplitude tone padded with silence = {lv:.0f}, expected ~690")
-    if not is_phrase("mmmhmmhmmhmmhmmhmmhmmh") or is_phrase("mum"):
+    if not is_phrase("mmmhmmhmmhmmhmmhmmhmmh") or is_phrase("mum") or not is_phrase("Ha ha ha!") or is_phrase("Hey"):
         fails.append("is_phrase hum pattern wrong")
     # DropLog writes the side file + counts
     import tempfile
