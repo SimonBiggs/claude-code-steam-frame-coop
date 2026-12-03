@@ -19,9 +19,12 @@ problems(h, online) -> [(kind, text)]; kinds:
             the best channel in that time): a truly quiet room never alarms
   deaf      the link is up but this feed heard (almost) nothing loud for QUIET_H hours while ANOTHER feed heard the
             room for >= LOUD_ROOM_S seconds (one mic per feed can't tell dead from quiet; two feeds can)
+  drops     hallu_guard dropped more than DROP_RATE of the judged lines (>= DROP_MIN drops, today + yesterday):
+            it only drops unsure+quiet lines, so a high rate may mean real speech is being lost - read the side file
   deadmic   the bridge's own report: its main mic hears nothing while another mic on the device hears the room
             (deck-voice-bridge then transcribes the other mic and says so; this stays up until the main mic is back)
-Used by: family-link watch (ALERT/OK lines, every 10 min), dev.debt() (`voice-health --debt`), `voice-health` (status).
+Used by: family-link watch (ALERT/OK lines, every 10 min), dev.debt() (`voice-health --debt`), `voice-health` (status,
+incl. today's hallu_guard drop count/rate per feed).
 Installed to ~/.local/share/voice-bridge/voice_health.py (+ ~/.local/bin/voice-health symlink); repo tools/voice_health.py.
 Self-test: voice-health --self-test
 """
@@ -37,6 +40,9 @@ NOFRAMES_S = 300
 QUIET_H = float(os.environ.get("VOICE_QUIET_H", "3"))
 LOUD_ROOM_S = 60.0       # this much loud sound in QUIET_H hours = people were around
 KEEP_H = 48
+GUARD_DAYS = 14          # daily hallu_guard counts kept this long
+DROP_RATE = float(os.environ.get("VOICE_DROP_RATE", "0.6"))   # alert above this share of judged lines dropped ...
+DROP_MIN = 30            # ... once at least this many were dropped in the last 24 h
 WRITE_EVERY = 30.0
 
 
@@ -58,7 +64,8 @@ class Meter:
                   "last_utt": old.get("last_utt"), "last_line": old.get("last_line"),
                   "last_loud": {c: (old.get("last_loud") or {}).get(c) for c in self.channels},
                   "hours": {k: v for k, v in (old.get("hours") or {}).items() if now - float(k) < KEEP_H * 3600},
-                  "deadmic": old.get("deadmic"), "note": ""}   # a dead mic stays dead across a bridge restart
+                  "deadmic": old.get("deadmic"), "note": "",
+                  "guard": old.get("guard") or {}}   # hallu_guard daily {date: {kept, dropped, reason: n}}   # a dead mic stays dead across a bridge restart
         if writer:
             threading.Thread(target=self._writer, daemon=True).start()
 
@@ -83,6 +90,20 @@ class Meter:
     def line(self):
         with self.lock:
             self.h["last_line"] = self.clock()
+
+    def guard(self, dropped=None):
+        """One transcript judged by hallu_guard: dropped = the reason, or None when kept. Daily counts (local date)."""
+        day = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
+        with self.lock:
+            g = self.h.setdefault("guard", {})
+            d = g.setdefault(day, {"kept": 0, "dropped": 0})
+            if dropped:
+                d["dropped"] += 1
+                d[dropped] = d.get(dropped, 0) + 1
+            else:
+                d["kept"] += 1
+            for k in sorted(g)[:-GUARD_DAYS]:
+                del g[k]
 
     def state(self, **kw):
         with self.lock:
@@ -124,6 +145,16 @@ def loud_seconds(h, since, now):
     return out
 
 
+def drop_rate(h, now=None):
+    """(rate, dropped, judged) over today + yesterday (local dates), or None when nothing was judged."""
+    now = now or time.time()
+    days = {time.strftime("%Y-%m-%d", time.localtime(now - d * 86400)) for d in (0, 1)}
+    g = [v for k, v in (h.get("guard") or {}).items() if k in days]
+    dropped = sum(v.get("dropped", 0) for v in g)
+    judged = dropped + sum(v.get("kept", 0) for v in g)
+    return (dropped / judged, dropped, judged) if judged else None
+
+
 def ago(t, now):
     if not t:
         return "never"
@@ -149,6 +180,10 @@ def problems(h, online=True, now=None, room=None):
         return out
     if h.get("deadmic"):
         out.append(("deadmic", h["deadmic"]))
+    dr = drop_rate(h, now)
+    if dr and dr[1] >= DROP_MIN and dr[0] > DROP_RATE:
+        out.append(("drops", f"hallu_guard dropped {dr[1]} of {dr[2]} lines ({dr[0]:.0%}) since yesterday - over {DROP_RATE:.0%} "
+                             f"may mean REAL speech is being dropped: read .dev/voice-health/drops/{h.get('name')}-*.log"))
     win = QUIET_H * 3600
     since = max(now - win, h.get("started", now))
     if now - since >= win - 60:   # a full window of listening by THIS process
@@ -227,7 +262,7 @@ def all_problems(online=None, now=None):
     return out
 
 
-KINDS = ("stale", "nolink", "frames", "silent", "deaf", "deadmic")
+KINDS = ("stale", "nolink", "frames", "silent", "deaf", "deadmic", "drops")
 
 
 def status():
@@ -238,6 +273,12 @@ def status():
               f"last frame {ago(h.get('last_frame'), now)}, last line {ago(h.get('last_line'), now)}, "
               f"loud last {QUIET_H:.0f} h: " + ", ".join(f"{c} {s:.0f} s" for c, s in loud.items())
               + (f"  DEADMIC: {h['deadmic']}" if h.get("deadmic") else ""))
+        today = (h.get("guard") or {}).get(time.strftime("%Y-%m-%d"))
+        if today:
+            n = today["kept"] + today["dropped"]
+            why = ", ".join(f"{k} {v}" for k, v in today.items() if k not in ("kept", "dropped"))
+            print(f"  hallucination guard today: dropped {today['dropped']} of {n} lines ({today['dropped'] / n:.0%})"
+                  + (f" [{why}]" if why else "") + f" - side file .dev/voice-health/drops/{name}-{time.strftime('%Y%m%d')}.log")
     for name, ps in all_problems().items():
         for k, t in ps:
             print(f"PROBLEM {name} {k}: {t}")
@@ -306,7 +347,27 @@ def self_test():
         m2 = Meter("deck-voice@x", ("default", "internal"), clock=clk, path=f"{d}/x.json", writer=False)
         check(m2.h["last_line"] and m2.h["hours"], "restart lost the counters")
         check(set(h) <= {"name", "channels", "pid", "started", "updated", "link", "link_since", "src", "frames", "last_frame",
-                         "last_utt", "last_line", "last_loud", "hours", "deadmic", "note"}, f"unexpected fields: {set(h)}")
+                         "last_utt", "last_line", "last_loud", "hours", "deadmic", "note", "guard"}, f"unexpected fields: {set(h)}")
+        # hallu_guard daily counts: a normal day of a few drops is fine; a day dropping most lines alarms ("drops")
+        g = Meter("deck-voice@g", ("default",), clock=clk, path=f"{d}/g.json", writer=False)
+        g.state(link=True, src="default")
+        g.frame([6]); g.line()
+        for i in range(40):
+            g.guard(None)
+        for i in range(10):
+            g.guard("phrase")
+        g.write()
+        hg = json.load(open(f"{d}/g.json"))
+        check(problems(hg, True, t[0]) == [], f"20% drops must not alarm: {problems(hg, True, t[0])}")
+        for i in range(60):
+            g.guard("floor")
+        g.write()
+        hg = json.load(open(f"{d}/g.json"))
+        check([k for k, _ in problems(hg, True, t[0])] == ["drops"], f"70% drops must alarm: {problems(hg, True, t[0])}")
+        day = time.strftime("%Y-%m-%d", time.localtime(t[0]))
+        check(hg["guard"][day] == {"kept": 40, "dropped": 70, "phrase": 10, "floor": 60}, f"guard counts: {hg['guard']}")
+        g2 = Meter("deck-voice@g", ("default",), clock=clk, path=f"{d}/g.json", writer=False)
+        check(g2.h["guard"].get(day, {}).get("dropped") == 70, "guard counts lost on restart")
     for f in fails:
         print("FAIL", f)
     print("voice_health self-test:", "PASS" if not fails else f"{len(fails)} FAIL")
@@ -320,6 +381,16 @@ def main():
     if a[:1] == ["--debt"]:   # dev.debt(): kind|what|fix lines
         if not _quiet_self_test():
             print("voice-feed|voice_health self-test fails|run voice-health --self-test and fix tools/voice_health.py")
+        try:   # the bridges' hallucination guard lives next to this file
+            sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
+            import contextlib, io, hallu_guard
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = hallu_guard.self_test()
+        except Exception as e:
+            ok = False
+        if not ok:
+            print("voice-feed|hallu_guard self-test fails (the voice bridges' hallucination guard)|run "
+                  "python3 ~/.local/share/voice-bridge/hallu_guard.py --self-test and fix tools/hallu_guard.py")
         for name, ps in all_problems().items():
             for k, t in ps:
                 print(f"voice-feed|{name} {k}: {t}|look at .dev/voice-health/{name}.json + the bridge's .out log; "

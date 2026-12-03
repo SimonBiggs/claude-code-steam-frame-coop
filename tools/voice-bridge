@@ -13,6 +13,8 @@ in a low-priority thread and appends "[HH:MM:SS] ~ Name: text" (same timestamp) 
 Memory (2026-11-30, voice_idle): under memory pressure, after 5 min without speech, the accurate model (~0.9 GB) is
 released and reloaded (~5 s, nice 19) for the next clip; the fast model always stays, so lines still log within ~2 s.
 Both are said in .dev/voice-bridge.out and voice-timing.log.
+Hallucinations (2026-12-03): the fast pass's lines go through hallu_guard (unsure AND quiet -> dropped, with scores, into
+.dev/voice-health/drops/voice-bridge-YYYYMMDD.log; daily counts in voice-health). Confident or loud lines are never dropped.
 """
 import datetime as dt
 import os
@@ -32,6 +34,7 @@ from faster_whisper import WhisperModel
 sys.path.insert(0, str(Path.home() / ".local/share/voice-bridge"))
 from voice_idle import IdleModel
 from voice_health import Meter  # loudness counters (never audio) -> .dev/voice-health/voice-bridge.json (2026-12-02)
+from hallu_guard import DropLog, level as guard_level, scores as guard_scores  # Whisper hallucination guards (2026-12-03)
 
 KEY = str(Path.home() / ".config/steamos-devkit/devkit_rsa")
 HOST = "steamos@frame"
@@ -552,6 +555,9 @@ def main() -> None:
     record = f"exec pw-record --target \"$src\" --rate {RATE} --channels 1 --format s16 -"
     sources = MicSources(record)
     meter = Meter("voice-bridge", ("mic",))
+    drops = DropLog("voice-bridge", meter, loud=2000.0)  # the room mic is louder (hallu_guard measurements)
+    if one:
+        print("hallucination guard (hallu_guard) is only wired into the fast pass: single-pass mode runs WITHOUT it", flush=True)
     backoff = 3
     was_listening = False
     while True:
@@ -624,6 +630,11 @@ def main() -> None:
                     text = tidy(" ".join(s.text.strip() for s in segments).strip())
                     if junk(text):
                         continue  # (a clip the fast model hears as nothing is not re-done either)
+                    said = [s for s in segments if s.text.strip()]
+                    g = guard_scores(said) + (guard_level(audio),)
+                    if said and not drops.judge(text, *g, len(audio) / RATE, f"mic={mic}"):
+                        timing(f"guard dropped logp={g[0]:.2f} nsp={g[1]:.2f} comp={g[2]:.2f} level={g[3]:.0f} | {text[:40]}")
+                        continue  # unsure AND quiet (hallu_guard; side file .dev/voice-health/drops/voice-bridge-*.log)
                     turns, streams = [(speakers.identify(audio, text), text)], None
                 log_turns(turns, stamp)
                 meter.line()

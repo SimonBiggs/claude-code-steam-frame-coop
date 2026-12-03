@@ -69,6 +69,8 @@ def timing(s):
 from faster_whisper import WhisperModel
 from voice_idle import IdleModel
 from voice_health import LOUD_RMS, Meter
+from hallu_guard import DropLog, level as guard_level, scores as guard_scores  # Whisper hallucination guards (2026-12-03)
+MIC_NAMES = ("default", "internal")
 
 
 def note(s):
@@ -94,16 +96,18 @@ def transcribe(audio):
     text = LOOP.sub(r"\1\1\1… ", " ".join(TAG.sub("", s.text).strip() for s in words) + " ").strip()
     if not norm(text):
         return None
-    n = sum(max(1, len(s.text)) for s in words)
-    logp = sum(s.avg_logprob * max(1, len(s.text)) for s in words) / n
-    nsp = max(s.no_speech_prob for s in words)
-    comp = max(s.compression_ratio for s in words)
+    logp, nsp, comp = guard_scores(words)
+    lvl = guard_level(audio)
     low = logp < -0.75 or nsp > 0.5 or comp > 2.4
     if norm(text) in HALLU and (low or len(audio) < 1.2 * RATE or nsp > 0.2):
-        return None  # Whisper's favourite things to "hear" in noise
+        drops.judge(text, logp, nsp, comp, lvl, len(audio) / RATE, f"mic={MIC_NAMES[choice.use]} old-hallu")
+        return None  # Whisper's favourite things to "hear" in noise (old rule; now logged + counted too)
+    if not drops.judge(text, logp, nsp, comp, lvl, len(audio) / RATE, f"mic={MIC_NAMES[choice.use]}"):
+        timing(f"guard dropped logp={logp:.2f} nsp={nsp:.2f} comp={comp:.2f} level={lvl:.0f} {text[:40]!r}")
+        return None  # unsure AND quiet: hallu_guard (side file .dev/voice-health/drops/)
     for pat, rep in VOCAB:
         text = pat.sub(rep, text)
-    timing(f"conf logp={logp:.2f} nsp={nsp:.2f} comp={comp:.2f} low={low} {text[:40]!r}")
+    timing(f"conf logp={logp:.2f} nsp={nsp:.2f} comp={comp:.2f} level={lvl:.0f} low={low} {text[:40]!r}")
     return clean(text), low
 
 
@@ -182,6 +186,7 @@ class MicChoice:
 
 
 choice = MicChoice()
+drops = DropLog(f"deck-voice@{ALIAS}" if not FILE else "deck-voice-file", meter)
 if meter and meter.h.get("deadmic"):   # it was already on the internal mic before this restart: stay there, say so
     choice.use = 1
     note(f"deck-voice: {ALIAS}: still on the internal mic after a restart ({meter.h['deadmic']})")
