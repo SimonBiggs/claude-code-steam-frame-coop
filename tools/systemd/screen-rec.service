@@ -1,5 +1,5 @@
 [Unit]
-Description=Rolling record of the TV screen every 5 s for Claude (Desktop and Gaming Mode)
+Description=Rolling record of the TV screen every 5 s for Claude (Desktop Mode; pauses itself in Gaming Mode)
 
 [Service]
 ExecStart=%h/.local/bin/screen-rec

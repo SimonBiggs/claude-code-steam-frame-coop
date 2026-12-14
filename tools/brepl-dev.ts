@@ -159,16 +159,28 @@ export const live = {
 
 // --- Whole TV screen, Steam Frame, room ----------------------------------------------------------------
 
+/** A recorder command's image path, or THROW with its message: never hand back an old sheet or an error string that
+ *  reads like a result (2026-12-14: screen-rec was dead for 7 weeks and screen.at kept showing 10-28 frames). */
+const recorderPath = async (what: string, r: { code: number; out: string }) => {
+  const p = r.code === 0 ? await lastPath(r.out) : undefined;
+  if (!p) throw new Error(`${what} failed: ${r.out.split("\n").filter(Boolean).pop() ?? `exit ${r.code}`}`);
+  return p;
+};
 export const screen = {
-  /** Contact sheet of the TV screen ending at TIME (HH:MM:SS or -10s). Needs screen-rec running. */
-  at: async (time: string, n = 6) => { const r = await sh(`screen-rec at ${time} ${n}`); return (await lastPath(r.out)) ?? r.out; },
-  range: async (from: string, to: string, every = "") => { const r = await sh(`screen-rec range ${from} ${to} ${every}`); return (await lastPath(r.out)) ?? r.out; },
+  /** Contact sheet of the TV screen ending at TIME (HH:MM:SS or -10s). Throws when the record is stale (screen-rec
+   *  dead, or paused in Gaming Mode: use dev.screen.shot() there). */
+  at: async (time: string, n = 6) => recorderPath("screen.at", await sh(`screen-rec at ${time} ${n}`)),
+  range: async (from: string, to: string, every = "") => recorderPath("screen.range", await sh(`screen-rec range ${from} ${to} ${every}`)),
+  /** ONE screenshot of the TV right now (tv-shot; works in both modes). Never call it in a loop. */
+  shot: async (out = `${HOME}/.cache/screen-rec/shot.png`) => recorderPath("screen.shot", await sh(`tv-shot ${out}`)),
+  /** Recorder health: "screen-rec ok: ..." or the problems. */
+  status: async () => (await sh("screen-rec status")).out,
 };
 export const frame = {
   /** What the Steam Frame headset showed around TIME. */
   at: async (time: string, o: { before?: number; after?: number; count?: number } = {}) => {
     const r = await sh(`frame-at ${time}${o.before ? ` --before ${o.before}` : ""}${o.after ? ` --after ${o.after}` : ""}${o.count ? ` --count ${o.count}` : ""}`);
-    return (await lastPath(r.out)) ?? r.out;
+    return recorderPath("frame.at", r);  // throws with frame-at's reason (no frames then / Frame offline)
   },
   online: async () => (await sh("ssh -o ConnectTimeout=3 -o BatchMode=yes -i ~/.config/steamos-devkit/devkit_rsa steamos@frame true")).code === 0,
 };
@@ -426,9 +438,11 @@ async function debtScan() {
   // game-crash-check (hourly from duo-catch-up); kinds game-crash, game-hog; mem-gate keeps the nightly tests off a full machine.
   { const r = await sh(`timeout 60 ${BIN}/game-crash-check --self-test 2>&1; timeout 30 ${BIN}/mem-gate --self-test 2>&1`); if (r.code !== 0 || !/game-crash-check self-test: PASS[\s\S]*mem-gate self-test: PASS/.test(r.out)) issues.push({ kind: "game-crash", what: `game-crash-check / mem-gate self-test: ${r.out.trim().split("\n").filter(l => l.startsWith("FAIL")).join("; ") || r.out.trim().split("\n").pop()}`, fix: "fix ~/.local/bin/game-crash-check(.py) / mem-gate (tools/)" }); }
   // ow-mods-check (every 10 min from duo-catch-up): Outer Wilds QSB version / game build / mod set per machine vs the Steam Machine; kinds ow-qsb, ow-mods.
+  { const r = await sh(`timeout 60 ${BIN}/screen-rec --self-test 2>&1`); if (r.code !== 0 || !/screen-rec self-test: PASS/.test(r.out)) issues.push({ kind: "screen-rec", what: `screen-rec self-test: ${r.out.trim().split("\n").filter(l => l.startsWith("FAIL")).join("; ") || r.out.trim().split("\n").pop()}`, fix: "fix stale_reason / problems in ~/.local/bin/screen-rec (tools/screen-rec)" }); }
   { const r = await sh(`timeout 60 ${BIN}/ow-mods-check --self-test 2>&1`); if (r.code !== 0 || !/ow-mods-check self-test: PASS/.test(r.out)) issues.push({ kind: "ow-mods", what: `ow-mods-check self-test: ${r.out.trim().split("\n").filter(l => l.startsWith("FAIL")).join("; ") || r.out.trim().split("\n").pop()}`, fix: "fix tools/ow-mods-check.py / ow-mods-sync, then copy both to ~/.local/bin" }); }
+  // TV screen record (2026-12-14, screen-rec --debt): service disabled/dead, shots failing, or frames stale (kind screen-rec).
   // Voice feeds (2026-12-02, voice-health): a feed whose device is online but hears no audio, or writes nothing while the room is loud, or whose main mic died (kind voice-feed).
-  for (const l of (await sh(`${BIN}/stardew-save-backup --debt 2>&1; ${BIN}/stardew-smapi-deck --debt 2>&1; ${BIN}/retroarch-save-backup --debt 2>&1; ${BIN}/game-save-backup --debt 2>&1; ${BIN}/game-crash-check --debt 2>&1; ${BIN}/ow-mods-check --debt 2>&1; timeout 60 ${BIN}/voice-health --debt 2>&1`)).out.trim().split("\n").filter(l => l.includes("|"))) { const [kind, what, fix] = l.split("|"); issues.push({ kind, what, fix }); }
+  for (const l of (await sh(`${BIN}/stardew-save-backup --debt 2>&1; ${BIN}/stardew-smapi-deck --debt 2>&1; ${BIN}/retroarch-save-backup --debt 2>&1; ${BIN}/game-save-backup --debt 2>&1; ${BIN}/game-crash-check --debt 2>&1; ${BIN}/ow-mods-check --debt 2>&1; timeout 60 ${BIN}/voice-health --debt 2>&1; timeout 30 ${BIN}/screen-rec --debt 2>&1`)).out.trim().split("\n").filter(l => l.includes("|"))) { const [kind, what, fix] = l.split("|"); issues.push({ kind, what, fix }); }
   for (const f of await channelTailFollowers()) issues.push({ kind: "channel-replay", what: `${f} follows the brepl channel with tail -F (replays the whole file when brepl rewrites it)`, fix: "use followChannel (channel-watch.ts) / follow_channel (family-link): a seq cursor, never the file position" });
   // g.eval must run every statement (control.gd _eval): `a(); b()` used to run only a() (godot.evalCaseFailures).
   try { const { evalCaseFailures } = (globalThis as any).godot?.evalCaseFailures ? (globalThis as any).godot : await import(`${HOME}/.local/share/gdev/godot.ts?t=${Date.now()}`); for (const f of await evalCaseFailures())issues.push({ kind: "g.eval", what: `g.eval case fails: ${f}`, fix: "fix _eval / _split_statements in ~/.local/share/gdev/control.gd (tools/control.gd) until EVAL_CASES in godot.ts all pass" }); }
